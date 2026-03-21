@@ -74,11 +74,7 @@ thestage project run \
 
 Because the current flow uses `--system-site-packages`, the project venv can still see old system packages from the base container. That is the reason the current blocker is a `numpy` / `scipy` compatibility issue.
 
-That specific NumPy issue has now been mitigated by pinning:
-
-```toml
-numpy<2
-```
+The repo no longer hard-pins generated dependency versions in `pyproject.toml`. If package resolution needs to be adjusted for a specific container, prefer doing it interactively on the instance with `uv add` / `uv remove` instead of committing another generated lock-style dependency set.
 
 Short version:
 

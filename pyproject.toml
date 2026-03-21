@@ -5,14 +5,14 @@ description = "Container-oriented research runner for quantization and model tra
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "PyYAML==6.0.2",
-    "numpy<2",
-    "datasets==2.21.0",
-    "safetensors==0.4.5",
-    "transformers==4.45.2",
-    "accelerate==0.34.2",
-    "sentencepiece==0.2.0",
-    "protobuf==5.28.2",
+    "PyYAML",
+    "numpy",
+    "datasets",
+    "safetensors",
+    "transformers",
+    "accelerate",
+    "sentencepiece",
+    "protobuf",
 ]
 
 [build-system]

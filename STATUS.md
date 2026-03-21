@@ -53,9 +53,10 @@ Fixed after `task-2aial1syah3ovm77`:
 - `datasets` touches `scipy.io` internally
 - system `scipy` is not compatible with `numpy 2.x`
 
-Fix applied:
+Current handling:
 
-- `pyproject.toml` now pins `numpy<2`
+- dependency pins were relaxed in `pyproject.toml`
+- package resolution is expected to be adjusted per-instance with `uv add` / `uv remove` rather than by keeping generated exact versions in repo
 
 Fixed after `task-qngy4c3sis0ns4ax`:
 
