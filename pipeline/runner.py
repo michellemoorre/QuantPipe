@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from pipeline.config import dump_yaml, load_config
+from pipeline.context import RunContext, collect_manifest
+from pipeline.steps import STEP_REGISTRY, set_global_seed
+
+
+def run_pipeline(
+    config_path: Path,
+    runs_root: Path,
+    run_name_override: str | None = None,
+    force: bool = False,
+) -> RunContext:
+    resolved = load_config(config_path)
+    run_name = run_name_override or resolved.run["name"]
+    seed = int(resolved.run.get("seed", 0))
+
+    context = RunContext(
+        run_name=run_name,
+        seed=seed,
+        root_dir=runs_root / run_name,
+    )
+    context.ensure(force=force)
+
+    set_global_seed(seed)
+    dump_yaml(resolved.raw, context.root_dir / "config.yaml")
+    context.write_json(context.root_dir / "manifest.json", collect_manifest(seed))
+
+    for step in resolved.steps:
+        artifacts = context.step_artifacts(step.name)
+        step_runner = STEP_REGISTRY.get(step.step)
+        if step_runner is None:
+            raise ValueError(f"Unsupported step type: {step.step}")
+        step_runner(context, step.config, artifacts)
+        context.metrics[step.name] = artifacts.metrics
+        context.write_json(artifacts.step_dir / "metrics.json", artifacts.metrics)
+
+    context.write_json(context.root_dir / "metrics.json", context.metrics)
+    return context

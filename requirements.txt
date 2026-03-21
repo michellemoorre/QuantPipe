@@ -1,0 +1,10 @@
+PyYAML>=6.0
+datasets>=2.21.0
+safetensors>=0.4.5
+transformers>=4.45.0
+accelerate>=0.34.2
+
+# QLIP packages require TheStage access and are typically installed from:
+# https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple
+# Example:
+# pip install qlip.core qlip.algorithms --extra-index-url https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple

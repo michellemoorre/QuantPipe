@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class StepConfig:
+    step: str
+    name: str
+    use: str
+    config: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ResolvedConfig:
+    raw: dict[str, Any]
+    run: dict[str, Any]
+    steps: list[StepConfig]
+
+
+def _require_yaml():
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML is required to load pipeline configs. Install dependencies from requirements.txt."
+        ) from exc
+    return yaml
+
+
+def load_config(path: Path) -> ResolvedConfig:
+    yaml = _require_yaml()
+    with path.open("r", encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle)
+
+    if not isinstance(raw, dict):
+        raise ValueError("Config root must be a mapping.")
+
+    run_cfg = dict(raw.get("run") or {})
+    if "name" not in run_cfg:
+        raise ValueError("Config must define run.name.")
+
+    pipeline_cfg = raw.get("pipeline")
+    if not isinstance(pipeline_cfg, list) or not pipeline_cfg:
+        raise ValueError("Config must define a non-empty pipeline list.")
+
+    steps: list[StepConfig] = []
+    names: set[str] = set()
+    for item in pipeline_cfg:
+        if not isinstance(item, dict):
+            raise ValueError("Each pipeline item must be a mapping.")
+        step_kind = item.get("step")
+        name = item.get("name")
+        use = item.get("use")
+        if not step_kind or not name or not use:
+            raise ValueError("Each pipeline item must include step, name, and use.")
+        if name in names:
+            raise ValueError(f"Duplicate step name: {name}")
+        names.add(name)
+
+        namespace = raw.get(step_kind)
+        if not isinstance(namespace, dict) or use not in namespace:
+            raise ValueError(f"Missing config for {step_kind}.{use}")
+
+        config = namespace[use]
+        if not isinstance(config, dict):
+            raise ValueError(f"Resolved config for {step_kind}.{use} must be a mapping.")
+
+        steps.append(
+            StepConfig(
+                step=step_kind,
+                name=name,
+                use=use,
+                config=config,
+            )
+        )
+
+    return ResolvedConfig(raw=raw, run=run_cfg, steps=steps)
+
+
+def dump_yaml(data: dict[str, Any], path: Path) -> None:
+    yaml = _require_yaml()
+    with path.open("w", encoding="utf-8") as handle:
+        yaml.safe_dump(data, handle, sort_keys=False)
