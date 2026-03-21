@@ -55,7 +55,13 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token)
+    except Exception as exc:
+        message = str(exc)
+        if "PyPreTokenizerTypeWrapper" not in message:
+            raise
+        tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token, use_fast=False)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
