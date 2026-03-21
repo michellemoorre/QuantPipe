@@ -5,14 +5,11 @@ description = "Container-oriented research runner for quantization and model tra
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "PyYAML",
-    "numpy",
-    "datasets",
-    "safetensors",
-    "transformers",
-    "accelerate",
-    "sentencepiece",
-    "protobuf",
+    "datasets>=4.8.3",
+    "pyyaml>=6.0.3",
+    "qlip-algorithms>=0.1.2",
+    "safetensors>=0.7.0",
+    "torch>=2.10.0",
 ]
 
 [build-system]
@@ -21,3 +18,10 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+qlip-algorithms = { index = "thestage" }
+
+[[tool.uv.index]]
+name = "thestage"
+url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple"
