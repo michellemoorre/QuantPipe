@@ -2,6 +2,8 @@
 
 Container-oriented research runner for model transformations and quantization experiments on TheStage.
 
+The repo is now `uv`-managed. Dependency installation belongs in the container image build, not in each task run.
+
 ## What this repo contains
 
 - A YAML-driven pipeline runner matching the `stage-1.md` design.
@@ -17,6 +19,7 @@ Container-oriented research runner for model transformations and quantization ex
 - `pipeline/`: pipeline core and step implementations
 - `scripts/run_pipeline.py`: main entrypoint
 - `scripts/run_stage1.sh`: convenience wrapper for the baseline config
+- `pyproject.toml`: Python dependencies managed by `uv`
 
 ## Local container usage
 
@@ -32,7 +35,13 @@ Run:
 docker run --gpus all --rm -it \
   -v "$PWD:/workspace" \
   torsionquant-research \
-  python scripts/run_pipeline.py --config configs/stage1/llama1b_ptq.yaml
+  uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml
+```
+
+Quick verification inside the container:
+
+```bash
+uv run python -c "import torch, transformers, datasets, sentencepiece; print(torch.__version__, transformers.__version__)"
 ```
 
 ## TheStage usage
@@ -54,7 +63,7 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "PTQ baseline" \
-  python scripts/run_pipeline.py --config configs/stage1/llama1b_ptq.yaml
+  "uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml"
 ```
 
 If you want to pass a different config:
@@ -64,7 +73,23 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "Custom research run" \
-  python scripts/run_pipeline.py --config configs/my_run.yaml
+  "uv run python scripts/run_pipeline.py --config configs/my_run.yaml"
+```
+
+## Dependency model
+
+- PyTorch comes from the base container image.
+- Project Python dependencies come from `pyproject.toml` and are installed with `uv sync`.
+- Task commands should not install dependencies.
+- If you need QLIP in the image, add it during container build from TheStage's package index.
+
+Example QLIP install during image build:
+
+```bash
+uv pip install \
+  --python /workspace/.venv/bin/python \
+  qlip.core qlip.algorithms \
+  --extra-index-url https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple
 ```
 
 Docs used while shaping this layout:
