@@ -14,10 +14,21 @@ Build a container-oriented research pipeline for quantization/model-transformati
   - `mistralai/Mistral-7B-v0.1`
 - Repo has been converted to a `uv`-managed project via `pyproject.toml`.
 - TheStage task execution now clones the new repo layout successfully and can bootstrap a `.venv` with `uv`.
+- The current task flow uses:
+  - `uv venv --system-site-packages .venv`
+  - `uv sync`
+  - `uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml`
 
 ## Latest Working Progress
 
-Latest meaningful task:
+Latest submitted task:
+
+- Task ID: `task-joeo5gafa5b6d2pa`
+- Title: `Mistral PTQ baseline`
+- Container: `container-ud649e7aofcls105`
+- Status at time of writing: `scheduled/running submitted successfully`
+
+Latest completed diagnostic task:
 
 - Task ID: `task-2aial1syah3ovm77`
 - Title: `Mistral PTQ baseline`
@@ -30,10 +41,11 @@ What succeeded in that run:
 - `uv sync`
 - Mistral tokenizer/model download
 - Mistral checkpoint shard loading
+- WikiText-2 dataset download and split generation
 
-## Current Blocker
+## Most Recent Fixed Issues
 
-The run now fails during dataset loading in the first `eval` step because:
+Fixed after `task-2aial1syah3ovm77`:
 
 - the `uv` environment pulled `numpy 2.x`
 - the task uses `--system-site-packages`
@@ -41,35 +53,38 @@ The run now fails during dataset loading in the first `eval` step because:
 - `datasets` touches `scipy.io` internally
 - system `scipy` is not compatible with `numpy 2.x`
 
-Observed failure shape:
+Fix applied:
+
+- `pyproject.toml` now pins `numpy<2`
+
+Fixed after `task-qngy4c3sis0ns4ax`:
+
+- activation dump code attempted to `torch.cat(...)` tensors with different token lengths
+- this happened after eval data loading started working
+
+Fix applied:
+
+- activation dumping now pads chunks to the maximum token length before concatenation
+
+## Current Likely Blocker
+
+At the moment, the newest task has been submitted but not yet fully diagnosed.
+
+The environment/bootstrap failures have been addressed. The next likely failure, if any, is expected in:
+
+- later eval artifact handling, or
+- missing `QLIP` packages at the `quantize` step
+
+## Historical Failure Shapes
+
+Previously observed failure shapes:
 
 - SciPy warns it requires `numpy < 1.28`
 - then import fails with:
   - `_ARRAY_API not found`
   - `numpy.core.multiarray failed to import`
-
-## Local Uncommitted Fix
-
-`pyproject.toml` has already been edited locally to add:
-
-```toml
-"numpy<2",
-```
-
-At the time this note was written, that fix had not yet been committed/pushed after the last interrupted turn.
-
-## Likely Next Step
-
-Commit and push the `numpy<2` pin, then rerun the same command:
-
-```bash
-thestage project run \
-  --skip-autocommit \
-  --container-id container-ud649e7aofcls105 \
-  --working-directory "$PWD" \
-  --title "Mistral PTQ baseline" \
-  "bash -lc 'uv venv --system-site-packages .venv && source .venv/bin/activate && uv sync && uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml'"
-```
+- activation dump failure:
+  - `RuntimeError: Sizes of tensors must match except in dimension 0`
 
 ## Earlier Failures Already Resolved
 
@@ -78,3 +93,5 @@ thestage project run \
 - Mistral fast tokenizer JSON parse failure
 - missing `sentencepiece` for slow tokenizer fallback
 - missing `pyproject.toml` in remote checkout before the `uv` conversion was pushed
+- NumPy / SciPy ABI mismatch during dataset loading
+- activation dump concatenation across variable sequence lengths

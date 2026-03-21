@@ -74,7 +74,23 @@ thestage project run \
 
 Because the current flow uses `--system-site-packages`, the project venv can still see old system packages from the base container. That is the reason the current blocker is a `numpy` / `scipy` compatibility issue.
 
+That specific NumPy issue has now been mitigated by pinning:
+
+```toml
+numpy<2
+```
+
 Short version:
 
 - `uv` itself is working
-- the remaining issue is environment compatibility, not TheStage command wiring
+- TheStage command wiring is working
+- recent blockers have been inside the project/runtime logic, not task submission
+
+## Latest Task IDs
+
+- Latest submitted task:
+  - `task-joeo5gafa5b6d2pa`
+- Latest task that exposed the NumPy/SciPy issue:
+  - `task-2aial1syah3ovm77`
+- Latest task that exposed the activation dump shape issue:
+  - `task-qngy4c3sis0ns4ax`
