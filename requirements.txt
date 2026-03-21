@@ -1,8 +1,8 @@
-PyYAML>=6.0
-datasets>=2.21.0
-safetensors>=0.4.5
-transformers>=4.45.0
-accelerate>=0.34.2
+PyYAML>=6.0,<7
+datasets>=2.16.0,<3
+safetensors>=0.4.2,<1
+transformers>=4.38.0,<4.39.0
+accelerate>=0.27.0,<0.28.0
 
 # QLIP packages require TheStage access and are typically installed from:
 # https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple
