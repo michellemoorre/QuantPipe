@@ -289,7 +289,7 @@ def write_activations(
     for alias, chunks in capture_store.items():
         if not chunks:
             continue
-        tensor = torch.cat(chunks, dim=0)
+        tensor = pad_and_stack_activation_chunks(chunks)
         save_file({"activations": tensor}, str(output_dir / f"{alias}.safetensors"))
         meta_layers[alias] = {
             "shape": list(tensor.shape),
@@ -310,6 +310,29 @@ def write_activations(
     with (output_dir / "meta.json").open("w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2, sort_keys=True)
     return output_dir
+
+
+def pad_and_stack_activation_chunks(chunks: list[Any]) -> Any:
+    try:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "torch is required for activation dumps."
+        ) from exc
+
+    if len(chunks) == 1:
+        return chunks[0]
+
+    max_seq_len = max(int(chunk.shape[1]) for chunk in chunks)
+    padded_chunks = []
+    for chunk in chunks:
+        pad_tokens = max_seq_len - int(chunk.shape[1])
+        if pad_tokens > 0:
+            # Pad token dimension on the right so all samples can be stacked.
+            chunk = F.pad(chunk, (0, 0, 0, pad_tokens))
+        padded_chunks.append(chunk)
+    return torch.cat(padded_chunks, dim=0)
 
 
 def compare_activations(current_dir: Path, reference_dir: Path) -> dict[str, Any]:
