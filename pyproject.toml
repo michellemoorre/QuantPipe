@@ -7,13 +7,13 @@ requires-python = ">=3.10,<3.13"
 dependencies = [
     "accelerate>=1.13.0",
     "datasets>=4.8.3",
-    "numpy>=2.2.6",
+    "numpy<2",
     "protobuf>=6.33.6",
     "pyyaml>=6.0.3",
     "qlip-algorithms>=0.1.2",
+    "qlip-core[nvidia]>=0.2.0",
     "safetensors>=0.7.0",
     "sentencepiece>=0.2.1",
-    "torch>=2.10.0",
     "transformers>=5.3.0",
 ]
 
@@ -24,9 +24,10 @@ build-backend = "hatchling.build"
 [tool.uv]
 package = false
 
-[tool.uv.sources]
-qlip-algorithms = { index = "thestage" }
-
 [[tool.uv.index]]
 name = "thestage"
 url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple"
+
+[tool.uv.sources]
+qlip-algorithms = { index = "thestage" }
+qlip-core = { index = "thestage" }
