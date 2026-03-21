@@ -39,6 +39,14 @@ docker run --gpus all --rm -it \
 
 TheStage project tasks are just commands executed in a chosen project container, so the important part is the command you submit.
 
+If your model is gated on Hugging Face, set one of these environment variables inside the container before running:
+
+- `HF_TOKEN`
+- `HUGGINGFACE_TOKEN`
+- `HUGGING_FACE_HUB_TOKEN`
+
+The stage-1 preset uses `meta-llama/Llama-3.2-1B`, so the token must have access to that repo.
+
 Example:
 
 ```bash

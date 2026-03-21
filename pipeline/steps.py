@@ -48,12 +48,18 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     dtype = getattr(torch, config.get("dtype", "float16"))
     device = config.get("device", "cuda")
     hf_id = config["hf_id"]
+    hf_token = (
+        config.get("hf_token")
+        or os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGINGFACE_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    )
 
-    tokenizer = AutoTokenizer.from_pretrained(hf_id)
+    tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=dtype)
+    model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=dtype, token=hf_token)
     model.eval()
     model.to(device)
 

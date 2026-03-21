@@ -1,0 +1,63 @@
+run:
+  name: mistral7b_ptq_baseline
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: mistral_7b_fp16
+
+  - step: eval
+    name: fp16_eval
+    use: wiki_eval
+
+  - step: quantize
+    name: ptq
+    use: plain_ptq_w4a8
+
+  - step: eval
+    name: ptq_eval
+    use: wiki_eval
+
+load:
+  mistral_7b_fp16:
+    kind: hf_causal_lm
+    hf_id: mistralai/Mistral-7B-v0.1
+    dtype: float16
+    device: cuda
+
+quantize:
+  plain_ptq_w4a8:
+    backend: qlip
+    method: ptq
+
+    data:
+      dataset: wikitext2
+      split: train
+      n_samples: 512
+      seq_len: 2048
+
+    weights:
+      bits: 4
+      symmetric: true
+      granularity: per-channel
+
+    activations:
+      bits: 8
+      symmetric: false
+      granularity: per-batch
+
+eval:
+  wiki_eval:
+    data:
+      dataset: wikitext2
+      split: validation
+      n_samples: 8
+      seq_len: 2048
+
+    activations:
+      dump: true
+      layers: []
+
+    metrics:
+      perplexity: {}
