@@ -6,7 +6,7 @@ The repo is now `uv`-managed. Dependency installation belongs in the container i
 
 ## What this repo contains
 
-- A YAML-driven pipeline runner matching the `stage-1.md` design.
+- A YAML-driven pipeline runner matching the `docs/specs/stage-1.md` design.
 - Step types: `load`, `quantize`, `eval`.
 - Reusable `eval` step that can be inserted anywhere in the pipeline.
 - Run artifacts under `runs/<run_name>/`.

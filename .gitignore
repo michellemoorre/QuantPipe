@@ -1,4 +1,5 @@
 /.thestage/
+/.agents/
 /runs/
 /.cache/
 /.venv/
