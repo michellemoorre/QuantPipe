@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 
 
@@ -26,6 +27,8 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     )
 
+    log.info(f"model:  {hf_id}  [{config.get('dtype', 'float16')} → {device}]")
+    log.info("loading tokenizer ...")
     try:
         tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token)
     except Exception as exc:
@@ -35,9 +38,11 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    log.info("loading model weights ...")
     model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=dtype, token=hf_token)
     model.eval()
     model.to(device)
+    log.info(f"model on {device}")
 
     context.state["model"] = model
     context.state["tokenizer"] = tokenizer

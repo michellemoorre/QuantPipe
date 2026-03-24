@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
 
@@ -17,13 +18,17 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     if model is None or tokenizer is None:
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
+    data_cfg = config["data"]
+    log.info(f"method: {backend}/{method}  |  W{config['weights']['bits']}A{config['activations']['bits']}  |  calib: {data_cfg['n_samples']}×{data_cfg['seq_len']}")
+    log.info("loading calibration data ...")
     calibration_batches, snapshot = load_token_batches(
-        data_cfg=config["data"],
+        data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
+    log.info("running quantization ...")
     quantized_model, qlip_meta = _run_qlip_quantization(
         model=model,
         config=config,
@@ -110,14 +115,14 @@ def _run_qlip_quantization(
         raise ValueError(f"Unsupported qlip method: {method}")
 
     with torch.no_grad():
-        for batch in calibration_batches:
+        for batch in log.progress(calibration_batches, "calibration", total=len(calibration_batches)):
             batch = {k: v.to(device) for k, v in batch.items()}
             model(**batch)
 
     if method == "smoothquant":
         SmoothQuant.configure_quantization(model)
         with torch.no_grad():
-            for batch in calibration_batches:
+            for batch in log.progress(calibration_batches, "calibration (phase 2)", total=len(calibration_batches)):
                 batch = {k: v.to(device) for k, v in batch.items()}
                 model(**batch)
 

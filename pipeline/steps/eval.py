@@ -12,6 +12,7 @@ from pipeline.activations import (
 )
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
+import pipeline.logging as log
 
 
 def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -26,16 +27,21 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     except ImportError as exc:
         raise RuntimeError("torch is required for eval.") from exc
 
+    data_cfg = config["data"]
+    metrics_cfg = config.get("metrics") or {}
+    activations_cfg = config.get("activations") or {}
+    dump_activations = bool(activations_cfg.get("dump"))
+
+    enabled_metrics = list(metrics_cfg.keys())
+    log.info(f"data:    {data_cfg['dataset']}:{data_cfg['split']}  {data_cfg['n_samples']}×{data_cfg['seq_len']}")
+    log.info(f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}")
+
     batches, snapshot = load_token_batches(
-        data_cfg=config["data"],
+        data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
-
-    activations_cfg = config.get("activations") or {}
-    metrics_cfg = config.get("metrics") or {}
-    dump_activations = bool(activations_cfg.get("dump"))
 
     capture_store: dict[str, list[Any]] = {}
     layer_meta: dict[str, dict[str, Any]] = {}
@@ -51,7 +57,7 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     total_nll = 0.0
     model.eval()
     with torch.no_grad():
-        for batch in batches:
+        for batch in log.progress(batches, "forward pass", total=len(batches)):
             batch = {k: v.to(device) for k, v in batch.items()}
             outputs = model(**batch, labels=batch["input_ids"])
             if "perplexity" in metrics_cfg:
@@ -68,11 +74,12 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     activations_dir: Path | None = None
     if dump_activations:
+        log.info(f"writing activations ({len(capture_store)} layers) ...")
         activations_dir = write_activations(
             capture_store=capture_store,
             layer_meta=layer_meta,
             activations_cfg=activations_cfg,
-            data_cfg=config["data"],
+            data_cfg=data_cfg,
             output_dir=artifacts.step_dir / "activations",
             run_name=context.run_name,
             step_name=artifacts.step_name,
@@ -82,6 +89,7 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if "activations_match" in metrics_cfg:
         if activations_dir is None:
             raise ValueError("activations_match metric requires activations.dump: true")
+        log.info("comparing activations ...")
         results["activations_match"] = compare_activations(
             current_dir=activations_dir,
             reference_dir=Path(metrics_cfg["activations_match"]["reference"]),
