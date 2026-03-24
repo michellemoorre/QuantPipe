@@ -9,7 +9,7 @@ from typing import Any
 class StepConfig:
     step: str
     name: str
-    use: str
+    use: str | None  # None when config is defined inline
     config: dict[str, Any]
 
 
@@ -54,19 +54,27 @@ def load_config(path: Path) -> ResolvedConfig:
         step_kind = item.get("step")
         name = item.get("name")
         use = item.get("use")
-        if not step_kind or not name or not use:
-            raise ValueError("Each pipeline item must include step, name, and use.")
+        inline_cfg = item.get("config")
+        if not step_kind or not name:
+            raise ValueError("Each pipeline item must include step and name.")
+        if use and inline_cfg:
+            raise ValueError(f"Step '{name}' specifies both 'use' and 'config'. Use one.")
+        if not use and not inline_cfg:
+            raise ValueError(f"Step '{name}' must specify either 'use' (named preset) or 'config' (inline).")
         if name in names:
             raise ValueError(f"Duplicate step name: {name}")
         names.add(name)
 
-        namespace = raw.get(step_kind)
-        if not isinstance(namespace, dict) or use not in namespace:
-            raise ValueError(f"Missing config for {step_kind}.{use}")
+        if use:
+            namespace = raw.get(step_kind)
+            if not isinstance(namespace, dict) or use not in namespace:
+                raise ValueError(f"Missing config for {step_kind}.{use}")
+            config = namespace[use]
+        else:
+            config = inline_cfg
 
-        config = namespace[use]
         if not isinstance(config, dict):
-            raise ValueError(f"Resolved config for {step_kind}.{use} must be a mapping.")
+            raise ValueError(f"Config for step '{name}' must be a mapping.")
 
         steps.append(
             StepConfig(

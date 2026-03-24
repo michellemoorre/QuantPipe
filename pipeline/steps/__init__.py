@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+import random
+from collections.abc import Callable
+from typing import Any
+
+from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.eval import eval_step
+from pipeline.steps.load import load_step
+from pipeline.steps.quantize import quantize_step
+
+StepFn = Callable[[RunContext, dict[str, Any], StepArtifacts], None]
+
+
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed)
+    except Exception:
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+
+
+STEP_REGISTRY: dict[str, StepFn] = {
+    "load": load_step,
+    "quantize": quantize_step,
+    "eval": eval_step,
+}
