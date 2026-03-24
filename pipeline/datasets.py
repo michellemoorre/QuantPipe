@@ -62,6 +62,19 @@ def load_token_batches(
             "seed": seed,
             "rows": rows,
         }
+    elif spec.sample_mode == "joined_random_windows":
+        batches, windows, source_meta = _load_joined_random_windows(dataset=dataset, tokenizer=tokenizer, spec=spec, seed=seed)
+        snapshot = {
+            "dataset": spec.dataset,
+            "split": spec.split,
+            "sample_mode": spec.sample_mode,
+            "n_samples": spec.n_samples,
+            "actual_n_samples": len(batches),
+            "seq_len": spec.seq_len,
+            "seed": seed,
+            **source_meta,
+            "windows": windows,
+        }
     elif spec.sample_mode == "joined_chunks":
         batches, chunks, source_meta = _load_joined_chunks(dataset=dataset, tokenizer=tokenizer, spec=spec)
         snapshot = {
@@ -168,3 +181,49 @@ def _load_joined_chunks(
         "available_chunks": available_chunks,
     }
     return batches, chunks, source_meta
+
+
+def _load_joined_random_windows(
+    dataset: Any,
+    tokenizer: Any,
+    spec: BatchSpec,
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    if spec.n_samples is None:
+        raise ValueError("data.n_samples is required for joined_random_windows mode.")
+
+    usable_texts = [text for text in dataset["text"] if text and text.strip()]
+    if not usable_texts:
+        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
+
+    joined_text = spec.join_texts_with.join(usable_texts)
+    encoded = tokenizer(joined_text, return_tensors="pt")
+    input_ids = encoded["input_ids"]
+    attention_mask = encoded.get("attention_mask")
+    total_tokens = int(input_ids.shape[1])
+    max_start = total_tokens - spec.seq_len - 1
+    if max_start < 0:
+        raise ValueError(
+            f"Dataset {spec.dataset}:{spec.split} has only {total_tokens} joined tokens,"
+            f" which is less than one window of length {spec.seq_len}."
+        )
+
+    rng = random.Random(seed)
+    batches: list[dict[str, Any]] = []
+    windows: list[dict[str, Any]] = []
+    for window_index in range(spec.n_samples):
+        start = rng.randint(0, max_start)
+        end = start + spec.seq_len
+        batch = {"input_ids": input_ids[:, start:end]}
+        if attention_mask is not None:
+            batch["attention_mask"] = attention_mask[:, start:end]
+        batches.append(batch)
+        windows.append({"window_index": window_index, "token_start": start, "token_end": end})
+
+    source_meta = {
+        "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
+        "source_row_count": len(usable_texts),
+        "total_token_count": total_tokens,
+        "max_start": max_start,
+    }
+    return batches, windows, source_meta

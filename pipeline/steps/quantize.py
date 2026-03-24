@@ -18,15 +18,26 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     if model is None or tokenizer is None:
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
-    data_cfg = config["data"]
-    log.info(f"method: {backend}/{method}  |  W{config['weights']['n_bit']}A{config['activations']['n_bit']}  |  calib: {data_cfg['n_samples']}×{data_cfg['seq_len']}")
-    log.info("loading calibration data ...")
-    calibration_batches, snapshot = load_token_batches(
-        data_cfg=data_cfg,
-        tokenizer=tokenizer,
-        seed=context.seed,
+    quantization_mode = config.get("quantization_mode", "static")
+    data_cfg = config.get("data") or {}
+
+    log.info(
+        f"method: {backend}/{method}  |  "
+        f"W{config['weights']['n_bit']}A{config['activations']['n_bit']}  |  "
+        f"mode: {quantization_mode}"
     )
-    context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
+
+    calibration_batches: list[dict[str, Any]] = []
+    if quantization_mode == "dynamic":
+        log.info("dynamic mode: skipping calibration (activation scales computed per-token at inference)")
+    else:
+        log.info(f"loading calibration data ... ({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})")
+        calibration_batches, snapshot = load_token_batches(
+            data_cfg=data_cfg,
+            tokenizer=tokenizer,
+            seed=context.seed,
+        )
+        context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     log.info("running quantization ...")
     quantized_model, qlip_meta = _run_qlip_quantization(
@@ -74,16 +85,27 @@ def _run_qlip_quantization(
         "n_bit": int(activations_cfg["n_bit"]),
         "symmetric": bool(activations_cfg["symmetric"]),
     }
-    calibration_iterations = int(config["data"]["n_samples"])
 
-    qlip_meta = {
+    except_layers: list[str] = []
+    if config.get("exclude_lm_head", False):
+        except_layers.append("lm_head")
+
+    observer_kwargs: dict[str, Any] = config.get("observer_kwargs") or {}
+    data_cfg = config.get("data") or {}
+    calibration_iterations = int(data_cfg["n_samples"]) if data_cfg.get("n_samples") else 0
+
+    qlip_meta: dict[str, Any] = {
         "backend": "qlip",
         "method": method,
         "quantization_mode": quantization_mode,
         "weights": {**weights_scheme, "granularity": weights_cfg["granularity"]},
         "activations": {**activations_scheme, "granularity": activations_cfg["granularity"]},
-        "calibration_iterations": calibration_iterations,
+        "except_layers": except_layers,
     }
+    if observer_kwargs:
+        qlip_meta["observer_kwargs"] = observer_kwargs
+    if calibration_iterations > 0:
+        qlip_meta["calibration_iterations"] = calibration_iterations
 
     shared_kwargs: dict[str, Any] = dict(
         model=model,
@@ -95,6 +117,8 @@ def _run_qlip_quantization(
         calibration_iterations=calibration_iterations,
         inplace=True,
     )
+    if observer_kwargs:
+        shared_kwargs["observer_kwargs"] = observer_kwargs
 
     if method != "ptq":
         raise ValueError(f"Unsupported qlip method: {method}")
@@ -102,12 +126,14 @@ def _run_qlip_quantization(
     model, _handle, _param_groups = PostTrainingQuantization.setup_model(
         **shared_kwargs,
         modules_types=(torch.nn.Linear,),
+        except_layers=except_layers,
     )
     PostTrainingQuantization.configure_model(model)
 
-    with torch.no_grad():
-        for batch in log.progress(calibration_batches, "calibration", total=len(calibration_batches)):
-            batch = {k: v.to(device) for k, v in batch.items()}
-            model(**batch)
+    if calibration_batches:
+        with torch.no_grad():
+            for batch in log.progress(calibration_batches, "calibration", total=len(calibration_batches)):
+                batch = {k: v.to(device) for k, v in batch.items()}
+                model(**batch)
 
     return model, qlip_meta

@@ -21,9 +21,9 @@ load:
 eval:
   wiki_ppl:
     data:
-      dataset: wikitext2
-      split: validation
-      n_samples: 256
+      dataset: wikitext2-raw
+      split: test
       seq_len: 2048
+      sample_mode: joined_chunks
     metrics:
       perplexity: {}

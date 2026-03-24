@@ -88,22 +88,27 @@ quantize:
   plain_ptq_w4a8:
     backend: qlip
     method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
 
     data:
-      dataset: wikitext2
+      dataset: wikitext2-raw
       split: train
       n_samples: 512
       seq_len: 2048
+      sample_mode: joined_random_windows
 
     weights:
-      bits: 4
+      type: int
+      n_bit: 4
       symmetric: true
       granularity: per-channel
 
     activations:
-      bits: 8
-      symmetric: false
-      granularity: per-batch
+      type: int
+      n_bit: 8
+      symmetric: true
+      granularity: per-token
 ```
 
 ---
@@ -114,10 +119,10 @@ quantize:
 eval:
   wiki_eval:
     data:
-      dataset: wikitext2
-      split: validation
-      n_samples: 8
+      dataset: wikitext2-raw
+      split: test
       seq_len: 2048
+      sample_mode: joined_chunks
 
     activations:
       dump: true
@@ -160,6 +165,11 @@ eval:
 * Runs deterministic forward pass
 * Computes metrics
 * Optionally dumps activations
+* Supports multiple dataset batching modes:
+  * `random_rows` for row-wise sampling
+  * `joined_random_windows` for SpinQuant-like calibration where all rows are joined first and then random contiguous windows are sampled from the token stream
+  * `joined_chunks` for WikiText-style perplexity evaluation where all rows are joined first and then split into contiguous token windows
+  * `n_samples` is optional in `joined_chunks`; when omitted, eval uses all full `seq_len` windows available in the joined corpus
 
 ---
 

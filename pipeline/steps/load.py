@@ -35,11 +35,22 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         if "PyPreTokenizerTypeWrapper" not in str(exc):
             raise
         tokenizer = AutoTokenizer.from_pretrained(hf_id, token=hf_token, use_fast=False)
+    # Match SpinQuant's benchmark setup: no implicit BOS/EOS injection.
+    if hasattr(tokenizer, "add_bos_token"):
+        tokenizer.add_bos_token = False
+    if hasattr(tokenizer, "add_eos_token"):
+        tokenizer.add_eos_token = False
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
     log.info("loading model weights ...")
     model = AutoModelForCausalLM.from_pretrained(hf_id, torch_dtype=dtype, token=hf_token)
+    # SpinQuant clones tied Llama v3.2 embeddings before PTQ/RTN so lm_head can be handled separately.
+    if getattr(model.config, "tie_word_embeddings", False) and hasattr(model, "lm_head"):
+        input_embeddings = model.get_input_embeddings()
+        if input_embeddings is not None and getattr(input_embeddings, "weight", None) is not None:
+            model.lm_head.weight.data = input_embeddings.weight.data.clone()
+            model.config.tie_word_embeddings = False
     model.eval()
     model.to(device)
     log.info(f"model on {device}")

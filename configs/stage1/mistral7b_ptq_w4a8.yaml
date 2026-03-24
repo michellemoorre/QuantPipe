@@ -26,22 +26,24 @@ quantize:
   ptq_w4a8:
     backend: qlip
     method: ptq
-    quantization_mode: static
+    quantization_mode: dynamic
+    exclude_lm_head: true
     data:
-      dataset: wikitext2
+      dataset: wikitext2-raw
       split: train
       n_samples: 512
       seq_len: 2048
+      sample_mode: joined_random_windows
     weights:
       type: int
       n_bit: 4
       symmetric: true
       granularity: per-channel
     activations:
-      type: uint
+      type: int
       n_bit: 8
-      symmetric: false
-      granularity: per-batch
+      symmetric: true
+      granularity: per-token
 
 eval:
   wiki_ppl:

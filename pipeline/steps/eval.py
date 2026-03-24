@@ -31,9 +31,15 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     metrics_cfg = config.get("metrics") or {}
     activations_cfg = config.get("activations") or {}
     dump_activations = bool(activations_cfg.get("dump"))
+    sample_mode = data_cfg.get("sample_mode", "random_rows")
+    sample_count = data_cfg.get("n_samples")
+    sample_spec = f"all×{data_cfg['seq_len']}" if sample_count is None else f"{sample_count}×{data_cfg['seq_len']}"
 
     enabled_metrics = list(metrics_cfg.keys())
-    log.info(f"data:    {data_cfg['dataset']}:{data_cfg['split']}  {data_cfg['n_samples']}×{data_cfg['seq_len']}")
+    log.info(
+        f"data:    {data_cfg['dataset']}:{data_cfg['split']}  "
+        f"{sample_spec}  [{sample_mode}]"
+    )
     log.info(f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}")
 
     batches, snapshot = load_token_batches(
