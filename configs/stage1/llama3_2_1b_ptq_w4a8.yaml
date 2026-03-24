@@ -26,26 +26,29 @@ quantize:
   ptq_w4a8:
     backend: qlip
     method: ptq
+    quantization_mode: static
     data:
       dataset: wikitext2
       split: train
       n_samples: 512
       seq_len: 2048
     weights:
-      bits: 4
+      type: int
+      n_bit: 4
       symmetric: true
       granularity: per-channel
     activations:
-      bits: 8
+      type: uint
+      n_bit: 8
       symmetric: false
       granularity: per-batch
 
 eval:
   wiki_ppl:
     data:
-      dataset: wikitext2
-      split: validation
-      n_samples: 256
+      dataset: wikitext2-raw
+      split: test
       seq_len: 2048
+      sample_mode: joined_chunks
     metrics:
       perplexity: {}

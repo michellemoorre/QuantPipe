@@ -19,7 +19,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
     data_cfg = config["data"]
-    log.info(f"method: {backend}/{method}  |  W{config['weights']['bits']}A{config['activations']['bits']}  |  calib: {data_cfg['n_samples']}×{data_cfg['seq_len']}")
+    log.info(f"method: {backend}/{method}  |  W{config['weights']['n_bit']}A{config['activations']['n_bit']}  |  calib: {data_cfg['n_samples']}×{data_cfg['seq_len']}")
     log.info("loading calibration data ...")
     calibration_batches, snapshot = load_token_batches(
         data_cfg=data_cfg,
@@ -52,7 +52,7 @@ def _run_qlip_quantization(
 ) -> tuple[Any, dict[str, Any]]:
     try:
         import torch
-        from qlip_algorithms.quantization import PostTrainingQuantization, SmoothQuant
+        from qlip_algorithms.quantization import PostTrainingQuantization
     except ImportError as exc:
         raise RuntimeError(
             "QLIP dependencies are missing. Install `qlip.core` and `qlip.algorithms` "
@@ -62,15 +62,16 @@ def _run_qlip_quantization(
     method = config["method"]
     weights_cfg = config["weights"]
     activations_cfg = config["activations"]
+    quantization_mode = config.get("quantization_mode", "static")
 
     weights_scheme = {
-        "type": "int",
-        "n_bit": int(weights_cfg["bits"]),
+        "type": weights_cfg["type"],
+        "n_bit": int(weights_cfg["n_bit"]),
         "symmetric": bool(weights_cfg["symmetric"]),
     }
     activations_scheme = {
-        "type": "uint" if not activations_cfg["symmetric"] else "int",
-        "n_bit": int(activations_cfg["bits"]),
+        "type": activations_cfg["type"],
+        "n_bit": int(activations_cfg["n_bit"]),
         "symmetric": bool(activations_cfg["symmetric"]),
     }
     calibration_iterations = int(config["data"]["n_samples"])
@@ -78,10 +79,9 @@ def _run_qlip_quantization(
     qlip_meta = {
         "backend": "qlip",
         "method": method,
-        "weights_scheme": weights_scheme,
-        "weights_granularity": weights_cfg["granularity"],
-        "activations_scheme": activations_scheme,
-        "activations_granularity": activations_cfg["granularity"],
+        "quantization_mode": quantization_mode,
+        "weights": {**weights_scheme, "granularity": weights_cfg["granularity"]},
+        "activations": {**activations_scheme, "granularity": activations_cfg["granularity"]},
         "calibration_iterations": calibration_iterations,
     }
 
@@ -91,39 +91,23 @@ def _run_qlip_quantization(
         weights_granularity=weights_cfg["granularity"],
         activations_scheme=activations_scheme,
         activations_granularity=activations_cfg["granularity"],
+        quantization_mode=quantization_mode,
         calibration_iterations=calibration_iterations,
         inplace=True,
     )
 
-    if method == "ptq":
-        model, _handle, _param_groups = PostTrainingQuantization.setup_model(
-            **shared_kwargs,
-            modules_types=(torch.nn.Linear,),
-        )
-        PostTrainingQuantization.configure_model(model)
-
-    elif method == "smoothquant":
-        block_type = config.get("transformer_block_type", "LlamaDecoderLayer")
-        model, _managers = SmoothQuant.setup_model(
-            **shared_kwargs,
-            transformer_block_type=block_type,
-            alpha=float(config.get("alpha", 0.8)),
-        )
-        SmoothQuant.configure_equalization(model)
-
-    else:
+    if method != "ptq":
         raise ValueError(f"Unsupported qlip method: {method}")
+
+    model, _handle, _param_groups = PostTrainingQuantization.setup_model(
+        **shared_kwargs,
+        modules_types=(torch.nn.Linear,),
+    )
+    PostTrainingQuantization.configure_model(model)
 
     with torch.no_grad():
         for batch in log.progress(calibration_batches, "calibration", total=len(calibration_batches)):
             batch = {k: v.to(device) for k, v in batch.items()}
             model(**batch)
-
-    if method == "smoothquant":
-        SmoothQuant.configure_quantization(model)
-        with torch.no_grad():
-            for batch in log.progress(calibration_batches, "calibration (phase 2)", total=len(calibration_batches)):
-                batch = {k: v.to(device) for k, v in batch.items()}
-                model(**batch)
 
     return model, qlip_meta
