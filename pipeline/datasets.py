@@ -50,46 +50,49 @@ def load_token_batches(
     dataset_name, subset = resolve_dataset_name(spec.dataset)
     dataset = load_dataset(dataset_name, subset, split=spec.split)
 
+    base_snapshot = {
+        "dataset": spec.dataset,
+        "split": spec.split,
+        "sample_mode": spec.sample_mode,
+        "n_samples": spec.n_samples,
+        "seq_len": spec.seq_len,
+        "seed": seed,
+    }
+
     if spec.sample_mode == "random_rows":
-        batches, rows = _load_random_rows(dataset=dataset, tokenizer=tokenizer, spec=spec, seed=seed)
-        snapshot = {
-            "dataset": spec.dataset,
-            "split": spec.split,
-            "sample_mode": spec.sample_mode,
-            "n_samples": spec.n_samples,
-            "actual_n_samples": len(batches),
-            "seq_len": spec.seq_len,
-            "seed": seed,
-            "rows": rows,
-        }
+        batches, sample_snapshot = _load_random_rows(
+            dataset=dataset,
+            tokenizer=tokenizer,
+            spec=spec,
+            seed=seed,
+        )
     elif spec.sample_mode == "joined_random_windows":
-        batches, windows, source_meta = _load_joined_random_windows(dataset=dataset, tokenizer=tokenizer, spec=spec, seed=seed)
-        snapshot = {
-            "dataset": spec.dataset,
-            "split": spec.split,
-            "sample_mode": spec.sample_mode,
-            "n_samples": spec.n_samples,
-            "actual_n_samples": len(batches),
-            "seq_len": spec.seq_len,
-            "seed": seed,
-            **source_meta,
-            "windows": windows,
-        }
+        batches, sample_snapshot = _load_joined_random_windows(
+            dataset=dataset,
+            tokenizer=tokenizer,
+            spec=spec,
+            seed=seed,
+        )
     elif spec.sample_mode == "joined_chunks":
-        batches, chunks, source_meta = _load_joined_chunks(dataset=dataset, tokenizer=tokenizer, spec=spec)
-        snapshot = {
-            "dataset": spec.dataset,
-            "split": spec.split,
-            "sample_mode": spec.sample_mode,
-            "actual_n_samples": len(batches),
-            "seq_len": spec.seq_len,
-            "seed": seed,
-            **source_meta,
-            "chunks": chunks,
-        }
+        batches, sample_snapshot = _load_joined_chunks(
+            dataset=dataset,
+            tokenizer=tokenizer,
+            spec=spec,
+        )
+    elif spec.sample_mode == "tokenized_row_blocks":
+        batches, sample_snapshot = _load_tokenized_row_blocks(
+            dataset=dataset,
+            tokenizer=tokenizer,
+            spec=spec,
+        )
     else:
         raise ValueError(f"Unsupported data.sample_mode: {spec.sample_mode}")
 
+    snapshot = {
+        **base_snapshot,
+        "actual_n_samples": len(batches),
+        **sample_snapshot,
+    }
     return batches, snapshot
 
 
@@ -98,7 +101,7 @@ def _load_random_rows(
     tokenizer: Any,
     spec: BatchSpec,
     seed: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if spec.n_samples is None:
         raise ValueError("data.n_samples is required for random_rows mode.")
 
@@ -138,22 +141,19 @@ def _load_random_rows(
             f"Could not create {spec.n_samples} token batches. Created {len(batches)}."
         )
 
-    return batches, snapshot_rows
+    return batches, {"rows": snapshot_rows}
 
 
 def _load_joined_chunks(
     dataset: Any,
     tokenizer: Any,
     spec: BatchSpec,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    usable_texts = [text for text in dataset["text"] if text and text.strip()]
-    if not usable_texts:
-        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
-
-    joined_text = spec.join_texts_with.join(usable_texts)
-    encoded = tokenizer(joined_text, return_tensors="pt")
-    input_ids = encoded["input_ids"]
-    attention_mask = encoded.get("attention_mask")
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    joined_text, input_ids, attention_mask, source_meta = _load_joined_text_encoding(
+        dataset=dataset,
+        tokenizer=tokenizer,
+        spec=spec,
+    )
     total_tokens = int(input_ids.shape[1])
     available_chunks = total_tokens // spec.seq_len
     if available_chunks == 0:
@@ -175,12 +175,11 @@ def _load_joined_chunks(
         chunks.append({"chunk_index": chunk_index, "token_start": start, "token_end": end})
 
     source_meta = {
+        **source_meta,
         "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
-        "source_row_count": len(usable_texts),
-        "total_token_count": total_tokens,
         "available_chunks": available_chunks,
     }
-    return batches, chunks, source_meta
+    return batches, {**source_meta, "chunks": chunks}
 
 
 def _load_joined_random_windows(
@@ -188,18 +187,15 @@ def _load_joined_random_windows(
     tokenizer: Any,
     spec: BatchSpec,
     seed: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if spec.n_samples is None:
         raise ValueError("data.n_samples is required for joined_random_windows mode.")
 
-    usable_texts = [text for text in dataset["text"] if text and text.strip()]
-    if not usable_texts:
-        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
-
-    joined_text = spec.join_texts_with.join(usable_texts)
-    encoded = tokenizer(joined_text, return_tensors="pt")
-    input_ids = encoded["input_ids"]
-    attention_mask = encoded.get("attention_mask")
+    joined_text, input_ids, attention_mask, source_meta = _load_joined_text_encoding(
+        dataset=dataset,
+        tokenizer=tokenizer,
+        spec=spec,
+    )
     total_tokens = int(input_ids.shape[1])
     max_start = total_tokens - spec.seq_len - 1
     if max_start < 0:
@@ -221,9 +217,90 @@ def _load_joined_random_windows(
         windows.append({"window_index": window_index, "token_start": start, "token_end": end})
 
     source_meta = {
+        **source_meta,
         "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
-        "source_row_count": len(usable_texts),
-        "total_token_count": total_tokens,
         "max_start": max_start,
     }
-    return batches, windows, source_meta
+    return batches, {**source_meta, "windows": windows}
+
+
+def _load_tokenized_row_blocks(
+    dataset: Any,
+    tokenizer: Any,
+    spec: BatchSpec,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    usable_rows = [row for row in dataset if row.get("text") and row["text"].strip()]
+    if not usable_rows:
+        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
+
+    concatenated: dict[str, list[int]] = {}
+    for row in usable_rows:
+        encoded_row = tokenizer(row["text"])
+        for key, values in encoded_row.items():
+            concatenated.setdefault(key, [])
+            concatenated[key].extend(values)
+
+    input_ids = concatenated.get("input_ids")
+    if input_ids is None:
+        raise ValueError("Tokenizer output did not include input_ids.")
+
+    total_tokens = len(input_ids)
+    total_length = (total_tokens // spec.seq_len) * spec.seq_len
+    if total_length == 0:
+        raise ValueError(
+            f"Dataset {spec.dataset}:{spec.split} has only {total_tokens} tokenized tokens,"
+            f" which is less than one block of length {spec.seq_len}."
+        )
+
+    available_blocks = total_length // spec.seq_len
+    target_blocks = available_blocks if spec.n_samples is None else min(spec.n_samples, available_blocks)
+
+    batches: list[dict[str, Any]] = []
+    blocks: list[dict[str, Any]] = []
+    for block_index in range(target_blocks):
+        start = block_index * spec.seq_len
+        end = start + spec.seq_len
+        batch = {
+            "input_ids": _tensor_slice(input_ids[start:end]),
+            "labels": _tensor_slice(input_ids[start:end]),
+        }
+        attention_mask = concatenated.get("attention_mask")
+        if attention_mask is not None:
+            batch["attention_mask"] = _tensor_slice(attention_mask[start:end])
+        batches.append(batch)
+        blocks.append({"block_index": block_index, "token_start": start, "token_end": end})
+
+    source_meta = {
+        "source_row_count": len(usable_rows),
+        "total_token_count": total_tokens,
+        "available_blocks": available_blocks,
+        "tokenization_mode": "per_row_then_concatenate",
+    }
+    return batches, {**source_meta, "blocks": blocks}
+
+
+def _load_joined_text_encoding(
+    dataset: Any,
+    tokenizer: Any,
+    spec: BatchSpec,
+) -> tuple[str, Any, Any, dict[str, Any]]:
+    usable_texts = [text for text in dataset["text"] if text and text.strip()]
+    if not usable_texts:
+        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
+
+    joined_text = spec.join_texts_with.join(usable_texts)
+    encoded = tokenizer(joined_text, return_tensors="pt")
+    input_ids = encoded["input_ids"]
+    attention_mask = encoded.get("attention_mask")
+    source_meta = {
+        "source_row_count": len(usable_texts),
+        "total_token_count": int(input_ids.shape[1]),
+    }
+    return joined_text, input_ids, attention_mask, source_meta
+
+
+def _tensor_slice(values: list[int]) -> Any:
+    import torch
+
+    dtype = torch.long
+    return torch.tensor([values], dtype=dtype)

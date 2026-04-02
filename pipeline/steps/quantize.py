@@ -123,6 +123,7 @@ def run_qlip_quantization(
     if method != "ptq":
         raise ValueError(f"Unsupported qlip method: {method}")
 
+    _materialize_parameters_for_qlip(model)
     model, _handle, _param_groups = PostTrainingQuantization.setup_model(
         **shared_kwargs,
         modules_types=(torch.nn.Linear,),
@@ -137,3 +138,24 @@ def run_qlip_quantization(
                 model(**batch)
 
     return model, qlip_meta
+
+
+def _materialize_parameters_for_qlip(model: Any) -> None:
+    """Replace inference-mode Parameters with normal cloned Parameters.
+
+    SpinQuant baked prepare runs under inference_mode and mutates weights in-place.
+    QLIP later registers parametrizations that require autograd-saveable tensors.
+    """
+    try:
+        import torch
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("torch is required for QLIP parameter materialization.") from exc
+
+    for module in model.modules():
+        for name, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            module._parameters[name] = torch.nn.Parameter(
+                param.detach().clone(),
+                requires_grad=param.requires_grad,
+            )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import random
 from collections.abc import Iterable
 from typing import Any
 
@@ -8,8 +10,8 @@ import torch
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
-from pipeline.rotations import register_trainable_r1
 from pipeline.steps.quantize import run_qlip_quantization
+from pipeline.train_runtime import activate_train_runtime, get_trainable_parameters_spec
 
 
 def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -31,16 +33,8 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     if max_steps < 0:
         raise ValueError("train.max_steps must be non-negative.")
 
-    named_params, stiefel_names = _resolve_trainable_parameters(model, context, config)
-    optimizer = _build_optimizer(named_params, optimizer_cfg, stiefel_names)
-    if optimizer is None:
-        raise ValueError("train step did not find any trainable parameters.")
-
-    log.info(
-        f"optimizer: {optimizer_cfg.get('name', 'adamw')}  |  "
-        f"epochs: {epochs}  |  max_steps: {max_steps or 'full'}  |  "
-        f"trainable_tensors: {len(named_params)}"
-    )
+    expected_named_params, expected_stiefel_names = _resolve_trainable_parameters(model, context, config)
+    selected_names = [name for name, _ in expected_named_params]
 
     train_batches, snapshot = load_token_batches(
         data_cfg=data_cfg,
@@ -52,25 +46,12 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
         raise ValueError("train step could not build any batches.")
 
     quantization_cfg = config.get("quantization")
-    requires_quantized_training = any(name == "_sq_R1" for name, _ in named_params)
-    if requires_quantized_training:
-        runtime_cfg = context.state.get("objects", {}).get("spinquant_trainable_runtime") or {}
-        if not runtime_cfg.get("activated", False):
-            log.info("activating train-time SpinQuant rotations ...")
-            register_trainable_r1(
-                model,
-                model._sq_R1.detach(),
-                r2_rotations=runtime_cfg.get("r2_rotations"),
-                apply_r2=bool(runtime_cfg.get("apply_r2", True)),
-                apply_r4=bool(runtime_cfg.get("apply_r4", True)),
-            )
-            runtime_cfg["activated"] = True
-            context.state["objects"]["spinquant_trainable_runtime"] = runtime_cfg
-            context.state["objects"]["down_proj_hadamard_hooks"] = getattr(
-                model,
-                "_spinquant_down_proj_hadamard_hooks",
-                None,
-            )
+    train_runtime = context.state.get("objects", {}).get("train_runtime")
+    requires_quantized_training = bool(
+        getattr(train_runtime, "requires_quantized_training", False)
+    )
+    if train_runtime is not None:
+        activate_train_runtime(context)
     if quantization_cfg:
         log.info("setting up QLIP fake-quant for train-time rotation optimization ...")
         model, qlip_meta = run_qlip_quantization(
@@ -89,6 +70,31 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
             "active inside the optimization loop."
         )
 
+    # QLIP may rematerialize Parameter objects during fake-quant setup, so resolve the live
+    # tensors again before building the optimizer. The selected name set must stay unchanged.
+    named_params, stiefel_names = _resolve_trainable_parameters(model, context, config)
+    if set(name for name, _ in named_params) != set(selected_names):
+        missing = sorted(set(selected_names) - set(name for name, _ in named_params))
+        extra = sorted(set(name for name, _ in named_params) - set(selected_names))
+        raise RuntimeError(
+            "Resolved trainable parameters changed after model setup. "
+            f"missing={missing} extra={extra}"
+        )
+    if stiefel_names != expected_stiefel_names:
+        raise RuntimeError(
+            "Resolved stiefel parameters changed after model setup. "
+            f"expected={sorted(expected_stiefel_names)} actual={sorted(stiefel_names)}"
+        )
+    optimizer = _build_optimizer(named_params, optimizer_cfg, stiefel_names)
+    if optimizer is None:
+        raise ValueError("train step did not find any trainable parameters.")
+    scheduler = _build_scheduler(optimizer, config, max_steps=max_steps, num_batches=len(train_batches))
+
+    log.info(
+        f"optimizer: {optimizer_cfg.get('name', 'adamw')}  |  "
+        f"epochs: {epochs}  |  max_steps: {max_steps or 'full'}  |  "
+        f"trainable_tensors: {len(named_params)}"
+    )
     grad_clip = config.get("grad_clip_norm")
     model.train()
     losses: list[float] = []
@@ -107,6 +113,8 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
                     max_norm=float(grad_clip),
                 )
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             steps += 1
             losses.append(float(loss.detach().cpu()))
         if max_steps and steps >= max_steps:
@@ -141,6 +149,8 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
     artifacts.metrics["quantized_training"] = bool(quantization_cfg)
+    if scheduler is not None:
+        artifacts.metrics["scheduler"] = str((config.get("scheduler") or {}).get("name", "constant"))
 
 
 def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch.Tensor:
@@ -182,13 +192,7 @@ def _resolve_trainable_parameters(
     context: RunContext,
     config: dict[str, Any],
 ) -> tuple[list[tuple[str, torch.nn.Parameter]], set[str]]:
-    patterns = [str(item) for item in (config.get("parameter_patterns") or [])]
-    stiefel_patterns = [str(item) for item in (config.get("stiefel_patterns") or [])]
-
-    state_entry = context.state.get("objects", {}).get("trainable_parameters")
-    if isinstance(state_entry, dict):
-        patterns = [str(item) for item in state_entry.get("names", patterns)]
-        stiefel_patterns = [str(item) for item in state_entry.get("stiefel_names", stiefel_patterns)]
+    patterns, stiefel_patterns = _resolve_trainable_parameter_names(context, config)
 
     if not patterns:
         raise ValueError(
@@ -217,7 +221,20 @@ def _resolve_trainable_parameters(
     return named_params, stiefel_names
 
 
+def _resolve_trainable_parameter_names(
+    context: RunContext,
+    config: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    spec = get_trainable_parameters_spec(
+        context,
+        fallback_names=[str(item) for item in (config.get("parameter_patterns") or [])],
+        fallback_stiefel_names=[str(item) for item in (config.get("stiefel_patterns") or [])],
+    )
+    return list(spec.names), list(spec.stiefel_names)
+
+
 def _matches_any(name: str, patterns: Iterable[str]) -> bool:
+    # These selectors are substring filters, not glob or regex patterns.
     return any(pattern in name for pattern in patterns)
 
 
@@ -285,38 +302,48 @@ def _cayley_update_(
     momentum: float,
     state: dict[str, Any],
 ) -> None:
-    transposed = False
-    weight = param.data
-    tangent_grad = grad
-    if weight.shape[0] > weight.shape[1]:
-        weight = weight.t()
-        tangent_grad = tangent_grad.t()
-        transposed = True
+    unity = _normalized_rows(param.data.view(param.size(0), -1))
+    if unity.size(0) > unity.size(1):
+        param.data.copy_(unity.view_as(param.data))
+        return
 
-    q = _normalized_columns(weight)
-    velocity = state.setdefault("momentum_buffer", torch.zeros_like(q.t()))
-    velocity.mul_(momentum).add_(-tangent_grad.t())
-    mx = velocity @ q
-    xmx = q @ mx
-    xxmx = q.t() @ xmx
+    if random.randint(0, 99) == 0:
+        unity = _qr_retraction(unity)
+
+    tangent_grad = grad.view(param.size(0), -1)
+    velocity = state.setdefault("momentum_buffer", torch.zeros_like(tangent_grad.t()))
+    velocity.mul_(momentum).add_(tangent_grad.t(), alpha=-1.0)
+    mx = velocity @ unity
+    xmx = unity @ mx
+    xxmx = unity.t() @ xmx
     w_hat = mx - 0.5 * xxmx
     skew = w_hat - w_hat.t()
-    step_bound = 1.0 / (torch.abs(skew).sum(dim=0).amax().item() + 1e-8)
+    step_bound = 1.0 / (_matrix_norm_one(skew) + 1e-8)
     alpha = min(step_bound, lr)
-    updated = _cayley_loop(q.t(), skew, velocity, alpha)
-    if transposed:
-        param.data.copy_(updated.view_as(weight).t())
-    else:
-        param.data.copy_(updated.view_as(weight))
-    velocity.copy_(skew @ q.t())
+    updated = _cayley_loop(unity.t(), skew, velocity, alpha)
+    param.data.copy_(updated.view_as(param.data))
+    velocity.copy_(skew @ unity.t())
 
 
-def _normalized_columns(weight: torch.Tensor) -> torch.Tensor:
+def _normalized_rows(weight: torch.Tensor) -> torch.Tensor:
     return weight / weight.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
+
+
+def _matrix_norm_one(weight: torch.Tensor) -> float:
+    return float(torch.abs(weight).sum(dim=0).amax().item())
+
+
+def _qr_retraction(tangent: torch.Tensor) -> torch.Tensor:
+    q, r = torch.linalg.qr(tangent.t())
+    phases = torch.diag(r).sign()
+    q = q * phases.expand_as(q)
+    return q.t()
 
 
 def _cayley_loop(x: torch.Tensor, skew: torch.Tensor, tan_vec: torch.Tensor, step: float) -> torch.Tensor:
     y = x + step * tan_vec
+    # A short fixed-point loop is enough for the small skew update used in CayleySGD and keeps
+    # the step cheap inside the training loop.
     for _ in range(5):
         y = x + step * (skew @ (0.5 * (x + y)))
     return y.t()
@@ -379,3 +406,32 @@ def _build_optimizer(
             }
         )
     return CayleySGD(groups, lr=lr, momentum=momentum, dampening=dampening, weight_decay=weight_decay, nesterov=nesterov)
+
+
+def _build_scheduler(
+    optimizer: torch.optim.Optimizer,
+    config: dict[str, Any],
+    *,
+    max_steps: int,
+    num_batches: int,
+) -> torch.optim.lr_scheduler.LRScheduler | None:
+    scheduler_cfg = config.get("scheduler") or {}
+    scheduler_name = str(scheduler_cfg.get("name", "constant")).lower()
+    if scheduler_name == "constant":
+        return None
+
+    total_steps = max_steps if max_steps > 0 else num_batches * int(config.get("epochs", 1))
+    if total_steps <= 0:
+        raise ValueError("scheduler requires a positive total step count.")
+
+    if scheduler_name != "cosine":
+        raise ValueError(f"Unsupported scheduler: {scheduler_name}")
+
+    min_lr_scale = float(scheduler_cfg.get("min_lr_scale", 0.0))
+
+    def lr_lambda(step: int) -> float:
+        progress = min(max(step, 0), total_steps) / total_steps
+        cosine = 0.5 * (1.0 + math.cos(progress * math.pi))
+        return float(min_lr_scale + (1.0 - min_lr_scale) * cosine)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)

@@ -21,6 +21,7 @@ from pipeline.steps.train import (
     _resolve_trainable_parameters,
     train_step,
 )
+from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
 class TinyAdapterLM(torch.nn.Module):
@@ -162,10 +163,10 @@ def _batches() -> tuple[list[dict[str, torch.Tensor]], dict[str, object]]:
 def test_resolve_trainable_parameters_reads_state_metadata(tmp_path: Path) -> None:
     model = TinyAdapterLM()
     context = _context(tmp_path, model)
-    context.state["objects"]["trainable_parameters"] = {
-        "names": ["adapter_"],
-        "stiefel_names": ["adapter_projector"],
-    }
+    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
+        names=["adapter_"],
+        stiefel_names=["adapter_projector"],
+    )
 
     named_params, stiefel_names = _resolve_trainable_parameters(model, context, {})
 
@@ -224,6 +225,87 @@ def test_train_step_updates_only_selected_adapter_params(tmp_path: Path, monkeyp
     assert (artifacts.step_dir / "train_meta.json").exists()
 
 
+def test_train_step_rebuilds_optimizer_after_quantization_materializes_params(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    torch.manual_seed(0)
+    model = TinyAdapterLM()
+    original_projector = model.adapter_projector.detach().clone()
+    original_b = model.adapter_B.detach().clone()
+
+    monkeypatch.setattr("pipeline.steps.train.load_token_batches", lambda **_: _batches())
+
+    def _fake_quantize(model, config, calibration_batches, device):
+        for module in model.modules():
+            for name, param in list(module._parameters.items()):
+                if param is None:
+                    continue
+                module._parameters[name] = torch.nn.Parameter(
+                    param.detach().clone(),
+                    requires_grad=param.requires_grad,
+                )
+        return model, {"backend": "fake"}
+
+    monkeypatch.setattr("pipeline.steps.train.run_qlip_quantization", _fake_quantize)
+
+    context = _context(tmp_path, model)
+    artifacts = _artifacts(tmp_path)
+    train_step(
+        context,
+        {
+            "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 4},
+            "optimizer": {"name": "adamw", "lr": 5e-2},
+            "parameter_patterns": ["adapter_"],
+            "stiefel_patterns": ["adapter_projector"],
+            "quantization": {
+                "backend": "qlip",
+                "method": "ptq",
+                "quantization_mode": "dynamic",
+                "weights": {"type": "int", "n_bit": 16, "symmetric": True, "granularity": "per-channel"},
+                "activations": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-token"},
+            },
+            "epochs": 1,
+            "max_steps": 2,
+        },
+        artifacts,
+    )
+
+    assert not torch.allclose(context.state["model"].adapter_projector, original_projector)
+    assert not torch.allclose(context.state["model"].adapter_B, original_b)
+
+
+def test_train_step_activates_generic_train_runtime(tmp_path: Path, monkeypatch) -> None:
+    class DummyRuntime:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.requires_quantized_training = False
+
+        def activate(self, context: RunContext) -> None:
+            self.calls += 1
+
+    monkeypatch.setattr("pipeline.steps.train.load_token_batches", lambda **_: _batches())
+
+    model = TinyAdapterLM()
+    context = _context(tmp_path, model)
+    context.state["objects"]["train_runtime"] = DummyRuntime()
+    artifacts = _artifacts(tmp_path)
+    train_step(
+        context,
+        {
+            "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 4},
+            "optimizer": {"name": "adamw", "lr": 5e-2},
+            "parameter_patterns": ["adapter_"],
+            "stiefel_patterns": ["adapter_projector"],
+            "epochs": 1,
+            "max_steps": 1,
+        },
+        artifacts,
+    )
+
+    assert context.state["objects"]["train_runtime"].calls == 1
+
+
 def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_path: Path) -> None:
     torch.manual_seed(0)
     model = TinySpinLM()
@@ -246,8 +328,15 @@ def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_p
     assert torch.allclose(model.model.layers[0].self_attn.q_proj.weight, q_proj_before)
     assert torch.allclose(model.model.layers[0].mlp.down_proj.weight, down_proj_before)
     assert hasattr(model, "_sq_R1")
-    assert context.state["objects"]["trainable_parameters"]["names"] == ["_sq_R1"]
-    assert context.state["objects"]["spinquant_trainable_runtime"]["activated"] is False
+    spec = context.state["objects"]["trainable_parameters"]
+    assert isinstance(spec, TrainableParametersSpec)
+    assert spec.names == ["_sq_R1", "_sq_R2_0"]
+    assert spec.stiefel_names == ["_sq_R1", "_sq_R2_0"]
+    runtime = context.state["objects"]["train_runtime"]
+    assert isinstance(runtime, SpinQuantTrainRuntime)
+    assert runtime.activated is False
+    assert runtime.r2_names == ["_sq_R2_0"]
+    assert hasattr(model, "_sq_R2_0")
 
 
 def test_r4_is_baked_before_down_proj_parametrization() -> None:
@@ -277,3 +366,34 @@ def test_r4_is_baked_before_down_proj_parametrization() -> None:
 
     actual_weight = linear.weight.detach().to(torch.float64)
     assert torch.allclose(actual_weight, expected_weight, atol=1e-8, rtol=1e-8)
+
+
+def test_trainable_r2_parametrization_uses_live_model_parameter() -> None:
+    torch.manual_seed(0)
+    model = TinySpinLM(hidden_size=4, intermediate_size=8)
+    fuse_layer_norms(model)
+    for param in model.parameters():
+        param.requires_grad_(False)
+        param.data = param.data.clone()
+
+    R1 = generate_orthogonal_matrix(model.config.hidden_size, "hadamard", device="cpu")
+    R2 = build_r2_rotations(model, mode="hadamard")
+    model.register_parameter("_sq_R1", torch.nn.Parameter(R1.to(dtype=torch.float32).clone()))
+    model.register_parameter("_sq_R2_0", torch.nn.Parameter(R2[0].to(dtype=torch.float32).clone()))
+    register_trainable_r1(
+        model,
+        model._sq_R1.detach(),
+        r2_rotations=R2,
+        r2_names=["_sq_R2_0"],
+        apply_r2=True,
+        apply_r4=False,
+    )
+
+    assert model._sq_R1.requires_grad
+    assert model._sq_R2_0.requires_grad
+    before = model.model.layers[0].self_attn.v_proj.weight.detach().clone()
+    with torch.no_grad():
+        model._sq_R2_0.mul_(-1.0)
+    after = model.model.layers[0].self_attn.v_proj.weight.detach().clone()
+
+    assert not torch.allclose(before, after)

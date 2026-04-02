@@ -440,9 +440,11 @@ class _RightMultiplyR1Parametrization(nn.Module):
         model: nn.Module,
         *,
         R2: torch.Tensor | None = None,
+        r2_name: str | None = None,
     ) -> None:
         super().__init__()
         self._model_ref = weakref.ref(model)
+        self._r2_name = r2_name
         if R2 is not None:
             self.register_buffer("R2", R2.to(torch.float64))
         else:
@@ -453,11 +455,12 @@ class _RightMultiplyR1Parametrization(nn.Module):
         model = self._model_ref()
         assert model is not None
         rotated = torch.matmul(weight.to(torch.float64), model._sq_R1.to(torch.float64))
-        if self.R2 is not None:
-            had_dim = self.R2.shape[0]
+        r2 = getattr(model, self._r2_name).to(torch.float64) if self._r2_name else self.R2
+        if r2 is not None:
+            had_dim = r2.shape[0]
             transposed_shape = rotated.t().shape
             temp = rotated.t().reshape(-1, transposed_shape[-1] // had_dim, had_dim)
-            rotated = (temp @ self.R2).reshape(transposed_shape).t()
+            rotated = (temp @ r2).reshape(transposed_shape).t()
         return rotated.to(dtype)
 
 
@@ -467,9 +470,11 @@ class _LeftMultiplyR1TransposeParametrization(nn.Module):
         model: nn.Module,
         *,
         R2: torch.Tensor | None = None,
+        r2_name: str | None = None,
     ) -> None:
         super().__init__()
         self._model_ref = weakref.ref(model)
+        self._r2_name = r2_name
         if R2 is not None:
             self.register_buffer("R2", R2.to(torch.float64))
         else:
@@ -483,11 +488,12 @@ class _LeftMultiplyR1TransposeParametrization(nn.Module):
             model._sq_R1.T.to(torch.float64),
             weight.to(torch.float64),
         )
-        if self.R2 is not None:
-            had_dim = self.R2.shape[0]
+        r2 = getattr(model, self._r2_name).to(torch.float64) if self._r2_name else self.R2
+        if r2 is not None:
+            had_dim = r2.shape[0]
             init_shape = rotated.shape
             temp = rotated.reshape(-1, init_shape[-1] // had_dim, had_dim)
-            rotated = (temp @ self.R2).reshape(init_shape)
+            rotated = (temp @ r2).reshape(init_shape)
         return rotated.to(dtype)
 
 
@@ -496,6 +502,7 @@ def register_trainable_r1(
     R1_init: torch.Tensor,
     *,
     r2_rotations: typing.Sequence[torch.Tensor] | None = None,
+    r2_names: typing.Sequence[str] | None = None,
     apply_r2: bool = True,
     apply_r4: bool = True,
 ) -> RotationHooksManager:
@@ -520,6 +527,11 @@ def register_trainable_r1(
             nn.Parameter(R1_init.to(device=R1_init.device, dtype=torch.float32).clone()),
         )
     model._sq_R1.requires_grad_(True)
+    if r2_names is not None:
+        for r2_name in r2_names:
+            if r2_name is None:
+                continue
+            getattr(model, r2_name).requires_grad_(True)
 
     handles: list[typing.Any] = []
 
@@ -551,6 +563,10 @@ def register_trainable_r1(
     if not apply_r2:
         r2_rotations = [None] * len(layers)
     assert r2_rotations is not None
+    if r2_names is None:
+        r2_names = [None] * len(layers)
+    if len(r2_names) != len(layers):
+        raise ValueError(f"Expected {len(layers)} R2 parameter names, got {len(r2_names)}.")
 
     if apply_r4:
         for layer in model.model.layers:
@@ -558,7 +574,7 @@ def register_trainable_r1(
             # down_proj weights first, then apply dynamic R1 via parametrization.
             apply_hadamard_to_linear(layer.mlp.down_proj, had_dim=-1, output=False)
 
-    for layer, R2 in zip(layers, r2_rotations):
+    for layer, R2, r2_name in zip(layers, r2_rotations, r2_names):
         for proj in (
             layer.self_attn.q_proj,
             layer.self_attn.k_proj,
@@ -575,14 +591,14 @@ def register_trainable_r1(
         parametrize.register_parametrization(
             layer.self_attn.v_proj,
             "weight",
-            _RightMultiplyR1Parametrization(model, R2=R2),
+            _RightMultiplyR1Parametrization(model, R2=R2, r2_name=r2_name),
             unsafe=True,
         )
 
         parametrize.register_parametrization(
             layer.self_attn.o_proj,
             "weight",
-            _LeftMultiplyR1TransposeParametrization(model, R2=R2),
+            _LeftMultiplyR1TransposeParametrization(model, R2=R2, r2_name=r2_name),
             unsafe=True,
         )
         parametrize.register_parametrization(

@@ -4,6 +4,7 @@ from typing import Any
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
 def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -44,10 +45,33 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
         _setup_trainable_r1(model, context, config, rotations_cfg, artifacts)
         return
 
+    _prepare_inference_spinquant(
+        model=model,
+        context=context,
+        config=config,
+        artifacts=artifacts,
+        rotations_cfg=rotations_cfg,
+        online_hadamard=online_hadamard,
+        residual_mode=residual_mode,
+    )
+
+
+def _prepare_inference_spinquant(
+    *,
+    model: Any,
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+    rotations_cfg: dict[str, Any],
+    online_hadamard: bool,
+    residual_mode: str,
+) -> None:
+    import torch
+
     r1_cfg = rotations_cfg.get("r1")
     if not r1_cfg:
         log.info(
-            f"method: {method}  |  fuse_norms: {fuse_norms}  |  "
+            f"method: {config.get('method')}  |  fuse_norms: {config.get('fuse_norms', True)}  |  "
             "baseline_only: true"
         )
         log.info("no rotations.r1 configured; leaving model in fused-only baseline state")
@@ -58,8 +82,8 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
         artifacts.metrics["apply_r2"] = False
         artifacts.metrics["apply_r4"] = False
         artifacts.metrics["online_hadamard"] = False
-        artifacts.metrics["method"] = method
-        artifacts.metrics["fuse_norms"] = fuse_norms
+        artifacts.metrics["method"] = config.get("method")
+        artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
         return
 
     # --- R1 rotation --------------------------------------------------------
@@ -67,7 +91,7 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
     apply_r2 = bool(r2_cfg.get("enabled", True))
     apply_r4 = bool(config.get("apply_r4", True))
     log.info(
-        f"method: {method}  |  fuse_norms: {fuse_norms}  |  "
+        f"method: {config.get('method')}  |  fuse_norms: {config.get('fuse_norms', True)}  |  "
         f"online_hadamard: {online_hadamard}  |  residual_mode: {residual_mode}  |  "
         f"apply_r2: {apply_r2}  |  apply_r4: {apply_r4}"
     )
@@ -161,8 +185,8 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
         context.state["objects"]["down_proj_hadamard_hooks"] = None
         artifacts.metrics["online_hadamard"] = False
 
-    artifacts.metrics["method"] = method
-    artifacts.metrics["fuse_norms"] = fuse_norms
+    artifacts.metrics["method"] = config.get("method")
+    artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
 
 
 def _setup_trainable_r1(
@@ -189,6 +213,7 @@ def _setup_trainable_r1(
     torch.manual_seed(context.seed)
     R1_init = generate_orthogonal_matrix(hidden_size, mode, device=device)
     r2_rotations = build_r2_rotations(model, mode=r2_mode) if apply_r2 else []
+    r2_names: list[str] = []
     for param in model.parameters():
         param.requires_grad_(False)
         param.data = param.data.clone()
@@ -196,15 +221,23 @@ def _setup_trainable_r1(
         "_sq_R1",
         torch.nn.Parameter(R1_init.to(device=device, dtype=torch.float32).clone()),
     )
+    if apply_r2:
+        for idx, r2 in enumerate(r2_rotations):
+            name = f"_sq_R2_{idx}"
+            model.register_parameter(
+                name,
+                torch.nn.Parameter(r2.to(device=device, dtype=torch.float32).clone()),
+            )
+            r2_names.append(name)
     log.info(f"initialized train-time R1 ({mode}, dim={hidden_size}) without offline baking")
 
-    context.state["objects"]["trainable_parameters"] = {
-        "names": ["_sq_R1"],
-        "stiefel_names": ["_sq_R1"],
-    }
+    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
+        names=["_sq_R1", *r2_names],
+        stiefel_names=["_sq_R1", *r2_names],
+    )
     context.state["objects"]["spinquant_rotations"] = {
         "R1": model._sq_R1,
-        "R2": list(r2_rotations),
+        "R2": [getattr(model, name) for name in r2_names] if r2_names else list(r2_rotations),
         "path": None,
     }
     context.state["objects"]["down_proj_hadamard_hooks"] = getattr(
@@ -212,15 +245,15 @@ def _setup_trainable_r1(
         "_spinquant_down_proj_hadamard_hooks",
         None,
     )
-    context.state["objects"]["spinquant_trainable_runtime"] = {
-        "r2_rotations": list(r2_rotations),
-        "apply_r2": apply_r2,
-        "apply_r4": apply_r4,
-        "activated": False,
-    }
+    context.state["objects"]["train_runtime"] = SpinQuantTrainRuntime(
+        r2_rotations=list(r2_rotations),
+        r2_names=list(r2_names),
+        apply_r2=apply_r2,
+        apply_r4=apply_r4,
+    )
 
     log.info(
-        f"trainable _sq_R1 initialized  |  dim: {hidden_size}  |  device: {device}  |  apply_r4: {apply_r4}"
+        f"trainable rotations initialized  |  R1 dim: {hidden_size}  |  R2 count: {len(r2_names)}  |  device: {device}  |  apply_r4: {apply_r4}"
     )
 
     artifacts.metrics["method"] = config.get("method", "spinquant")
