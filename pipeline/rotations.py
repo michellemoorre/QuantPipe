@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import typing
+import weakref
 
 import torch
 import torch.nn as nn
+from torch.nn.utils import parametrize
 
 ResidualRotationMode = typing.Literal["weights", "runtime_hooks"]
 
@@ -430,6 +432,170 @@ def apply_residual_rotation(
         register_residual_rotation_hooks(model, R1)
         return True
     raise ValueError(f"Unsupported residual rotation mode: {residual_mode!r}")
+
+
+class _RightMultiplyR1Parametrization(nn.Module):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        R2: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self._model_ref = weakref.ref(model)
+        if R2 is not None:
+            self.register_buffer("R2", R2.to(torch.float64))
+        else:
+            self.R2 = None
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        dtype = weight.dtype
+        model = self._model_ref()
+        assert model is not None
+        rotated = torch.matmul(weight.to(torch.float64), model._sq_R1.to(torch.float64))
+        if self.R2 is not None:
+            had_dim = self.R2.shape[0]
+            transposed_shape = rotated.t().shape
+            temp = rotated.t().reshape(-1, transposed_shape[-1] // had_dim, had_dim)
+            rotated = (temp @ self.R2).reshape(transposed_shape).t()
+        return rotated.to(dtype)
+
+
+class _LeftMultiplyR1TransposeParametrization(nn.Module):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        R2: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self._model_ref = weakref.ref(model)
+        if R2 is not None:
+            self.register_buffer("R2", R2.to(torch.float64))
+        else:
+            self.R2 = None
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        dtype = weight.dtype
+        model = self._model_ref()
+        assert model is not None
+        rotated = torch.matmul(
+            model._sq_R1.T.to(torch.float64),
+            weight.to(torch.float64),
+        )
+        if self.R2 is not None:
+            had_dim = self.R2.shape[0]
+            init_shape = rotated.shape
+            temp = rotated.reshape(-1, init_shape[-1] // had_dim, had_dim)
+            rotated = (temp @ self.R2).reshape(init_shape)
+        return rotated.to(dtype)
+
+
+def register_trainable_r1(
+    model: nn.Module,
+    R1_init: torch.Tensor,
+    *,
+    r2_rotations: typing.Sequence[torch.Tensor] | None = None,
+    apply_r2: bool = True,
+    apply_r4: bool = True,
+) -> RotationHooksManager:
+    """Register train-time SpinQuant R1 without baking it into model weights.
+
+    This matches the original training path more closely than offline weight
+    baking: the learnable orthogonal matrix lives as the rotation itself and is
+    applied dynamically through residual-stream hooks plus weight
+    parametrizations. QLIP fake-quant then observes the rotated weights.
+    """
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    if hasattr(model, "_spinquant_trainable_r1_hooks"):
+        manager = getattr(model, "_spinquant_trainable_r1_hooks")
+        if manager is not None:
+            return manager
+
+    if not hasattr(model, "_sq_R1"):
+        model.register_parameter(
+            "_sq_R1",
+            nn.Parameter(R1_init.to(device=R1_init.device, dtype=torch.float32).clone()),
+        )
+    model._sq_R1.requires_grad_(True)
+
+    handles: list[typing.Any] = []
+
+    def _post_embed(
+        _module: nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = output.dtype
+        return torch.matmul(output.to(torch.float64), model._sq_R1.to(torch.float64)).to(dtype)
+
+    def _post_final_norm(
+        _module: nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = output.dtype
+        return torch.matmul(
+            output.to(torch.float64),
+            model._sq_R1.T.to(torch.float64),
+        ).to(dtype)
+
+    handles.append(model.model.embed_tokens.register_forward_hook(_post_embed))
+    handles.append(model.model.norm.register_forward_hook(_post_final_norm))
+
+    layers = list(model.model.layers)
+    if apply_r2 and r2_rotations is None:
+        r2_rotations = build_r2_rotations(model, mode="hadamard")
+    if not apply_r2:
+        r2_rotations = [None] * len(layers)
+    assert r2_rotations is not None
+
+    for layer, R2 in zip(layers, r2_rotations):
+        for proj in (
+            layer.self_attn.q_proj,
+            layer.self_attn.k_proj,
+            layer.mlp.gate_proj,
+            layer.mlp.up_proj,
+        ):
+            parametrize.register_parametrization(
+                proj,
+                "weight",
+                _RightMultiplyR1Parametrization(model),
+                unsafe=True,
+            )
+
+        parametrize.register_parametrization(
+            layer.self_attn.v_proj,
+            "weight",
+            _RightMultiplyR1Parametrization(model, R2=R2),
+            unsafe=True,
+        )
+
+        parametrize.register_parametrization(
+            layer.self_attn.o_proj,
+            "weight",
+            _LeftMultiplyR1TransposeParametrization(model, R2=R2),
+            unsafe=True,
+        )
+        parametrize.register_parametrization(
+            layer.mlp.down_proj,
+            "weight",
+            _LeftMultiplyR1TransposeParametrization(model),
+            unsafe=True,
+        )
+
+    if apply_r4:
+        for layer in model.model.layers:
+            apply_hadamard_to_linear(layer.mlp.down_proj, had_dim=-1, output=False)
+        setattr(model, "_spinquant_down_proj_hadamard_hooks", register_down_proj_hadamard_hooks(model))
+    else:
+        setattr(model, "_spinquant_down_proj_hadamard_hooks", None)
+
+    manager = RotationHooksManager(handles)
+    setattr(model, "_spinquant_trainable_r1_hooks", manager)
+    return manager
 
 
 def rotate_attention_inputs(layer: nn.Module, R1: torch.Tensor) -> None:

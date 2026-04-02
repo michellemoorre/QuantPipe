@@ -8,6 +8,8 @@ import torch
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
+from pipeline.rotations import register_trainable_r1
+from pipeline.steps.quantize import run_qlip_quantization
 
 
 def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -48,6 +50,44 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
     if not train_batches:
         raise ValueError("train step could not build any batches.")
+
+    quantization_cfg = config.get("quantization")
+    requires_quantized_training = any(name == "_sq_R1" for name, _ in named_params)
+    if requires_quantized_training:
+        runtime_cfg = context.state.get("objects", {}).get("spinquant_trainable_runtime") or {}
+        if not runtime_cfg.get("activated", False):
+            log.info("activating train-time SpinQuant rotations ...")
+            register_trainable_r1(
+                model,
+                model._sq_R1.detach(),
+                r2_rotations=runtime_cfg.get("r2_rotations"),
+                apply_r2=bool(runtime_cfg.get("apply_r2", True)),
+                apply_r4=bool(runtime_cfg.get("apply_r4", True)),
+            )
+            runtime_cfg["activated"] = True
+            context.state["objects"]["spinquant_trainable_runtime"] = runtime_cfg
+            context.state["objects"]["down_proj_hadamard_hooks"] = getattr(
+                model,
+                "_spinquant_down_proj_hadamard_hooks",
+                None,
+            )
+    if quantization_cfg:
+        log.info("setting up QLIP fake-quant for train-time rotation optimization ...")
+        model, qlip_meta = run_qlip_quantization(
+            model=model,
+            config=_merge_train_quantization_config(quantization_cfg, data_cfg),
+            calibration_batches=train_batches,
+            device=device,
+        )
+        context.state["model"] = model
+        qlip_dir = artifacts.step_dir / "qlip"
+        qlip_dir.mkdir(parents=True, exist_ok=True)
+        context.write_json(qlip_dir / "config.json", qlip_meta)
+    elif requires_quantized_training:
+        raise ValueError(
+            "SpinQuant rotation training requires train.quantization so QLIP fake-quant is "
+            "active inside the optimization loop."
+        )
 
     grad_clip = config.get("grad_clip_norm")
     model.train()
@@ -100,6 +140,7 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     artifacts.metrics["loss_initial"] = losses[0]
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
+    artifacts.metrics["quantized_training"] = bool(quantization_cfg)
 
 
 def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch.Tensor:
@@ -123,6 +164,17 @@ def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch
 
 def _adapter_state_dict(named_params: list[tuple[str, torch.nn.Parameter]]) -> dict[str, torch.Tensor]:
     return {name: param.detach().cpu() for name, param in named_params}
+
+
+def _merge_train_quantization_config(
+    quantization_cfg: dict[str, Any],
+    train_data_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    merged = dict(quantization_cfg)
+    merged.setdefault("backend", "qlip")
+    merged.setdefault("method", "ptq")
+    merged.setdefault("data", dict(train_data_cfg))
+    return merged
 
 
 def _resolve_trainable_parameters(

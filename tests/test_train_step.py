@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.rotations import fuse_layer_norms
+from pipeline.steps.prepare import _setup_trainable_r1
 from pipeline.steps.train import (
     CayleySGD,
     _build_optimizer,
@@ -39,6 +41,87 @@ class TinyAdapterLM(torch.nn.Module):
             shift_labels = labels[:, 1:].reshape(-1)
             loss = torch.nn.functional.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
         return SimpleNamespace(loss=loss, logits=logits)
+
+
+class TinySpinAttention(torch.nn.Module):
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.q_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.v_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mixed = torch.tanh(self.q_proj(x) + self.k_proj(x) + self.v_proj(x))
+        return self.o_proj(mixed)
+
+
+class TinySpinMLP(torch.nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.gate_proj = torch.nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = torch.nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = torch.nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(torch.sigmoid(self.gate_proj(x)) * self.up_proj(x))
+
+
+class TinySpinLayer(torch.nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.input_layernorm = TinyRMSNorm(hidden_size)
+        self.post_attention_layernorm = TinyRMSNorm(hidden_size)
+        self.self_attn = TinySpinAttention(hidden_size)
+        self.mlp = TinySpinMLP(hidden_size, intermediate_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x))
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
+
+class TinySpinLM(torch.nn.Module):
+    def __init__(self, vocab_size: int = 17, hidden_size: int = 4, intermediate_size: int = 8) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+        )
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+        self.model.layers = torch.nn.ModuleList([TinySpinLayer(hidden_size, intermediate_size)])
+        self.model.norm = TinyRMSNorm(hidden_size)
+        self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None):
+        hidden = self.model.embed_tokens(input_ids)
+        for layer in self.model.layers:
+            hidden = layer(hidden)
+        hidden = self.model.norm(hidden)
+        logits = self.lm_head(hidden)
+
+        loss = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1])
+            shift_labels = labels[:, 1:].reshape(-1)
+            loss = torch.nn.functional.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+        return SimpleNamespace(loss=loss, logits=logits)
+
+
+class TinyRMSNorm(torch.nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        x = x.to(torch.float32)
+        variance = x.pow(2).mean(dim=-1, keepdim=True)
+        return (x * torch.rsqrt(variance + self.eps) * self.weight).to(dtype)
 
 
 def _artifacts(tmp_path: Path) -> StepArtifacts:
@@ -132,3 +215,29 @@ def test_train_step_updates_only_selected_adapter_params(tmp_path: Path, monkeyp
     assert artifacts.metrics["completed_steps"] == 3
     assert (artifacts.step_dir / "adapter_state.pt").exists()
     assert (artifacts.step_dir / "train_meta.json").exists()
+
+
+def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    model = TinySpinLM()
+    fuse_layer_norms(model)
+    for param in model.parameters():
+        param.data = param.data.clone()
+    q_proj_before = model.model.layers[0].self_attn.q_proj.weight.detach().clone()
+    down_proj_before = model.model.layers[0].mlp.down_proj.weight.detach().clone()
+
+    context = _context(tmp_path, model)
+    artifacts = _artifacts(tmp_path)
+    _setup_trainable_r1(
+        model,
+        context,
+        {"method": "spinquant", "fuse_norms": True, "apply_r4": False},
+        {"r1": {"mode": "hadamard"}},
+        artifacts,
+    )
+
+    assert torch.allclose(model.model.layers[0].self_attn.q_proj.weight, q_proj_before)
+    assert torch.allclose(model.model.layers[0].mlp.down_proj.weight, down_proj_before)
+    assert hasattr(model, "_sq_R1")
+    assert context.state["objects"]["trainable_parameters"]["names"] == ["_sq_R1"]
+    assert context.state["objects"]["spinquant_trainable_runtime"]["activated"] is False

@@ -40,7 +40,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     log.info("running quantization ...")
-    quantized_model, qlip_meta = _run_qlip_quantization(
+    quantized_model, qlip_meta = run_qlip_quantization(
         model=model,
         config=config,
         calibration_batches=calibration_batches,
@@ -55,7 +55,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     artifacts.metrics["method"] = method
 
 
-def _run_qlip_quantization(
+def run_qlip_quantization(
     model: Any,
     config: dict[str, Any],
     calibration_batches: list[dict[str, Any]],
@@ -130,7 +130,7 @@ def _run_qlip_quantization(
     )
     PostTrainingQuantization.configure_model(model)
 
-    if calibration_batches:
+    if calibration_batches and quantization_mode != "dynamic":
         with torch.no_grad():
             for batch in log.progress(calibration_batches, "calibration", total=len(calibration_batches)):
                 batch = {k: v.to(device) for k, v in batch.items()}

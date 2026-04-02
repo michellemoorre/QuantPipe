@@ -1,0 +1,81 @@
+run:
+  name: llama3_2_1b_spinquant_train
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_1b_fp16
+
+  - step: prepare
+    name: init_rotations
+    use: spinquant_trainable_r1
+
+  - step: eval
+    name: eval_before_train
+    use: wiki_ppl
+
+  - step: train
+    name: train_r1
+    use: spinquant_r1_train
+
+  - step: eval
+    name: eval_after_train
+    use: wiki_ppl
+
+load:
+  llama3_2_1b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-1B
+    dtype: float16
+    device: cuda
+
+prepare:
+  spinquant_trainable_r1:
+    method: spinquant
+    fuse_norms: true
+    trainable: true
+    rotations:
+      r1:
+        mode: hadamard
+
+train:
+  spinquant_r1_train:
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 128
+      seq_len: 512
+      sample_mode: joined_random_windows
+    optimizer:
+      name: cayley_sgd
+      lr: 1.5e-3
+      momentum: 0.9
+    quantization:
+      backend: qlip
+      method: ptq
+      quantization_mode: dynamic
+      exclude_lm_head: true
+      weights:
+        type: int
+        n_bit: 16
+        symmetric: true
+        granularity: per-channel
+      activations:
+        type: int
+        n_bit: 4
+        symmetric: true
+        granularity: per-token
+    epochs: 1
+    max_steps: 100
+    grad_clip_norm: 1.0
+
+eval:
+  wiki_ppl:
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+      sample_mode: joined_chunks
+    metrics:
+      perplexity: {}
