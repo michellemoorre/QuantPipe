@@ -7,6 +7,7 @@ from typing import Any
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.eval import eval_step
 from pipeline.steps.load import load_step
+from pipeline.steps.train import train_step
 from pipeline.steps.quantize import quantize_step
 
 StepFn = Callable[[RunContext, dict[str, Any], StepArtifacts], None]
@@ -32,6 +33,7 @@ def set_global_seed(seed: int) -> None:
 
 STEP_REGISTRY: dict[str, StepFn] = {
     "load": load_step,
+    "train": train_step,
     "quantize": quantize_step,
     "eval": eval_step,
 }
