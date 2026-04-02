@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pipeline.logging as log
+from pipeline.context import RunContext, StepArtifacts
+
+
+def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
+    method = config.get("method")
+    if method != "spinquant":
+        raise ValueError(f"Unsupported prepare.method: {method}")
+
+    model = context.state.get("model")
+    if model is None:
+        raise RuntimeError("prepare step requires model in runtime state.")
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("torch is required for prepare.") from exc
+
+    from pipeline.rotations import (
+        apply_r1_rotation,
+        build_r2_rotations,
+        fuse_layer_norms,
+        generate_orthogonal_matrix,
+        register_down_proj_hadamard_hooks,
+    )
+
+    fuse_norms = config.get("fuse_norms", True)
+    rotations_cfg = config.get("rotations") or {}
+    online_hadamard = config.get("online_hadamard", True)
+    residual_mode = config.get("residual_mode", "runtime_hooks")
+
+    if not fuse_norms:
+        raise ValueError("SpinQuant prepare requires fuse_norms: true for equivalence.")
+
+    # --- Norm fusion --------------------------------------------------------
+    log.info("fusing layer norms into adjacent linears ...")
+    fuse_layer_norms(model)
+
+    r1_cfg = rotations_cfg.get("r1")
+    if not r1_cfg:
+        log.info(
+            f"method: {method}  |  fuse_norms: {fuse_norms}  |  "
+            "baseline_only: true"
+        )
+        log.info("no rotations.r1 configured; leaving model in fused-only baseline state")
+        context.state["objects"]["spinquant_runtime_r1_hooks"] = None
+        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        artifacts.metrics["rotation_mode"] = None
+        artifacts.metrics["residual_mode"] = None
+        artifacts.metrics["apply_r2"] = False
+        artifacts.metrics["apply_r4"] = False
+        artifacts.metrics["online_hadamard"] = False
+        artifacts.metrics["method"] = method
+        artifacts.metrics["fuse_norms"] = fuse_norms
+        return
+
+    # --- R1 rotation --------------------------------------------------------
+    r2_cfg = (rotations_cfg.get("r2") or {}) if rotations_cfg else {}
+    apply_r2 = bool(r2_cfg.get("enabled", True))
+    apply_r4 = bool(config.get("apply_r4", True))
+    log.info(
+        f"method: {method}  |  fuse_norms: {fuse_norms}  |  "
+        f"online_hadamard: {online_hadamard}  |  residual_mode: {residual_mode}  |  "
+        f"apply_r2: {apply_r2}  |  apply_r4: {apply_r4}"
+    )
+
+    mode = r1_cfg["mode"]
+    hidden_size = model.config.hidden_size
+    device = next(model.parameters()).device
+
+    if mode in ("hadamard", "random"):
+        log.info(f"generating R1 ({mode}, dim={hidden_size}) ...")
+        torch.manual_seed(context.seed)
+        R1 = generate_orthogonal_matrix(hidden_size, mode, device=device)
+        r2_mode = r2_cfg.get("mode", mode)
+        r2_rotations = build_r2_rotations(model, mode=r2_mode) if apply_r2 else []
+        rotation_source = None
+        rotation_mode = mode
+    else:
+        log.info(f"loading rotations from {mode} ...")
+        ckpt = torch.load(mode, map_location=device, weights_only=True)
+        R1 = ckpt["R1"].to(dtype=torch.float64, device=device)
+        r2_raw = ckpt.get("R2")
+        if apply_r2 and r2_raw is None:
+            raise ValueError("Rotation checkpoint must contain 'R2' for each layer.")
+        r2_rotations = (
+            [tensor.to(dtype=torch.float64, device=device) for tensor in r2_raw]
+            if apply_r2
+            else []
+        )
+        rotation_source = mode
+        rotation_mode = "checkpoint"
+        r2_mode = "checkpoint"
+
+    log.info(f"applying rotations ({model.config.num_hidden_layers} layers) ...")
+    rotation_meta = apply_r1_rotation(
+        model,
+        R1,
+        r2_rotations=r2_rotations,
+        r2_mode=r2_mode,
+        residual_mode=residual_mode,
+        apply_r2=apply_r2,
+        apply_r4=apply_r4,
+    )
+
+    rotation_path = artifacts.step_dir / "rotation.pt"
+    torch.save(
+        {
+            "R1": R1.cpu(),
+            "R2": [tensor.cpu() for tensor in r2_rotations],
+        },
+        rotation_path,
+    )
+    log.info(f"saved rotations → {rotation_path}")
+    context.state["objects"]["spinquant_rotations"] = {
+        "R1": R1,
+        "R2": list(r2_rotations),
+        "path": rotation_path,
+    }
+    context.state["objects"]["spinquant_runtime_r1_hooks"] = getattr(
+        model,
+        "_spinquant_residual_rotation_hooks",
+        None,
+    )
+
+    context.write_json(
+        artifacts.step_dir / "rotation_meta.json",
+        {
+            "mode": rotation_mode,
+            "source": rotation_source,
+            "seed": context.seed,
+            "has_r2": apply_r2,
+            "r2_layers": len(r2_rotations),
+            **rotation_meta,
+        },
+    )
+    artifacts.metrics["rotation_mode"] = rotation_mode
+    artifacts.metrics["residual_mode"] = residual_mode
+    artifacts.metrics["apply_r2"] = apply_r2
+    artifacts.metrics["apply_r4"] = apply_r4
+
+    if apply_r4 and not online_hadamard:
+        raise ValueError(
+            "SpinQuant prepare requires online_hadamard: true to compensate down_proj."
+        )
+
+    if apply_r4:
+        log.info("registering online Hadamard hooks on down_proj ...")
+        manager = register_down_proj_hadamard_hooks(model)
+        context.state["objects"]["down_proj_hadamard_hooks"] = manager
+        artifacts.metrics["online_hadamard"] = True
+    else:
+        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        artifacts.metrics["online_hadamard"] = False
+
+    artifacts.metrics["method"] = method
+    artifacts.metrics["fuse_norms"] = fuse_norms

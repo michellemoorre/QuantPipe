@@ -132,6 +132,10 @@ eval:
       perplexity: {}
       activations_match:
         reference: runs/llama1b_fp16_baseline/steps/fp16_eval/activations
+        align_basis: residual_r1
+        max_abs_diff: 0.1
+        mean_abs_diff: 0.002
+        require_all_layers: true
 ```
 
 ---
@@ -298,16 +302,25 @@ activations/
 metrics:
   activations_match:
     reference: runs/<run>/steps/<step>/activations
+    align_basis: residual_r1
+    max_abs_diff: 0.1
+    mean_abs_diff: 0.002
+    require_all_layers: true
 ```
 
 Output:
 
 ```json
 {
-  "layer_00_mlp": {
-    "max_abs_diff": 1.4e-5,
-    "mean_abs_diff": 3.2e-7
-  }
+  "layers": {
+    "layer_00_mlp": {
+      "max_abs_diff": 1.4e-5,
+      "mean_abs_diff": 3.2e-7
+    }
+  },
+  "compared_layer_count": 1,
+  "missing_in_reference": [],
+  "missing_in_current": []
 }
 ```
 

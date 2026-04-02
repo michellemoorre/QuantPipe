@@ -98,7 +98,12 @@ def write_activations(
     return output_dir
 
 
-def compare_activations(current_dir: Path, reference_dir: Path) -> dict[str, Any]:
+def compare_activations(
+    current_dir: Path,
+    reference_dir: Path,
+    *,
+    current_align_basis_r1: Any | None = None,
+) -> dict[str, Any]:
     import torch
     from safetensors.torch import load_file
 
@@ -108,15 +113,70 @@ def compare_activations(current_dir: Path, reference_dir: Path) -> dict[str, Any
     current_meta = json.loads((current_dir / "meta.json").read_text(encoding="utf-8"))
     reference_meta = json.loads((reference_dir / "meta.json").read_text(encoding="utf-8"))
 
-    results: dict[str, Any] = {}
-    for layer_name in current_meta["layers"]:
-        if layer_name not in reference_meta["layers"]:
-            continue
+    current_layers = current_meta["layers"]
+    reference_layers = reference_meta["layers"]
+    current_names = set(current_layers)
+    reference_names = set(reference_layers)
+
+    compared_names = sorted(current_names & reference_names)
+    results: dict[str, Any] = {
+        "layers": {},
+        "compared_layer_count": len(compared_names),
+        "missing_in_reference": sorted(current_names - reference_names),
+        "missing_in_current": sorted(reference_names - current_names),
+    }
+    for layer_name in compared_names:
         current_tensor = load_file(str(current_dir / f"{layer_name}.safetensors"))["activations"]
         reference_tensor = load_file(str(reference_dir / f"{layer_name}.safetensors"))["activations"]
-        diff = (current_tensor.to(torch.float32) - reference_tensor.to(torch.float32)).abs()
-        results[layer_name] = {
+        if tuple(current_tensor.shape) != tuple(reference_tensor.shape):
+            raise ValueError(
+                f"Activation shape mismatch for {layer_name}: "
+                f"current={tuple(current_tensor.shape)} vs reference={tuple(reference_tensor.shape)}"
+            )
+        current_tensor = current_tensor.to(torch.float32)
+        reference_tensor = reference_tensor.to(torch.float32)
+        if current_align_basis_r1 is not None:
+            current_tensor = torch.matmul(current_tensor, current_align_basis_r1.T.to(current_tensor))
+        diff = (current_tensor - reference_tensor).abs()
+        results["layers"][layer_name] = {
             "max_abs_diff": float(diff.max()),
             "mean_abs_diff": float(diff.mean()),
         }
     return results
+
+
+def validate_activation_match(
+    match_results: dict[str, Any],
+    *,
+    max_abs_diff: float | None = None,
+    mean_abs_diff: float | None = None,
+    require_all_layers: bool = True,
+) -> None:
+    if match_results["compared_layer_count"] == 0:
+        raise AssertionError("Activation match compared zero layers.")
+
+    missing_problems: list[str] = []
+    if require_all_layers and match_results["missing_in_reference"]:
+        missing_problems.append(
+            "missing in reference: " + ", ".join(match_results["missing_in_reference"])
+        )
+    if require_all_layers and match_results["missing_in_current"]:
+        missing_problems.append(
+            "missing in current: " + ", ".join(match_results["missing_in_current"])
+        )
+    if missing_problems:
+        raise AssertionError("Activation layer mismatch: " + " | ".join(missing_problems))
+
+    failures: list[str] = []
+    for layer_name, layer_metrics in match_results["layers"].items():
+        if max_abs_diff is not None and layer_metrics["max_abs_diff"] > max_abs_diff:
+            failures.append(
+                f"{layer_name}: max_abs_diff={layer_metrics['max_abs_diff']:.4e} > {max_abs_diff:.4e}"
+            )
+        if mean_abs_diff is not None and layer_metrics["mean_abs_diff"] > mean_abs_diff:
+            failures.append(
+                f"{layer_name}: mean_abs_diff={layer_metrics['mean_abs_diff']:.4e} > {mean_abs_diff:.4e}"
+            )
+
+    if failures:
+        raise AssertionError("Activation match thresholds exceeded: " + " | ".join(failures[:8]))

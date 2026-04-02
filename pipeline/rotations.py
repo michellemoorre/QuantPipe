@@ -1,0 +1,608 @@
+"""SpinQuant rotation utilities implemented in pure PyTorch."""
+
+from __future__ import annotations
+
+import typing
+
+import torch
+import torch.nn as nn
+
+ResidualRotationMode = typing.Literal["weights", "runtime_hooks"]
+
+
+# ---------------------------------------------------------------------------
+# Hadamard utilities
+# ---------------------------------------------------------------------------
+
+
+def is_pow2(n: int) -> bool:
+    return (n & (n - 1) == 0) and (n > 0)
+
+
+# --- Literal Hadamard matrices for non-power-of-2 dimensions ---------------
+# Source: http://www.neilsloane.com/hadamard/index.html
+# Compact encoding: each row is a list of ±1 ints.
+
+
+def _had12() -> torch.Tensor:
+    return torch.tensor([
+        [+1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],
+        [+1,+1,-1,+1,-1,-1,-1,+1,+1,+1,-1,+1],
+        [+1,+1,+1,-1,+1,-1,-1,-1,+1,+1,+1,-1],
+        [+1,-1,+1,+1,-1,+1,-1,-1,-1,+1,+1,+1],
+        [+1,+1,-1,+1,+1,-1,+1,-1,-1,-1,+1,+1],
+        [+1,+1,+1,-1,+1,+1,-1,+1,-1,-1,-1,+1],
+        [+1,+1,+1,+1,-1,+1,+1,-1,+1,-1,-1,-1],
+        [+1,-1,+1,+1,+1,-1,+1,+1,-1,+1,-1,-1],
+        [+1,-1,-1,+1,+1,+1,-1,+1,+1,-1,+1,-1],
+        [+1,-1,-1,-1,+1,+1,+1,-1,+1,+1,-1,+1],
+        [+1,+1,-1,-1,-1,+1,+1,+1,-1,+1,+1,-1],
+        [+1,-1,+1,-1,-1,-1,+1,+1,+1,-1,+1,+1],
+    ], dtype=torch.float32)
+
+
+def _had20() -> torch.Tensor:
+    # 20×20 Hadamard — Paley construction
+    rows = [
+        [+1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],
+        [+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1],
+        [+1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,-1],
+        [+1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1],
+        [+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1],
+        [+1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1],
+        [+1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1],
+        [+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1],
+        [+1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1],
+        [+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1,+1],
+        [+1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1,-1],
+        [+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1,+1],
+        [+1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,-1],
+        [+1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1],
+        [+1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1],
+        [+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1],
+        [+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1],
+        [+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1,+1],
+        [+1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,+1,-1],
+        [+1,+1,+1,+1,-1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,-1,-1,+1,-1],
+    ]
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+def _had28() -> torch.Tensor:
+    # 28×28 Hadamard — Paley-type
+    rows = [
+        [+1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],
+        [+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1,-1,-1],
+        [+1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1,-1],
+        [+1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1],
+        [+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1],
+        [+1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,-1],
+        [+1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1],
+        [+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1],
+        [+1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1],
+        [+1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1],
+        [+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1],
+        [+1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,-1],
+        [+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1],
+        [+1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,-1],
+        [+1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,+1],
+        [+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1],
+        [+1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1],
+        [+1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1],
+        [+1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1],
+        [+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1],
+        [+1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1],
+        [+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1],
+        [+1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1],
+        [+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1],
+        [+1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,-1],
+        [+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1],
+        [+1,+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1],
+        [+1,+1,+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,-1],
+    ]
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+# Dispatch table: dimension → (matrix_fn, K)
+# Additional kernels (36, 40, 44, 52, 60, 108, 140, 156, 172) can be added
+# from Sloane's database when needed for models with non-power-of-2 dimensions.
+_HAD_KERNELS: dict[int, tuple[typing.Callable[[], torch.Tensor], int]] = {
+    12: (_had12, 12),
+    20: (_had20, 20),
+    28: (_had28, 28),
+}
+
+
+def get_hadK(n: int, transpose: bool = False) -> tuple[torch.Tensor | None, int]:
+    """Return (hadK, K) for the Hadamard decomposition of dimension *n*.
+
+    For power-of-2 *n*, returns (None, 1) — pure butterfly is sufficient.
+    For composite *n = K * 2^m*, returns a K×K Hadamard kernel.
+    """
+    for K in sorted(_HAD_KERNELS, reverse=True):
+        if n % K == 0 and is_pow2(n // K):
+            mat_fn, _ = _HAD_KERNELS[K]
+            hadK = mat_fn()
+            if transpose:
+                hadK = hadK.T.contiguous()
+            return hadK, K
+    assert is_pow2(n), (
+        f"Dimension {n} is not supported: not a power of 2 and no matching "
+        f"Hadamard kernel found. Supported kernels: {sorted(_HAD_KERNELS)}"
+    )
+    return None, 1
+
+
+def matmul_hadU(X: torch.Tensor, transpose: bool = False) -> torch.Tensor:
+    """Multiply *X* by an (unnormalized) Hadamard matrix via butterfly decomposition.
+
+    Pure PyTorch — no CUDA kernel dependency.
+    Returns X @ H / sqrt(n) where H is the Hadamard matrix.
+    """
+    n = X.shape[-1]
+    hadK, K = get_hadK(n, transpose)
+    inp = X.clone().view(-1, n, 1)
+    out = inp.clone()
+    while inp.shape[1] > K:
+        inp = inp.view(inp.shape[0], inp.shape[1] // 2, 2, inp.shape[2])
+        out = out.view(inp.shape)
+        out[:, :, 0, :] = inp[:, :, 0, :] + inp[:, :, 1, :]
+        out[:, :, 1, :] = inp[:, :, 0, :] - inp[:, :, 1, :]
+        out = out.view(inp.shape[0], inp.shape[1], -1)
+        (inp, out) = (out, inp)
+    del out
+
+    if K > 1:
+        assert hadK is not None
+        inp = hadK.view(1, K, K).to(inp) @ inp
+
+    return inp.view(X.shape) / torch.tensor(n, dtype=X.dtype, device=X.device).sqrt()
+
+
+def random_hadamard_matrix(size: int, device: str | torch.device = "cpu") -> torch.Tensor:
+    """Generate a random orthogonal Hadamard matrix of the given *size*.
+
+    Uses randomized sign flips on a structured Hadamard matrix.
+    Returns a float64 tensor for numerical precision.
+    """
+    Q = torch.randint(low=0, high=2, size=(size,)).to(torch.float64)
+    Q = Q * 2 - 1
+    Q = torch.diag(Q)
+    return matmul_hadU(Q).to(device)
+
+
+def hadamard_matrix(size: int, device: str | torch.device = "cpu") -> torch.Tensor:
+    """Generate a deterministic (non-randomized) Hadamard matrix."""
+    Q = torch.eye(size, dtype=torch.float64)
+    return matmul_hadU(Q).to(device)
+
+
+def random_orthogonal_matrix(size: int, device: str | torch.device = "cpu") -> torch.Tensor:
+    """Generate a random orthogonal matrix via QR decomposition.
+
+    Returns a float64 tensor.
+    """
+    random_matrix = torch.randn(size, size, dtype=torch.float64)
+    q, r = torch.linalg.qr(random_matrix)
+    q *= torch.sign(torch.diag(r)).unsqueeze(0)
+    return q.to(device)
+
+
+def generate_orthogonal_matrix(
+    size: int,
+    mode: str,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Generate an orthogonal matrix. *mode* is ``"hadamard"`` or ``"random"``."""
+    if mode == "hadamard":
+        return random_hadamard_matrix(size, device)
+    elif mode == "random":
+        return random_orthogonal_matrix(size, device)
+    else:
+        raise ValueError(f"Unknown rotation mode: {mode!r}")
+
+
+# ---------------------------------------------------------------------------
+# Hadamard on linear-layer weights
+# ---------------------------------------------------------------------------
+
+
+def apply_hadamard_to_linear(
+    module: nn.Linear,
+    had_dim: int = -1,
+    output: bool = False,
+    R2: torch.Tensor | None = None,
+) -> None:
+    """Apply a Hadamard (or R2) transform to a Linear layer's weights in-place.
+
+    When *had_dim* == -1, applies a full Hadamard across the entire in/out dimension.
+    When *had_dim* > 0, applies block-wise Hadamard of that dimension.
+    *output*: if True, transform the output dimension; otherwise the input dimension.
+    *R2*: optional learned rotation to use instead of the deterministic Hadamard.
+    """
+    assert isinstance(module, nn.Linear)
+    W_ = module.weight.data
+    dtype = W_.dtype
+    dev = W_.device
+    W_ = W_.float()
+
+    if had_dim == -1:
+        if output:
+            hadK, K = get_hadK(module.out_features)
+            W_ = _matmul_hadU_cuda(W_.t(), hadK, K).t()
+        else:
+            hadK, K = get_hadK(module.in_features)
+            W_ = _matmul_hadU_cuda(W_, hadK, K)
+    else:
+        assert is_pow2(had_dim), "Hadamard dimension must be a power of 2!"
+        hadK = hadamard_matrix(had_dim, dev).to(torch.float64)
+        if R2 is not None:
+            hadK = R2.to(device=dev, dtype=torch.float64)
+        if output:
+            W_ = W_.t()
+            transposed_shape = W_.shape
+            temp = W_.reshape(-1, transposed_shape[-1] // had_dim, had_dim)
+            temp = temp.to(torch.float64) @ hadK
+            W_ = temp.reshape(transposed_shape).t()
+        else:
+            init_shape = W_.shape
+            temp = W_.reshape(-1, init_shape[-1] // had_dim, had_dim)
+            temp = temp.to(torch.float64) @ hadK
+            W_ = temp.reshape(init_shape)
+
+    module.weight.data = W_.to(device=dev, dtype=dtype)
+
+
+def _matmul_hadU_cuda(
+    X: torch.Tensor,
+    hadK: torch.Tensor | None,
+    K: int,
+) -> torch.Tensor:
+    """Hadamard multiply using butterfly decomposition (same device as X).
+
+    For K > 1: applies butterfly Hadamard on sub-blocks of size n//K,
+    then multiplies by the K×K kernel. Normalization is by sqrt(n) (full dim),
+    matching the original SpinQuant implementation.
+    """
+    n = X.shape[-1]
+    if K == 1 or hadK is None:
+        return matmul_hadU(X)
+    # matmul_hadU normalizes by sqrt(n//K), but we need sqrt(n).
+    # Correct by multiplying by sqrt(n//K) / sqrt(n) = 1 / sqrt(K).
+    sub_n = n // K
+    inp = X.view(-1, K, sub_n)
+    inp = matmul_hadU(inp.contiguous())  # normalized by sqrt(sub_n)
+    inp = inp * (sub_n ** 0.5 / n ** 0.5)  # re-normalize to sqrt(n)
+    inp = hadK.to(inp.device).to(inp.dtype) @ inp
+    return inp.reshape(X.shape)
+
+
+# ---------------------------------------------------------------------------
+# Norm fusion
+# ---------------------------------------------------------------------------
+
+
+def fuse_ln_linear(
+    layernorm: nn.Module,
+    linear_layers: typing.Iterable[nn.Linear],
+) -> None:
+    """Absorb LayerNorm/RMSNorm weights into adjacent linear layers."""
+    for linear in linear_layers:
+        linear_dtype = linear.weight.dtype
+        W_ = linear.weight.data.double()
+        linear.weight.data = (W_ * layernorm.weight.double()).to(linear_dtype)
+
+        if hasattr(layernorm, "bias") and layernorm.bias is not None:
+            if linear.bias is None:
+                linear.bias = nn.Parameter(
+                    torch.zeros(linear.out_features, dtype=torch.float64,
+                                device=linear.weight.device)
+                )
+            linear.bias.data = linear.bias.data.double() + torch.matmul(
+                W_, layernorm.bias.double()
+            )
+            linear.bias.data = linear.bias.data.to(linear_dtype)
+
+
+@torch.inference_mode()
+def fuse_layer_norms(model: nn.Module) -> None:
+    """Fuse all LayerNorm/RMSNorm weights into adjacent linear layers.
+
+    After fusion, all norm weights are set to ones. This is a prerequisite
+    for R1 rotation to be algebraically equivalent.
+    """
+    # Embedding mean-centering
+    for W in [model.model.embed_tokens]:
+        W_ = W.weight.data.double()
+        W.weight.data = (W_ - W_.mean(dim=-1, keepdim=True)).to(W.weight.data.dtype)
+
+    layers = list(model.model.layers)
+
+    for layer in layers:
+        # Fuse input_layernorm → Q, K, V projections
+        fuse_ln_linear(
+            layer.input_layernorm,
+            [layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj],
+        )
+        # Fuse post_attention_layernorm → gate_proj, up_proj
+        fuse_ln_linear(
+            layer.post_attention_layernorm,
+            [layer.mlp.up_proj, layer.mlp.gate_proj],
+        )
+        # Set norm weights to ones
+        layer.input_layernorm.weight.data = torch.ones_like(
+            layer.input_layernorm.weight.data
+        )
+        layer.post_attention_layernorm.weight.data = torch.ones_like(
+            layer.post_attention_layernorm.weight.data
+        )
+
+    # Fuse final model.norm → lm_head
+    fuse_ln_linear(model.model.norm, [model.lm_head])
+    model.model.norm.weight.data = torch.ones_like(model.model.norm.weight.data)
+
+
+# ---------------------------------------------------------------------------
+# R1 weight rotation
+# ---------------------------------------------------------------------------
+
+
+def rotate_embeddings(model: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate embedding weights: W_embed = W_embed @ R1."""
+    W = model.model.embed_tokens
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(dtype=torch.float64)
+    W.weight.data = torch.matmul(W_, R1).to(dtype=dtype)
+
+
+def rotate_head(model: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate LM head weights: W_head = W_head @ R1."""
+    W = model.lm_head
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(dtype=torch.float64)
+    W.weight.data = torch.matmul(W_, R1).to(dtype=dtype)
+
+
+class RotationHooksManager:
+    """Owns forward hooks that rotate residual-stream basis at runtime."""
+
+    def __init__(self, handles: list[typing.Any]) -> None:
+        self._handles = handles
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+
+def register_residual_rotation_hooks(
+    model: nn.Module,
+    R1: torch.Tensor,
+) -> RotationHooksManager:
+    """Rotate embeddings into R1 basis and unrotate final hidden states back.
+
+    This mirrors the original train/QAT-style path more closely than baking
+    the same dense transform into embedding and lm_head weights.
+    """
+    R1_t = R1.T.contiguous()
+
+    def _embed_hook(
+        _module: nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = output.dtype
+        return torch.matmul(output.to(torch.float64), R1).to(dtype)
+
+    def _final_norm_hook(
+        _module: nn.Module,
+        _inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = output.dtype
+        return torch.matmul(output.to(torch.float64), R1_t).to(dtype)
+
+    handles = [
+        model.model.embed_tokens.register_forward_hook(_embed_hook),
+        model.model.norm.register_forward_hook(_final_norm_hook),
+    ]
+    manager = RotationHooksManager(handles)
+    setattr(model, "_spinquant_residual_rotation_hooks", manager)
+    return manager
+
+
+def apply_residual_rotation(
+    model: nn.Module,
+    R1: torch.Tensor,
+    residual_mode: ResidualRotationMode,
+) -> bool:
+    """Apply residual-stream R1 using either rotated weights or runtime hooks.
+
+    `weights` matches the original SpinQuant eval/PTQ flow, where embedding and
+    lm_head weights are rotated offline. `runtime_hooks` matches the original
+    train/QAT flow, where activations are rotated at runtime instead.
+    """
+    if residual_mode == "weights":
+        rotate_embeddings(model, R1)
+        rotate_head(model, R1)
+        return False
+    if residual_mode == "runtime_hooks":
+        register_residual_rotation_hooks(model, R1)
+        return True
+    raise ValueError(f"Unsupported residual rotation mode: {residual_mode!r}")
+
+
+def rotate_attention_inputs(layer: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate Q, K, V projection weights: W = W @ R1."""
+    for proj in [layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj]:
+        dtype = proj.weight.dtype
+        W_ = proj.weight.to(dtype=torch.float64)
+        proj.weight.data = torch.matmul(W_, R1).to(dtype=dtype)
+
+
+def rotate_attention_output(layer: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate O projection weights: W = R1^T @ W."""
+    W = layer.self_attn.o_proj
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(dtype=torch.float64)
+    W.weight.data = torch.matmul(R1.T, W_).to(dtype=dtype)
+    if W.bias is not None:
+        b = W.bias.data.to(dtype=torch.float64)
+        W.bias.data = torch.matmul(R1.T, b).to(dtype=dtype)
+
+
+def rotate_mlp_input(layer: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate gate_proj and up_proj weights: W = W @ R1."""
+    for proj in [layer.mlp.up_proj, layer.mlp.gate_proj]:
+        dtype = proj.weight.dtype
+        W_ = proj.weight.data.to(dtype=torch.float64)
+        proj.weight.data = torch.matmul(W_, R1).to(dtype=dtype)
+
+
+def rotate_mlp_output(layer: nn.Module, R1: torch.Tensor) -> None:
+    """Rotate down_proj: W = R1^T @ W, optionally followed by Hadamard."""
+    rotate_mlp_output_with_hadamard(layer, R1, apply_hadamard=True)
+
+
+def rotate_mlp_output_with_hadamard(
+    layer: nn.Module,
+    R1: torch.Tensor,
+    *,
+    apply_hadamard: bool,
+) -> None:
+    """Rotate down_proj and optionally apply the SpinQuant R4 Hadamard."""
+    W = layer.mlp.down_proj
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(dtype=torch.float64)
+    W.weight.data = torch.matmul(R1.T, W_).to(dtype=dtype)
+    if apply_hadamard:
+        # Apply exact (inverse) Hadamard on the input side of down_proj.
+        # This is compensated by the online Hadamard adapter at inference time.
+        apply_hadamard_to_linear(W, had_dim=-1, output=False)
+    if W.bias is not None:
+        b = W.bias.data.to(dtype=torch.float64)
+        W.bias.data = torch.matmul(R1.T, b).to(dtype=dtype)
+
+
+def rotate_ov_proj(layer: nn.Module, head_dim: int, R2: torch.Tensor | None = None) -> None:
+    """Apply per-head Hadamard (or R2) rotation to V and O projections."""
+    apply_hadamard_to_linear(layer.self_attn.v_proj, had_dim=head_dim, output=True, R2=R2)
+    apply_hadamard_to_linear(layer.self_attn.o_proj, had_dim=head_dim, output=False, R2=R2)
+
+
+def build_r2_rotations(
+    model: nn.Module,
+    mode: str = "hadamard",
+) -> list[torch.Tensor]:
+    """Build per-layer R2 rotations for V/O projections."""
+    config = model.config
+    head_dim = config.hidden_size // config.num_attention_heads
+    rotations: list[torch.Tensor] = []
+    for layer in model.model.layers:
+        device = layer.self_attn.q_proj.weight.device
+        rotations.append(generate_orthogonal_matrix(head_dim, mode, device=device))
+    return rotations
+
+
+@torch.inference_mode()
+def apply_r1_rotation(
+    model: nn.Module,
+    R1: torch.Tensor,
+    *,
+    r2_rotations: typing.Sequence[torch.Tensor] | None = None,
+    r2_mode: str = "hadamard",
+    residual_mode: ResidualRotationMode = "weights",
+    apply_r2: bool = True,
+    apply_r4: bool = True,
+) -> dict[str, typing.Any]:
+    """Apply R1 rotation to all model weights. Returns metadata dict.
+
+    This modifies weights in-place. The model is algebraically equivalent
+    after rotation + registering online Hadamard hooks on down_proj.
+    """
+    config = model.config
+    num_heads = config.num_attention_heads
+    head_dim = config.hidden_size // num_heads
+
+    runtime_r1_hooks = apply_residual_rotation(model, R1, residual_mode)
+
+    layers = list(model.model.layers)
+    if apply_r2 and r2_rotations is None:
+        r2_rotations = build_r2_rotations(model, mode=r2_mode)
+    if not apply_r2:
+        r2_rotations = [None] * len(layers)
+    if len(r2_rotations) != len(layers):
+        raise ValueError(
+            f"Expected {len(layers)} R2 rotations, got {len(r2_rotations)}."
+        )
+
+    for layer, R2 in zip(layers, r2_rotations):
+        rotate_attention_inputs(layer, R1)
+        rotate_attention_output(layer, R1)
+        rotate_mlp_input(layer, R1)
+        rotate_mlp_output_with_hadamard(layer, R1, apply_hadamard=apply_r4)
+        if apply_r2:
+            rotate_ov_proj(layer, head_dim, R2=R2)
+
+    return {
+        "hidden_size": config.hidden_size,
+        "num_layers": len(layers),
+        "num_heads": num_heads,
+        "head_dim": head_dim,
+        "r2_mode": r2_mode,
+        "apply_r2": apply_r2,
+        "apply_r4": apply_r4,
+        "residual_mode": residual_mode,
+        "runtime_r1_hooks": runtime_r1_hooks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Online Hadamard adapter
+# ---------------------------------------------------------------------------
+
+
+class HadamardHookManager:
+    """Owns forward pre-hooks that apply Hadamard to module inputs."""
+
+    def __init__(self) -> None:
+        self._handles: list[typing.Any] = []
+
+    def setup_modules(self, modules: typing.Iterable[nn.Module]) -> None:
+        for module in modules:
+            handle = module.register_forward_pre_hook(self._make_hook())
+            self._handles.append(handle)
+
+    @staticmethod
+    def _make_hook():
+        def _hook(_module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+            if not inputs:
+                return inputs
+            x = inputs[0]
+            return (matmul_hadU(x), *inputs[1:])
+
+        return _hook
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+
+def register_down_proj_hadamard_hooks(model: nn.Module) -> HadamardHookManager:
+    """Register online Hadamard pre-hooks on all down_proj layers.
+
+    The hooks apply Hadamard to the input of each down_proj, compensating
+    for the Hadamard baked into down_proj weights by ``rotate_mlp_output``.
+    """
+    down_proj_modules = [layer.mlp.down_proj for layer in model.model.layers]
+
+    manager = HadamardHookManager()
+    manager.setup_modules(down_proj_modules)
+    setattr(model, "_spinquant_down_proj_hadamard_hooks", manager)
+    return manager
+
+
+def register_online_hadamard(model: nn.Module) -> HadamardHookManager:
+    """Backward-compatible alias for down_proj Hadamard hooks."""
+    return register_down_proj_hadamard_hooks(model)

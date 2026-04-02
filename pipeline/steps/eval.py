@@ -8,6 +8,7 @@ from pipeline.activations import (
     build_capture_hook,
     compare_activations,
     iter_activation_modules,
+    validate_activation_match,
     write_activations,
 )
 from pipeline.context import RunContext, StepArtifacts
@@ -95,10 +96,37 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if "activations_match" in metrics_cfg:
         if activations_dir is None:
             raise ValueError("activations_match metric requires activations.dump: true")
+        match_cfg = metrics_cfg["activations_match"]
+        current_align_basis_r1 = None
+        align_basis = match_cfg.get("align_basis")
+        if match_cfg.get("unwind_r1"):
+            align_basis = "residual_r1"
+        if align_basis == "residual_r1":
+            rotations = context.state.get("objects", {}).get("spinquant_rotations")
+            if not rotations or "R1" not in rotations:
+                raise ValueError(
+                    "activations_match.align_basis=residual_r1 requires SpinQuant R1 in runtime state."
+                )
+            current_align_basis_r1 = rotations["R1"].detach().cpu().to(torch.float32)
         log.info("comparing activations ...")
         results["activations_match"] = compare_activations(
             current_dir=activations_dir,
-            reference_dir=Path(metrics_cfg["activations_match"]["reference"]),
+            reference_dir=Path(match_cfg["reference"]),
+            current_align_basis_r1=current_align_basis_r1,
+        )
+        validate_activation_match(
+            results["activations_match"],
+            max_abs_diff=(
+                float(match_cfg["max_abs_diff"])
+                if match_cfg.get("max_abs_diff") is not None
+                else None
+            ),
+            mean_abs_diff=(
+                float(match_cfg["mean_abs_diff"])
+                if match_cfg.get("mean_abs_diff") is not None
+                else None
+            ),
+            require_all_layers=bool(match_cfg.get("require_all_layers", True)),
         )
 
     artifacts.metrics.update(results)

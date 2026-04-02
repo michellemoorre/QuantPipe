@@ -10,7 +10,7 @@ The repo is now `uv`-managed. Dependency installation belongs in the container i
 - Step types: `load`, `quantize`, `eval`.
 - Reusable `eval` step that can be inserted anywhere in the pipeline.
 - Run artifacts under `runs/<run_name>/`.
-- Activation dumping and `activations_match` metric for algebraic equivalence checks.
+- Activation dumping and thresholded `activations_match` checks for algebraic equivalence.
 - QLIP-backed PTQ adapter, with an explicit extension point for future SpinQuant work.
 
 ## Layout
