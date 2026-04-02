@@ -552,6 +552,12 @@ def register_trainable_r1(
         r2_rotations = [None] * len(layers)
     assert r2_rotations is not None
 
+    if apply_r4:
+        for layer in model.model.layers:
+            # Match SpinQuant train-time semantics: bake R4 into the base
+            # down_proj weights first, then apply dynamic R1 via parametrization.
+            apply_hadamard_to_linear(layer.mlp.down_proj, had_dim=-1, output=False)
+
     for layer, R2 in zip(layers, r2_rotations):
         for proj in (
             layer.self_attn.q_proj,
@@ -587,8 +593,6 @@ def register_trainable_r1(
         )
 
     if apply_r4:
-        for layer in model.model.layers:
-            apply_hadamard_to_linear(layer.mlp.down_proj, had_dim=-1, output=False)
         setattr(model, "_spinquant_down_proj_hadamard_hooks", register_down_proj_hadamard_hooks(model))
     else:
         setattr(model, "_spinquant_down_proj_hadamard_hooks", None)

@@ -6,7 +6,14 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.rotations import fuse_layer_norms
+from pipeline.rotations import (
+    _LeftMultiplyR1TransposeParametrization,
+    apply_hadamard_to_linear,
+    build_r2_rotations,
+    fuse_layer_norms,
+    generate_orthogonal_matrix,
+    register_trainable_r1,
+)
 from pipeline.steps.prepare import _setup_trainable_r1
 from pipeline.steps.train import (
     CayleySGD,
@@ -241,3 +248,32 @@ def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_p
     assert hasattr(model, "_sq_R1")
     assert context.state["objects"]["trainable_parameters"]["names"] == ["_sq_R1"]
     assert context.state["objects"]["spinquant_trainable_runtime"]["activated"] is False
+
+
+def test_r4_is_baked_before_down_proj_parametrization() -> None:
+    torch.manual_seed(0)
+    holder = torch.nn.Module()
+    R1 = generate_orthogonal_matrix(4, "hadamard", device="cpu").to(torch.float32)
+    holder.register_parameter("_sq_R1", torch.nn.Parameter(R1.clone()))
+
+    base = torch.nn.Linear(8, 4, bias=False)
+    expected_base = torch.nn.Linear(8, 4, bias=False)
+    expected_base.load_state_dict(base.state_dict())
+    apply_hadamard_to_linear(expected_base, had_dim=-1, output=False)
+    expected_weight = torch.matmul(
+        holder._sq_R1.detach().to(torch.float64).T,
+        expected_base.weight.detach().to(torch.float64),
+    )
+
+    linear = torch.nn.Linear(8, 4, bias=False)
+    linear.load_state_dict(base.state_dict())
+    apply_hadamard_to_linear(linear, had_dim=-1, output=False)
+    torch.nn.utils.parametrize.register_parametrization(
+        linear,
+        "weight",
+        _LeftMultiplyR1TransposeParametrization(holder),
+        unsafe=True,
+    )
+
+    actual_weight = linear.weight.detach().to(torch.float64)
+    assert torch.allclose(actual_weight, expected_weight, atol=1e-8, rtol=1e-8)

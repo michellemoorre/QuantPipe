@@ -13,6 +13,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     try:
         import torch
+        import torch.nn as nn
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError("transformers and torch are required for the load step.") from exc
@@ -49,7 +50,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if getattr(model.config, "tie_word_embeddings", False) and hasattr(model, "lm_head"):
         input_embeddings = model.get_input_embeddings()
         if input_embeddings is not None and getattr(input_embeddings, "weight", None) is not None:
-            model.lm_head.weight.data = input_embeddings.weight.data.clone()
+            model.lm_head.weight = nn.Parameter(input_embeddings.weight.detach().clone())
             model.config.tie_word_embeddings = False
     model.eval()
     model.to(device)
