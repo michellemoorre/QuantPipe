@@ -1,5 +1,5 @@
 run:
-  name: llama3_2_1b_kill_exp_fg_ptq_w4a8_asinh
+  name: llama3_2_1b_kill_exp_fg_train_w4a8_frozen_p_asinh
   seed: 42
 
 pipeline:
@@ -11,12 +11,12 @@ pipeline:
     name: prepare_kill_exp_fg
     use: kill_exp_fg_asinh_frozen
 
-  - step: quantize
-    name: ptq
-    use: ptq_w4a8
+  - step: train
+    name: train_adapter
+    use: kill_exp_fg_w4a8_train
 
   - step: eval
-    name: eval
+    name: eval_after_train
     use: wiki_ppl
 
 load:
@@ -34,28 +34,37 @@ prepare:
     trainable_projector: false
     exclude_lm_head: true
 
-quantize:
-  ptq_w4a8:
-    backend: qlip
-    method: ptq
-    quantization_mode: dynamic
-    exclude_lm_head: true
+train:
+  kill_exp_fg_w4a8_train:
     data:
       dataset: wikitext2-raw
       split: train
-      n_samples: 512
+      n_samples: 128
       seq_len: 2048
-      sample_mode: joined_random_windows
-    weights:
-      type: int
-      n_bit: 4
-      symmetric: true
-      granularity: per-channel
-    activations:
-      type: int
-      n_bit: 8
-      symmetric: true
-      granularity: per-token
+      sample_mode: tokenized_row_blocks
+    optimizer:
+      name: adamw
+      lr: 1.0e-2
+    scheduler:
+      name: cosine
+    quantization:
+      backend: qlip
+      method: ptq
+      quantization_mode: dynamic
+      exclude_lm_head: true
+      weights:
+        type: int
+        n_bit: 4
+        symmetric: true
+        granularity: per-channel
+      activations:
+        type: int
+        n_bit: 8
+        symmetric: true
+        granularity: per-token
+    epochs: 1
+    max_steps: 100
+    grad_clip_norm: 1.0
 
 eval:
   wiki_ppl:
