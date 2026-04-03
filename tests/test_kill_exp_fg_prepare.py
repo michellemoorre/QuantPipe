@@ -200,6 +200,30 @@ def test_prepare_step_registers_trainable_projector_and_adapter_params(tmp_path:
     assert stiefel_names == set()
 
 
+def test_prepare_step_supports_asinh_nonlinearity(tmp_path: Path) -> None:
+    model = ToyBlock().eval()
+    context, artifacts = _make_context(tmp_path, model)
+
+    prepare_step(
+        context,
+        {
+            "method": "kill_exp_fg",
+            "projector_dim": 2,
+            "nonlinearity": "asinh",
+            "trainable_projector": False,
+            "exclude_modules": ["fc2"],
+        },
+        artifacts,
+    )
+
+    x = torch.tensor([[0.2, -0.4, 0.1, 0.3]])
+    projected = x @ model.fc1.kill_exp_fg_projector.detach()
+    expected_extra = torch.asinh(projected)
+    observed = model.fc1.kill_exp_fg_nonlinearity(projected)
+
+    assert torch.allclose(observed, expected_extra, atol=1e-6)
+
+
 def test_prepare_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
     class ToyHeadModel(torch.nn.Module):
         def __init__(self) -> None:

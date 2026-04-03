@@ -30,6 +30,7 @@ class _KillExpFGNonlinearity:
         "sigmoid",
         "square",
         "abs",
+        "asinh",
         "x_abs",
         "sin",
         "log1p_abs",
@@ -64,6 +65,8 @@ class _KillExpFGNonlinearity:
             return x.square()
         if self.name == "abs":
             return x.abs()
+        if self.name == "asinh":
+            return torch.asinh(x)
         if self.name == "x_abs":
             return x * x.abs()
         if self.name == "sin":
