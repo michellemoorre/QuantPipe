@@ -6,6 +6,8 @@ import torch
 
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.prepare import prepare_step
+from pipeline.steps.train import _resolve_trainable_parameters
+from pipeline.train_runtime import TrainableParametersSpec
 
 
 class ToyBlock(torch.nn.Module):
@@ -88,6 +90,10 @@ def test_prepare_step_adapts_linear_modules_and_records_metadata(tmp_path: Path)
     assert state["adapted_modules"] == ["fc1"]
     assert state["nonlinearity"] == "tanh"
     assert len(context.state["objects"]["kill_exp_fg_hooks"]) == 1
+    trainable_spec = context.state["objects"]["trainable_parameters"]
+    assert isinstance(trainable_spec, TrainableParametersSpec)
+    assert trainable_spec.names == ["fc1.kill_exp_fg_weight_adapter.B"]
+    assert trainable_spec.stiefel_names == []
 
 
 def test_forward_pre_hooks_after_adapter_observe_expanded_inputs() -> None:
@@ -160,3 +166,67 @@ def test_adapted_linear_matches_manual_expanded_formula() -> None:
     actual = linear(x)
 
     assert torch.allclose(actual, expected, atol=1e-6)
+
+
+def test_prepare_step_registers_trainable_projector_and_adapter_params(tmp_path: Path) -> None:
+    model = ToyBlock().eval()
+    context, artifacts = _make_context(tmp_path, model)
+
+    prepare_step(
+        context,
+        {
+            "method": "kill_exp_fg",
+            "projector_dim": 2,
+            "nonlinearity": "x_abs",
+            "trainable_projector": True,
+            "exclude_modules": ["fc2"],
+        },
+        artifacts,
+    )
+
+    spec = context.state["objects"]["trainable_parameters"]
+    assert isinstance(spec, TrainableParametersSpec)
+    assert spec.names == [
+        "fc1.kill_exp_fg_weight_adapter.B",
+        "fc1.kill_exp_fg_projector",
+    ]
+    assert spec.stiefel_names == []
+
+    named_params, stiefel_names = _resolve_trainable_parameters(model, context, {})
+    assert {name for name, _ in named_params} == {
+        "fc1.kill_exp_fg_weight_adapter.B",
+        "fc1.kill_exp_fg_projector",
+    }
+    assert stiefel_names == set()
+
+
+def test_prepare_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
+    class ToyHeadModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.body = torch.nn.Linear(4, 4)
+            self.lm_head = torch.nn.Linear(4, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.body(x))
+
+    model = ToyHeadModel().eval()
+    context, artifacts = _make_context(tmp_path, model)
+
+    prepare_step(
+        context,
+        {
+            "method": "kill_exp_fg",
+            "projector_dim": 2,
+            "nonlinearity": "identity",
+        },
+        artifacts,
+    )
+
+    assert model.body.in_features == 6
+    assert model.lm_head.in_features == 4
+    spec = context.state["objects"]["trainable_parameters"]
+    assert spec.names == [
+        "body.kill_exp_fg_weight_adapter.B",
+        "body.kill_exp_fg_projector",
+    ]

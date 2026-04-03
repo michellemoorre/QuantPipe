@@ -30,6 +30,7 @@ class _KillExpFGNonlinearity:
         "sigmoid",
         "square",
         "abs",
+        "x_abs",
         "sin",
         "log1p_abs",
     }
@@ -63,6 +64,8 @@ class _KillExpFGNonlinearity:
             return x.square()
         if self.name == "abs":
             return x.abs()
+        if self.name == "x_abs":
+            return x * x.abs()
         if self.name == "sin":
             return torch.sin(x)
         return torch.log1p(x.abs())
@@ -208,10 +211,13 @@ def _prepare_kill_exp_fg(
     nonlinearity_name = str(config.get("nonlinearity", "gelu"))
     nonlinearity = _KillExpFGNonlinearity(nonlinearity_name)
     exclude = {str(name) for name in (config.get("exclude_modules") or [])}
+    if bool(config.get("exclude_lm_head", True)):
+        exclude.add("lm_head")
 
     adapted_names: list[str] = []
     handles = []
     projector_specs: dict[str, dict[str, Any]] = {}
+    trainable_names: list[str] = []
 
     log.info(
         "method: kill_exp_fg  |  "
@@ -232,6 +238,9 @@ def _prepare_kill_exp_fg(
         )
         adapted_names.append(name)
         handles.append(module._kill_exp_fg_hook_handle)
+        trainable_names.append(f"{name}.kill_exp_fg_weight_adapter.B")
+        if trainable_projector:
+            trainable_names.append(f"{name}.kill_exp_fg_projector")
         projector_specs[name] = {
             "base_in_features": int(module._kill_exp_fg_base_in_features),
             "expanded_in_features": int(module.in_features),
@@ -253,6 +262,10 @@ def _prepare_kill_exp_fg(
     }
     context.write_json(artifacts.step_dir / "adapter_meta.json", meta)
     context.state["objects"]["kill_exp_fg_hooks"] = handles
+    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
+        names=trainable_names,
+        stiefel_names=[],
+    )
     context.state["objects"]["kill_exp_fg"] = {
         "nonlinearity": nonlinearity.name,
         "projector_dim": projector_dim,
