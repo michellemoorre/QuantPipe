@@ -874,3 +874,15 @@ If done well, the stage-2 result is a pipeline that is still small enough to und
 - sparse PTQ baselines
 - transform-aware training and post-training pipelines
 - the next wave of SpinQuant / SmoothQuant / SparseGPT experiments
+
+---
+
+Checkpoint note [1]:
+
+- checkpoint commit: `d3d3d78` (`Add stage-2 sparsify flow and PTQ diagnostics`)
+- status at this checkpoint:
+  - public `transform` and `sparsify` steps are present
+  - materialized magnitude sparsity (`2:4`, `1:4`) works end-to-end
+  - old stage-1 QLIP PTQ configs still reproduce finite numbers on remote
+  - new stage-2 weight-only path is only partially stable: `1B W4` is finite, but `3B` weight-only PTQ still becomes non-finite
+  - next refactor target after this checkpoint is to stop treating weight-only PTQ as a special fragile path and preserve old stable PTQ numbers while cleaning step boundaries
