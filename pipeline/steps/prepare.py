@@ -6,6 +6,7 @@ from typing import Any
 import torch
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.selectors import iter_named_linear_modules, resolve_excluded_module_names
 from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
@@ -131,15 +132,6 @@ def _kill_exp_fg_pre_hook(module, inputs):
         return (expanded,)
     return (expanded, *inputs[1:])
 
-
-def _iter_named_linear_modules(module):
-    import torch
-
-    for name, child in module.named_modules():
-        if isinstance(child, torch.nn.Linear):
-            yield name, child
-
-
 def _adapt_linear_to_kill_exp_fg(
     module,
     *,
@@ -213,9 +205,7 @@ def _prepare_kill_exp_fg(
     trainable_projector = bool(config.get("trainable_projector", True))
     nonlinearity_name = str(config.get("nonlinearity", "gelu"))
     nonlinearity = _KillExpFGNonlinearity(nonlinearity_name)
-    exclude = {str(name) for name in (config.get("exclude_modules") or [])}
-    if bool(config.get("exclude_lm_head", True)):
-        exclude.add("lm_head")
+    exclude = resolve_excluded_module_names(config)
 
     adapted_names: list[str] = []
     handles = []
@@ -229,7 +219,7 @@ def _prepare_kill_exp_fg(
         f"trainable_projector: {trainable_projector}"
     )
 
-    for index, (name, module) in enumerate(_iter_named_linear_modules(model)):
+    for index, (name, module) in enumerate(iter_named_linear_modules(model)):
         if name in exclude:
             continue
         _adapt_linear_to_kill_exp_fg(
@@ -284,7 +274,7 @@ def _prepare_kill_exp_fg(
 
     # Keep parameters materialized on the adapted Linear itself so later QLIP hooks
     # observe expanded activations and expanded weights without touching quantize.py.
-    for _, module in _iter_named_linear_modules(model):
+    for _, module in iter_named_linear_modules(model):
         if hasattr(module, "kill_exp_fg_projector"):
             assert isinstance(module.kill_exp_fg_projector, torch.nn.Parameter)
 

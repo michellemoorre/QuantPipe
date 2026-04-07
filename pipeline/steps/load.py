@@ -14,6 +14,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     try:
         import torch
         import torch.nn as nn
+        from huggingface_hub import get_token as hf_get_token
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError("transformers and torch are required for the load step.") from exc
@@ -26,6 +27,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         or os.environ.get("HF_TOKEN")
         or os.environ.get("HUGGINGFACE_TOKEN")
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or hf_get_token()
     )
 
     log.info(f"model:  {hf_id}  [{config.get('dtype', 'float16')} → {device}]")

@@ -19,11 +19,16 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
     quantization_mode = config.get("quantization_mode", "static")
+    weights_only = bool(config.get("weights_only", False))
     data_cfg = config.get("data") or {}
+    activations_cfg = _resolve_activation_config(config)
+    activations_label = f"A{activations_cfg['n_bit']}"
+    if weights_only:
+        activations_label += " (weights-only compat)"
 
     log.info(
         f"method: {backend}/{method}  |  "
-        f"W{config['weights']['n_bit']}A{config['activations']['n_bit']}  |  "
+        f"W{config['weights']['n_bit']}{activations_label}  |  "
         f"mode: {quantization_mode}"
     )
 
@@ -53,6 +58,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     context.write_json(qlip_dir / "config.json", qlip_meta)
     artifacts.metrics["backend"] = backend
     artifacts.metrics["method"] = method
+    artifacts.metrics["weights_only"] = weights_only
 
 
 def run_qlip_quantization(
@@ -72,7 +78,8 @@ def run_qlip_quantization(
 
     method = config["method"]
     weights_cfg = config["weights"]
-    activations_cfg = config["activations"]
+    weights_only = bool(config.get("weights_only", False))
+    activations_cfg = _resolve_activation_config(config)
     quantization_mode = config.get("quantization_mode", "static")
 
     weights_scheme = {
@@ -98,10 +105,13 @@ def run_qlip_quantization(
         "backend": "qlip",
         "method": method,
         "quantization_mode": quantization_mode,
+        "weights_only": weights_only,
         "weights": {**weights_scheme, "granularity": weights_cfg["granularity"]},
         "activations": {**activations_scheme, "granularity": activations_cfg["granularity"]},
         "except_layers": except_layers,
     }
+    if weights_only:
+        qlip_meta["weights_only_compat_mode"] = "WnA16"
     if observer_kwargs:
         qlip_meta["observer_kwargs"] = observer_kwargs
     if calibration_iterations > 0:
@@ -138,6 +148,20 @@ def run_qlip_quantization(
                 model(**batch)
 
     return model, qlip_meta
+
+
+def _resolve_activation_config(config: dict[str, Any]) -> dict[str, Any]:
+    if not bool(config.get("weights_only", False)):
+        return dict(config["activations"])
+    # QLIP expects activation quantization to be configured. For practical
+    # weights-only experiments we route this through a wide A16 activations
+    # config instead of mutating QLIP internals after setup.
+    return {
+        "type": "int",
+        "n_bit": 16,
+        "symmetric": True,
+        "granularity": "per-token",
+    }
 
 
 def _materialize_parameters_for_qlip(model: Any) -> None:

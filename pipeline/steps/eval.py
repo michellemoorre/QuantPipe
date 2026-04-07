@@ -64,20 +64,31 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     total_nll = 0.0
     model.eval()
     with torch.no_grad():
-        for batch in log.progress(batches, "forward pass", total=len(batches)):
+        for batch_index, batch in enumerate(log.progress(batches, "forward pass", total=len(batches))):
             batch = {k: v.to(device) for k, v in batch.items()}
             outputs = model(**batch, labels=batch["input_ids"])
             if "perplexity" in metrics_cfg:
+                loss = float(outputs.loss.detach().cpu())
+                if not math.isfinite(loss):
+                    raise RuntimeError(
+                        f"Non-finite eval loss at batch {batch_index}: {loss}. "
+                        "Model outputs are numerically unstable."
+                    )
                 labels = batch["input_ids"][:, 1:]
                 token_count += int(labels.numel())
-                total_nll += float(outputs.loss.detach().cpu()) * int(labels.numel())
+                total_nll += loss * int(labels.numel())
 
     for hook in hooks:
         hook.remove()
 
     results: dict[str, Any] = {}
     if "perplexity" in metrics_cfg:
-        results["perplexity"] = math.exp(total_nll / token_count)
+        perplexity = math.exp(total_nll / token_count)
+        if not math.isfinite(perplexity):
+            raise RuntimeError(
+                f"Non-finite perplexity computed from total_nll={total_nll} and token_count={token_count}."
+            )
+        results["perplexity"] = perplexity
 
     activations_dir: Path | None = None
     if dump_activations:

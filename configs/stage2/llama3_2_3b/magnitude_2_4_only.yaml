@@ -1,0 +1,39 @@
+run:
+  name: llama3_2_3b_magnitude_2_4_only_stage2
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_3b_fp16
+
+  - step: sparsify
+    name: magnitude_2_4
+    use: magnitude_2_4
+
+  - step: eval
+    name: eval
+    use: wiki_ppl
+
+load:
+  llama3_2_3b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-3B
+    dtype: float16
+    device: cuda
+
+sparsify:
+  magnitude_2_4:
+    method: magnitude
+    pattern: "2:4"
+    exclude_lm_head: true
+
+eval:
+  wiki_ppl:
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+      sample_mode: joined_chunks
+    metrics:
+      perplexity: {}

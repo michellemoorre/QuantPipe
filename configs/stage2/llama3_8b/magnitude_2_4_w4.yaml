@@ -1,0 +1,56 @@
+run:
+  name: llama3_8b_magnitude_2_4_w4_stage2
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_8b_fp16
+
+  - step: sparsify
+    name: magnitude_2_4
+    use: magnitude_2_4
+
+  - step: quantize
+    name: sparse_w4
+    use: dense_w4_weight_only
+
+  - step: eval
+    name: eval
+    use: wiki_ppl
+
+load:
+  llama3_8b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Meta-Llama-3-8B
+    dtype: float16
+    device: cuda
+
+sparsify:
+  magnitude_2_4:
+    method: magnitude
+    pattern: "2:4"
+    exclude_lm_head: true
+
+quantize:
+  dense_w4_weight_only:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    weights_only: true
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity: per-channel
+
+eval:
+  wiki_ppl:
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+      sample_mode: joined_chunks
+    metrics:
+      perplexity: {}
