@@ -23,6 +23,13 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("eval step requires model, tokenizer, and device in runtime state.")
 
+    method = config.get("method", "perplexity")
+    if method == "lm_eval":
+        _lm_eval_step(context, config, artifacts, model=model, tokenizer=tokenizer, device=device)
+        return
+    if method != "perplexity":
+        raise ValueError(f"Unsupported eval.method: {method!r}")
+
     try:
         import torch
     except ImportError as exc:
@@ -157,3 +164,35 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         },
     )
     artifacts.metrics.update(results)
+
+
+def _lm_eval_step(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+    *,
+    model: Any,
+    tokenizer: Any,
+    device: str,
+) -> None:
+    from pipeline.evaluation.lm_eval_harness import run_lm_eval_harness
+
+    results = run_lm_eval_harness(
+        model=model,
+        tokenizer=tokenizer,
+        config=config,
+        device=device,
+        seed=context.seed,
+    )
+
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "method": "lm_eval",
+            "tasks": config["tasks"],
+            "results": results,
+        },
+    )
+    artifacts.metrics.update(results["tasks"])
+    artifacts.metrics["lm_eval_version"] = results["lm_eval_version"]
