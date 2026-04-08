@@ -985,3 +985,12 @@ Checkpoint note [11]:
   - unit coverage includes a mock-backed `SparseGPT` orchestration test in addition to the existing magnitude sparsity checks
   - a live smoke config exists for `load -> sparsify(sparsegpt) -> quantize(ptq) -> eval`: `configs/stage2/llama3_2_1b/sparsegpt_2_4_w4_smoke.yaml`
   - remote smoke run on `meta-llama/Llama-3.2-1B` completed end-to-end with finite output and `perplexity = 248.6154` on the reduced smoke protocol (`8 x 512` eval after `8 x 512` SparseGPT calibration)
+
+Checkpoint note [12]:
+
+- checkpoint commit: `56248fc` (`Use QLIP generators for magnitude sparsity`)
+- status at this checkpoint:
+  - `magnitude` sparsify no longer owns its own mask implementation; it now uses QLIP pruning mask generators and keeps only orchestration, materialization, and artifact handling in the pipeline step
+  - this keeps `magnitude` and `sparsegpt` aligned on one pruning backend without introducing `PruningManager` lifecycle overhead into the data-free path
+  - remote unit tests for `sparsify` remain green after the switch
+  - live remote run for `configs/stage2/llama3_2_1b/magnitude_2_4_w4.yaml` still completes end-to-end and produces finite output (`perplexity = 5984.0496`)
