@@ -12,6 +12,6 @@ def test_resolve_activation_config_uses_stub_for_weights_only() -> None:
     )
 
     assert cfg["type"] == "int"
-    assert cfg["n_bit"] == 16
+    assert cfg["n_bit"] == 32
     assert cfg["symmetric"] is True
-    assert cfg["granularity"] == "per-token"
+    assert cfg["granularity"] == "per-batch"
