@@ -946,3 +946,12 @@ Checkpoint note [7]:
   - the runner now writes `steps/<step_name>/config.json` for every step before execution
   - each step directory is more self-contained for inspection and replay debugging
   - remote regression tests remain green after the artifact snapshot addition
+
+Checkpoint note [8]:
+
+- checkpoint commit: `bc7d5a2` (`Migrate configs from prepare to transform`)
+- status at this checkpoint:
+  - all repository configs are migrated to `transform` as the public step name
+  - legacy `prepare` entries are removed from committed configs and matrix generator output
+  - regression tests now verify both that all repo configs load and that no committed config reintroduces legacy `prepare` step/namespace entries
+  - a representative migrated SpinQuant config executes end-to-end through `transform`
