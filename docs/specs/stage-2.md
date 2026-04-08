@@ -929,3 +929,12 @@ Checkpoint note [5]:
   - `transform`, `train`, `sparsify`, and `quantize` artifacts are easier to inspect uniformly without special-case filenames
   - method-specific files are still preserved (`rotation_meta.json`, `adapter_meta.json`, `mask_meta.json`, `train_meta.json`, `qlip/config.json`)
   - remote regression tests remain green after the artifact-contract cleanup
+
+Checkpoint note [6]:
+
+- checkpoint commit: `93a7e94` (`Make transform the primary step path`)
+- status at this checkpoint:
+  - `transform_step` is now the internal owner of transform dispatch
+  - `prepare_step` remains as a compatibility alias instead of being the implementation root
+  - config loading supports `prepare`/`transform` namespace aliasing in both directions, which enables gradual YAML migration
+  - remote regression tests remain green after the semantic-center shift
