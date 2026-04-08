@@ -1,0 +1,3 @@
+from .magnitude import magnitude_semi_structured_mask as magnitude_semi_structured_mask
+from .magnitude import run_magnitude_sparsify as run_magnitude_sparsify
+from .sparsegpt import run_sparsegpt_sparsify as run_sparsegpt_sparsify

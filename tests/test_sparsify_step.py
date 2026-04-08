@@ -137,13 +137,13 @@ def test_sparsify_step_runs_sparsegpt_and_records_artifacts(
             return FakeManager(modules)
 
     monkeypatch.setattr(
-        "pipeline.steps.sparsify.load_token_batches",
+        "pipeline.sparsity.sparsegpt.load_token_batches",
         lambda **_: (
             [{"x": torch.ones(1, 8)}, {"x": torch.full((1, 8), 2.0)}],
             {"dataset": "toy", "split": "train"},
         ),
     )
-    monkeypatch.setattr("pipeline.steps.sparsify._load_sparsegpt_backend", lambda: FakeSparseGPT)
+    monkeypatch.setattr("pipeline.sparsity.sparsegpt.load_sparsegpt_backend", lambda: FakeSparseGPT)
 
     context, artifacts = _context(tmp_path, model)
     sparsify_step(
