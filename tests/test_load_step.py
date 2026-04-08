@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.steps.load import load_step
+from pipeline.steps.load import _resolve_hf_tokens, load_step
 
 
 class FakeTokenizer:
@@ -86,3 +86,64 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
     assert fake_tokenizer.add_eos_token is False
     assert fake_tokenizer.pad_token == fake_tokenizer.eos_token
     assert (artifacts.step_dir / "meta.json").exists()
+
+
+def test_resolve_hf_tokens_includes_ordered_fallbacks() -> None:
+    tokens = _resolve_hf_tokens(
+        {},
+        env={
+            "HF_TOKEN": "primary",
+            "HF_TOKEN_FALLBACK_1": "fallback-1",
+            "HF_TOKEN_FALLBACK_2": "fallback-2",
+            "HUGGINGFACE_TOKEN": "legacy-a",
+            "HUGGING_FACE_HUB_TOKEN": "legacy-b",
+        },
+        cached_token="cached",
+    )
+
+    assert tokens == ["primary", "fallback-1", "fallback-2", "legacy-a", "legacy-b", "cached"]
+
+
+def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -> None:
+    fake_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+    seen_tokens: list[str | None] = []
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: None
+
+    def tokenizer_from_pretrained(hf_id, token=None, use_fast=True):
+        seen_tokens.append(token)
+        if token == "primary":
+            raise RuntimeError("403 GatedRepoError: fallback token needed")
+        return fake_tokenizer
+
+    def model_from_pretrained(hf_id, torch_dtype=None, token=None):
+        if token != "fallback":
+            raise AssertionError(f"unexpected model token {token!r}")
+        return fake_model
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=tokenizer_from_pretrained)
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=model_from_pretrained)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setenv("HF_TOKEN", "primary")
+    monkeypatch.setenv("HF_TOKEN_FALLBACK_1", "fallback")
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+        },
+        artifacts,
+    )
+
+    assert seen_tokens == ["primary", "fallback"]
+    assert context.state["model"] is fake_model
