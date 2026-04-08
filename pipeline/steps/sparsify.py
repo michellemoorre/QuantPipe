@@ -50,12 +50,22 @@ def _magnitude_sparsify_step(
         f"modules: {len(named_modules)}"
     )
 
+    magnitude_backend = _load_magnitude_backend()
     for name, module in named_modules:
         weight = module.weight.detach()
         if pruning_type == "unstructured":
-            mask = _magnitude_unstructured_mask(weight, sparsity=scheme_meta["sparsity"])
+            mask = _magnitude_unstructured_mask(
+                weight,
+                sparsity=scheme_meta["sparsity"],
+                backend=magnitude_backend,
+            )
         else:
-            mask = _magnitude_semi_structured_mask(weight, n=scheme_meta["n"], m=scheme_meta["m"])
+            mask = _magnitude_semi_structured_mask(
+                weight,
+                n=scheme_meta["n"],
+                m=scheme_meta["m"],
+                backend=magnitude_backend,
+            )
         module.weight.data = (weight * mask).to(dtype=module.weight.dtype, device=module.weight.device)
         mask_state[name] = mask.detach().cpu()
 
@@ -201,31 +211,32 @@ def _resolve_pruning_scheme(
     raise ValueError(f"Unsupported {method} pruning_type: {pruning_type}")
 
 
-def _magnitude_unstructured_mask(weight: torch.Tensor, *, sparsity: float) -> torch.Tensor:
-    flat_abs = weight.abs().flatten()
-    n_prune = int(flat_abs.numel() * sparsity)
-    if n_prune <= 0:
-        return torch.ones_like(weight)
-    threshold = flat_abs.kthvalue(n_prune).values
-    return (weight.abs() > threshold).to(dtype=weight.dtype)
+def _magnitude_unstructured_mask(
+    weight: torch.Tensor,
+    *,
+    sparsity: float,
+    backend: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    backend = backend or _load_magnitude_backend()
+    scheme = backend["scheme_cls"](type="unstructured", sparsity=sparsity)
+    return backend["unstructured"](weight, scheme)
 
 
-def _magnitude_semi_structured_mask(weight: torch.Tensor, *, n: int, m: int) -> torch.Tensor:
-    if weight.ndim != 2:
-        raise ValueError(
-            f"semi-structured magnitude sparsify currently supports 2D weights, got {weight.ndim}D."
-        )
-    rows, cols = weight.shape
-    if cols % m != 0:
-        raise ValueError(
-            f"Weight columns ({cols}) must be divisible by m ({m}) for semi-structured sparsity."
-        )
-
-    blocks = weight.detach().abs().view(rows, cols // m, m)
-    topk = torch.topk(blocks, k=n, dim=-1, largest=True, sorted=False).indices
-    mask_blocks = torch.zeros_like(blocks, dtype=weight.dtype)
-    mask_blocks.scatter_(-1, topk, 1)
-    return mask_blocks.view_as(weight)
+def _magnitude_semi_structured_mask(
+    weight: torch.Tensor,
+    *,
+    n: int,
+    m: int,
+    backend: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    backend = backend or _load_magnitude_backend()
+    scheme = backend["scheme_cls"](
+        type="semi-structured",
+        sparsity=1.0 - n / m,
+        n=n,
+        m=m,
+    )
+    return backend["semi_structured"](weight, scheme)
 
 
 def _resolve_named_linear_modules(
@@ -248,6 +259,21 @@ def _load_sparsegpt_backend() -> Any:
             "SparseGPT requires qlip.core>=0.2.2 and qlip.algorithms with pruning support."
         ) from exc
     return SparseGPT
+
+
+def _load_magnitude_backend() -> dict[str, Any]:
+    try:
+        from qlip.pruning.pconfigs import PruningScheme
+        from qlip_algorithms.pruning import magnitude_unstructured, semi_structured_mask
+    except ImportError as exc:
+        raise RuntimeError(
+            "Magnitude sparsify via QLIP requires qlip.core>=0.2.2 and qlip.algorithms pruning."
+        ) from exc
+    return {
+        "scheme_cls": PruningScheme,
+        "unstructured": magnitude_unstructured,
+        "semi_structured": semi_structured_mask,
+    }
 
 
 def _collect_sparsegpt_masks(
