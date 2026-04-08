@@ -910,3 +910,13 @@ Checkpoint note [3]:
   - compatibility imports for existing tests and train-time code paths are preserved
   - remote regression tests remain green after the extraction
   - old stage-1 PTQ baselines still reproduce the same remote perplexities: `20.9082` for `llama3_2_1b_ptq_w4a8` and `10.7507` for `ptq_48`
+
+Checkpoint note [4]:
+
+- checkpoint commit: `da64c99` (`Add runtime namespaces for step state`)
+- status at this checkpoint:
+  - `RunContext` now exposes a small runtime-state API on top of the legacy state bag
+  - step-owned state starts moving into explicit namespaces: `runtime.transforms`, `runtime.train`, `runtime.sparsity`, `runtime.quantization`
+  - legacy `state["objects"]` compatibility is still preserved, so existing tests and callers do not need a big-bang migration
+  - remote regression tests remain green after the runtime-state cleanup
+  - old stage-1 PTQ baselines still reproduce the same remote perplexities: `20.9082` for `llama3_2_1b_ptq_w4a8` and `10.7507` for `ptq_48`
