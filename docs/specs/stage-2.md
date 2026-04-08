@@ -900,3 +900,13 @@ Checkpoint note [2]:
   - stage-2 `weights_only` path no longer relies on ad hoc quantizer disabling
   - `3B` dense `W4` weight-only PTQ is finite again under `WnA32/per-batch` compat mode
   - `3B` dense `W2` weight-only PTQ is finite but extremely degraded, so low-bit quality remains an algorithmic issue rather than a lifecycle bug
+
+Checkpoint note [3]:
+
+- checkpoint commit: `6676658` (`Split prepare into transform modules`)
+- status at this checkpoint:
+  - `steps/prepare.py` is reduced to a thin dispatcher over transform-specific helpers
+  - `kill_exp_fg` and SpinQuant setup logic live in dedicated `pipeline/transforms/*` modules
+  - compatibility imports for existing tests and train-time code paths are preserved
+  - remote regression tests remain green after the extraction
+  - old stage-1 PTQ baselines still reproduce the same remote perplexities: `20.9082` for `llama3_2_1b_ptq_w4a8` and `10.7507` for `ptq_48`
