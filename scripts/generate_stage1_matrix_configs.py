@@ -19,7 +19,7 @@ MODELS = {
         "label": "llama3.2-3b",
     },
     "llama3_8b": {
-        "hf_id": "meta-llama/Meta-Llama-3-8B",
+        "hf_id": "meta-llama/Meta-Llama-3.1-8B",
         "label": "llama3-8b",
     },
 }
@@ -34,11 +34,11 @@ WA_PRESETS = {
 def _base_eval_cfg() -> dict:
     return {
         "wiki_ppl": {
+            "protocol": "blockwise",
             "data": {
                 "dataset": "wikitext2-raw",
                 "split": "test",
                 "seq_len": 2048,
-                "sample_mode": "joined_chunks",
             },
             "metrics": {"perplexity": {}},
         }

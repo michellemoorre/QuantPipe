@@ -31,8 +31,6 @@ def load_token_batches(
     data_cfg: dict[str, Any],
     tokenizer: Any | None,
     seed: int,
-    *,
-    text_encoder: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     try:
         from datasets import load_dataset
@@ -40,6 +38,9 @@ def load_token_batches(
         raise RuntimeError(
             "datasets is required for loading calibration/eval data. Install requirements.txt."
         ) from exc
+
+    if tokenizer is None:
+        raise ValueError("load_token_batches requires a tokenizer.")
 
     spec = BatchSpec(
         dataset=data_cfg["dataset"],
@@ -52,9 +53,6 @@ def load_token_batches(
 
     dataset_name, subset = resolve_dataset_name(spec.dataset)
     dataset = load_dataset(dataset_name, subset, split=spec.split)
-    encoder = text_encoder if text_encoder is not None else tokenizer
-    if encoder is None:
-        raise ValueError("load_token_batches requires a tokenizer or text_encoder.")
 
     base_snapshot = {
         "dataset": spec.dataset,
@@ -68,27 +66,27 @@ def load_token_batches(
     if spec.sample_mode == "random_rows":
         batches, sample_snapshot = _load_random_rows(
             dataset=dataset,
-            text_encoder=encoder,
+            tokenizer=tokenizer,
             spec=spec,
             seed=seed,
         )
     elif spec.sample_mode == "joined_random_windows":
         batches, sample_snapshot = _load_joined_random_windows(
             dataset=dataset,
-            text_encoder=encoder,
+            tokenizer=tokenizer,
             spec=spec,
             seed=seed,
         )
     elif spec.sample_mode == "joined_chunks":
         batches, sample_snapshot = _load_joined_chunks(
             dataset=dataset,
-            text_encoder=encoder,
+            tokenizer=tokenizer,
             spec=spec,
         )
     elif spec.sample_mode == "tokenized_row_blocks":
         batches, sample_snapshot = _load_tokenized_row_blocks(
             dataset=dataset,
-            text_encoder=encoder,
+            tokenizer=tokenizer,
             spec=spec,
         )
     else:
@@ -102,9 +100,50 @@ def load_token_batches(
     return batches, snapshot
 
 
+def load_joined_text_encoding(
+    data_cfg: dict[str, Any],
+    tokenizer: Any | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise RuntimeError(
+            "datasets is required for loading calibration/eval data. Install requirements.txt."
+        ) from exc
+
+    if tokenizer is None:
+        raise ValueError("load_joined_text_encoding requires a tokenizer.")
+
+    spec = BatchSpec(
+        dataset=data_cfg["dataset"],
+        split=data_cfg["split"],
+        n_samples=None,
+        seq_len=int(data_cfg.get("seq_len") or data_cfg.get("max_length") or 0),
+        sample_mode="joined_text",
+        join_texts_with=data_cfg.get("join_texts_with", "\n\n"),
+    )
+
+    dataset_name, subset = resolve_dataset_name(spec.dataset)
+    dataset = load_dataset(dataset_name, subset, split=spec.split)
+
+    joined_text, encoded, source_meta = _load_joined_text_encoding(
+        dataset=dataset,
+        tokenizer=tokenizer,
+        spec=spec,
+    )
+    snapshot = {
+        "dataset": spec.dataset,
+        "split": spec.split,
+        "join_texts_with": spec.join_texts_with,
+        "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
+        **source_meta,
+    }
+    return encoded, snapshot
+
+
 def _load_random_rows(
     dataset: Any,
-    text_encoder: Any,
+    tokenizer: Any,
     spec: BatchSpec,
     seed: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -126,7 +165,7 @@ def _load_random_rows(
     for row_index in selected_rows:
         text = dataset[row_index]["text"]
         encoded = _encode_text(
-            text_encoder,
+            tokenizer,
             text,
             truncation=True,
             max_length=spec.seq_len,
@@ -153,12 +192,12 @@ def _load_random_rows(
 
 def _load_joined_chunks(
     dataset: Any,
-    text_encoder: Any,
+    tokenizer: Any,
     spec: BatchSpec,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
-        text_encoder=text_encoder,
+        tokenizer=tokenizer,
         spec=spec,
     )
     input_ids = encoded["input_ids"]
@@ -190,7 +229,7 @@ def _load_joined_chunks(
 
 def _load_joined_random_windows(
     dataset: Any,
-    text_encoder: Any,
+    tokenizer: Any,
     spec: BatchSpec,
     seed: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -199,7 +238,7 @@ def _load_joined_random_windows(
 
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
-        text_encoder=text_encoder,
+        tokenizer=tokenizer,
         spec=spec,
     )
     input_ids = encoded["input_ids"]
@@ -231,7 +270,7 @@ def _load_joined_random_windows(
 
 def _load_tokenized_row_blocks(
     dataset: Any,
-    text_encoder: Any,
+    tokenizer: Any,
     spec: BatchSpec,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     usable_rows = [row for row in dataset if row.get("text") and row["text"].strip()]
@@ -240,7 +279,7 @@ def _load_tokenized_row_blocks(
 
     concatenated: dict[str, list[int]] = {}
     for row in usable_rows:
-        encoded_row = _encode_text(text_encoder, row["text"])
+        encoded_row = _encode_text(tokenizer, row["text"])
         for key, values in encoded_row.items():
             concatenated.setdefault(key, [])
             concatenated[key].extend(_normalize_encoded_values(values))
@@ -265,10 +304,7 @@ def _load_tokenized_row_blocks(
     for block_index in range(target_blocks):
         start = block_index * spec.seq_len
         end = start + spec.seq_len
-        batch = {
-            key: _tensor_slice(values[start:end])
-            for key, values in concatenated.items()
-        }
+        batch = {key: _tensor_slice(values[start:end]) for key, values in concatenated.items()}
         batch["labels"] = _tensor_slice(input_ids[start:end])
         batches.append(batch)
         blocks.append({"block_index": block_index, "token_start": start, "token_end": end})
@@ -284,7 +320,7 @@ def _load_tokenized_row_blocks(
 
 def _load_joined_text_encoding(
     dataset: Any,
-    text_encoder: Any,
+    tokenizer: Any,
     spec: BatchSpec,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     usable_texts = [text for text in dataset["text"] if text and text.strip()]
@@ -292,7 +328,7 @@ def _load_joined_text_encoding(
         raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
 
     joined_text = spec.join_texts_with.join(usable_texts)
-    encoded = _encode_text(text_encoder, joined_text, return_tensors="pt")
+    encoded = _encode_text(tokenizer, joined_text, return_tensors="pt")
     encoded_tensors = _extract_sequence_tensors(encoded)
     input_ids = encoded_tensors["input_ids"]
     source_meta = {
@@ -302,30 +338,19 @@ def _load_joined_text_encoding(
     return joined_text, encoded_tensors, source_meta
 
 
-def resolve_text_encoder(
-    *,
-    tokenizer: Any,
-    processor: Any | None,
-    model_profile: str | None,
-) -> Any:
-    if model_profile == "multimodal_text" and processor is not None:
-        return processor
-    return tokenizer
-
-
 def _encode_text(
-    text_encoder: Any,
+    tokenizer: Any,
     text: str,
     **kwargs: Any,
 ) -> Any:
-    if _accepts_text_keyword(text_encoder):
-        return text_encoder(text=text, **kwargs)
-    return text_encoder(text, **kwargs)
+    if _accepts_text_keyword(tokenizer):
+        return tokenizer(text=text, **kwargs)
+    return tokenizer(text, **kwargs)
 
 
-def _accepts_text_keyword(text_encoder: Any) -> bool:
+def _accepts_text_keyword(tokenizer: Any) -> bool:
     try:
-        signature = inspect.signature(text_encoder.__call__)
+        signature = inspect.signature(tokenizer.__call__)
     except (TypeError, ValueError):
         return False
     for parameter in signature.parameters.values():
@@ -364,5 +389,4 @@ def _normalize_encoded_values(values: Any) -> list[int]:
 def _tensor_slice(values: list[int]) -> Any:
     import torch
 
-    dtype = torch.long
-    return torch.tensor([values], dtype=dtype)
+    return torch.tensor([values], dtype=torch.long)

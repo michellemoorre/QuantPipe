@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.datasets import load_token_batches, resolve_text_encoder
+from pipeline.datasets import load_token_batches
 from pipeline.quantization.qlip import (
     describe_qlip_quantization,
     resolve_activation_config,
@@ -18,7 +18,6 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 
     model = context.state.get("model")
     tokenizer = context.state.get("tokenizer")
-    processor = context.state.get("processor")
     if model is None or tokenizer is None:
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
@@ -40,11 +39,6 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             data_cfg=data_cfg,
             tokenizer=tokenizer,
             seed=context.seed,
-            text_encoder=resolve_text_encoder(
-                tokenizer=tokenizer,
-                processor=processor,
-                model_profile=context.state.get("model_profile"),
-            ),
         )
         context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 

@@ -17,11 +17,6 @@ def run_lm_eval_harness(
     The model may be a plain HF causal LM, a QLIP-quantized model, a sparse
     model, or a SpinQuant-transformed model — all are standard nn.Module
     instances and are handled transparently by HFLM.
-
-    BOS note: the load step sets tokenizer.add_bos_token = False for perplexity
-    benchmark alignment (SpinQuant setup). lm-eval standard is add_bos_token=True.
-    This function defaults add_bos_token to True so that results are comparable
-    with published benchmarks. Set add_bos_token: false in config to override.
     """
     try:
         import lm_eval

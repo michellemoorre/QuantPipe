@@ -91,6 +91,7 @@ def run_qlip_quantization(
     if method != "ptq":
         raise ValueError(f"Unsupported qlip method: {method}")
 
+    preflight_meta = prepare_model_for_quantization(model)
     materialize_parameters_for_qlip(model)
     model, _handle, _param_groups = PostTrainingQuantization.setup_model(
         **shared_kwargs,
@@ -105,6 +106,7 @@ def run_qlip_quantization(
                 batch = {k: v.to(device) for k, v in batch.items()}
                 model(**batch)
 
+    qlip_meta["model_preflight"] = preflight_meta
     return model, qlip_meta
 
 
@@ -134,6 +136,28 @@ def materialize_parameters_for_qlip(model: Any) -> None:
                 param.detach().clone(),
                 requires_grad=param.requires_grad,
             )
+
+
+def prepare_model_for_quantization(model: Any) -> dict[str, Any]:
+    try:
+        import torch
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("torch is required for QLIP quantization preflight.") from exc
+
+    preflight = {"detached_lm_head": False}
+    if not getattr(model.config, "tie_word_embeddings", False):
+        return preflight
+    if not hasattr(model, "lm_head"):
+        return preflight
+
+    input_embeddings = model.get_input_embeddings()
+    if input_embeddings is None or getattr(input_embeddings, "weight", None) is None:
+        return preflight
+
+    model.lm_head.weight = torch.nn.Parameter(input_embeddings.weight.detach().clone())
+    model.config.tie_word_embeddings = False
+    preflight["detached_lm_head"] = True
+    return preflight
 
 
 def resolve_excluded_linear_layer_names(model: Any, config: dict[str, Any]) -> list[str]:

@@ -4,6 +4,7 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
@@ -11,16 +12,7 @@ from pipeline.steps.load import _resolve_hf_tokens, load_step
 
 
 class FakeTokenizer:
-    def __init__(self) -> None:
-        self.add_bos_token = True
-        self.add_eos_token = True
-        self.pad_token = None
-        self.eos_token = "<eos>"
-
-
-class FakeProcessor:
-    def __init__(self, tokenizer: FakeTokenizer) -> None:
-        self.tokenizer = tokenizer
+    pass
 
 
 class FakeModel(torch.nn.Module):
@@ -49,7 +41,7 @@ def _artifacts(tmp_path: Path) -> StepArtifacts:
     return StepArtifacts(step_name="load_model", step_dir=step_dir)
 
 
-def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypatch) -> None:
+def test_load_step_writes_meta_without_mutating_tied_lm_head(tmp_path: Path, monkeypatch) -> None:
     fake_tokenizer = FakeTokenizer()
     fake_model = FakeModel()
 
@@ -58,10 +50,7 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
 
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
-    )
-    transformers.AutoProcessor = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
+        from_pretrained=lambda hf_id, token=None: fake_tokenizer
     )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(
         from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
@@ -79,11 +68,6 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
             "hf_id": "fake/model",
             "dtype": "float16",
             "device": "cpu",
-            "tokenizer": {
-                "add_bos_token": False,
-                "add_eos_token": False,
-                "pad_token": "eos",
-            },
         },
         artifacts,
     )
@@ -92,55 +76,12 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
     assert context.state["tokenizer"] is fake_tokenizer
     assert context.state["device"] == "cpu"
     assert context.state["model_id"] == "fake/model"
-    assert fake_model.config.tie_word_embeddings is False
-    assert fake_model.lm_head.weight.data_ptr() != fake_model.embed.weight.data_ptr()
+    assert fake_model.config.tie_word_embeddings is True
+    assert fake_model.lm_head.weight.data_ptr() == fake_model.embed.weight.data_ptr()
     assert fake_model.moved_to == "cpu"
-    assert fake_tokenizer.add_bos_token is False
-    assert fake_tokenizer.add_eos_token is False
-    assert fake_tokenizer.pad_token == fake_tokenizer.eos_token
+    assert "processor" not in context.state
+    assert "model_profile" not in context.state
     assert (artifacts.step_dir / "meta.json").exists()
-
-
-def test_load_step_preserves_tokenizer_defaults_without_explicit_config(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    fake_tokenizer = FakeTokenizer()
-    fake_model = FakeModel()
-
-    huggingface_hub = types.ModuleType("huggingface_hub")
-    huggingface_hub.get_token = lambda: "cached-token"
-
-    transformers = types.ModuleType("transformers")
-    transformers.AutoTokenizer = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
-    )
-    transformers.AutoProcessor = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
-    )
-    transformers.AutoModelForCausalLM = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
-    )
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
-    monkeypatch.setitem(sys.modules, "transformers", transformers)
-
-    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
-    artifacts = _artifacts(tmp_path)
-    load_step(
-        context,
-        {
-            "kind": "hf_causal_lm",
-            "hf_id": "fake/model",
-            "dtype": "float16",
-            "device": "cpu",
-        },
-        artifacts,
-    )
-
-    assert fake_tokenizer.add_bos_token is True
-    assert fake_tokenizer.add_eos_token is True
-    assert fake_tokenizer.pad_token is None
 
 
 def test_resolve_hf_tokens_includes_ordered_fallbacks() -> None:
@@ -167,7 +108,7 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
     huggingface_hub = types.ModuleType("huggingface_hub")
     huggingface_hub.get_token = lambda: None
 
-    def tokenizer_from_pretrained(hf_id, token=None, use_fast=True):
+    def tokenizer_from_pretrained(hf_id, token=None):
         seen_tokens.append(token)
         if token == "primary":
             raise RuntimeError("403 GatedRepoError: fallback token needed")
@@ -180,9 +121,6 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
 
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=tokenizer_from_pretrained)
-    transformers.AutoProcessor = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
-    )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=model_from_pretrained)
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
@@ -199,9 +137,6 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
             "hf_id": "fake/model",
             "dtype": "float16",
             "device": "cpu",
-            "tokenizer": {
-                "add_bos_token": False,
-            },
         },
         artifacts,
     )
@@ -224,10 +159,7 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
 
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
-    )
-    transformers.AutoProcessor = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
+        from_pretrained=lambda hf_id, token=None: fake_tokenizer
     )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(
         from_pretrained=lambda hf_id, torch_dtype=None, token=None: None
@@ -247,9 +179,6 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
             "dtype": "float16",
             "device": "cpu",
             "model_class": "FakeConditionalGeneration",
-            "tokenizer": {
-                "add_bos_token": False,
-            },
         },
         artifacts,
     )
@@ -257,42 +186,19 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
     assert context.state["model"] is fake_model
 
 
-def test_load_step_uses_processor_tokenizer_for_multimodal_profile(tmp_path: Path, monkeypatch) -> None:
-    processor_tokenizer = FakeTokenizer()
-    fallback_tokenizer = FakeTokenizer()
-    fake_model = FakeModel()
-
-    huggingface_hub = types.ModuleType("huggingface_hub")
-    huggingface_hub.get_token = lambda: None
-
-    transformers = types.ModuleType("transformers")
-    transformers.AutoTokenizer = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, use_fast=True: fallback_tokenizer
-    )
-    transformers.AutoProcessor = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(processor_tokenizer)
-    )
-    transformers.AutoModelForCausalLM = types.SimpleNamespace(
-        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
-    )
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
-    monkeypatch.setitem(sys.modules, "transformers", transformers)
-
+def test_load_step_rejects_legacy_profile_and_tokenizer_keys(tmp_path: Path) -> None:
     context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
     artifacts = _artifacts(tmp_path)
-    load_step(
-        context,
-        {
-            "kind": "hf_causal_lm",
-            "profile": "multimodal_text",
-            "hf_id": "fake/model",
-            "dtype": "float16",
-            "device": "cpu",
-        },
-        artifacts,
-    )
 
-    assert context.state["processor"].tokenizer is processor_tokenizer
-    assert context.state["tokenizer"] is processor_tokenizer
-    assert context.state["model_profile"] == "multimodal_text"
+    with pytest.raises(ValueError, match="Unsupported load config keys"):
+        load_step(
+            context,
+            {
+                "kind": "hf_causal_lm",
+                "hf_id": "fake/model",
+                "dtype": "float16",
+                "device": "cpu",
+                "profile": "multimodal_text",
+            },
+            artifacts,
+        )

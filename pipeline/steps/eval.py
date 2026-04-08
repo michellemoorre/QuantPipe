@@ -1,6 +1,4 @@
 from __future__ import annotations
-
-import math
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +10,10 @@ from pipeline.activations import (
     write_activations,
 )
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.datasets import load_token_batches, resolve_text_encoder
+from pipeline.datasets import load_joined_text_encoding
 from pipeline.evaluation.perplexity import (
     accumulate_perplexity_nll,
+    build_perplexity_batches,
     finalize_perplexity,
     resolve_perplexity_protocol,
 )
@@ -24,7 +23,6 @@ import pipeline.logging as log
 def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
     model = context.state.get("model")
     tokenizer = context.state.get("tokenizer")
-    processor = context.state.get("processor")
     device = context.state.get("device")
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("eval step requires model, tokenizer, and device in runtime state.")
@@ -45,34 +43,25 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     metrics_cfg = config.get("metrics") or {}
     activations_cfg = config.get("activations") or {}
     dump_activations = bool(activations_cfg.get("dump"))
-    protocol = resolve_perplexity_protocol(
-        config,
-        model_profile=context.state.get("model_profile"),
-    )
-    sample_mode = data_cfg.get("sample_mode", "random_rows")
-    sample_count = data_cfg.get("n_samples")
-    sample_spec = f"all×{data_cfg['seq_len']}" if sample_count is None else f"{sample_count}×{data_cfg['seq_len']}"
+    protocol = resolve_perplexity_protocol(config)
 
     enabled_metrics = list(metrics_cfg.keys())
-    log.info(
-        f"data:    {data_cfg['dataset']}:{data_cfg['split']}  "
-        f"{sample_spec}  [{sample_mode}]"
-    )
+    log.info(f"data:    {data_cfg['dataset']}:{data_cfg['split']}")
     log.info(
         f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}"
     )
     log.info(f"protocol: {protocol}")
 
-    batches, snapshot = load_token_batches(
+    encoded, snapshot = load_joined_text_encoding(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
-        seed=context.seed,
-        text_encoder=resolve_text_encoder(
-            tokenizer=tokenizer,
-            processor=processor,
-            model_profile=context.state.get("model_profile"),
-        ),
     )
+    batches, protocol_snapshot = build_perplexity_batches(
+        encoded=encoded,
+        protocol=protocol,
+        data_cfg=data_cfg,
+    )
+    snapshot = {**snapshot, "protocol": protocol, **protocol_snapshot}
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     capture_store: dict[str, list[Any]] = {}
@@ -87,7 +76,6 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     token_count = 0
     total_nll = 0.0
-    pad_token_id = getattr(tokenizer, "pad_token_id", None)
     model.eval()
     with torch.no_grad():
         for batch_index, batch in enumerate(log.progress(batches, "forward pass", total=len(batches))):
@@ -97,8 +85,6 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
                     batch_nll, batch_tokens = accumulate_perplexity_nll(
                         model=model,
                         batch=batch,
-                        protocol=protocol,
-                        pad_token_id=pad_token_id,
                     )
                 except RuntimeError as exc:
                     raise RuntimeError(f"{exc} [batch={batch_index}, protocol={protocol}]") from exc
@@ -170,6 +156,7 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         artifacts.step_dir / "meta.json",
         {
             "step_kind": "eval",
+            "method": "perplexity",
             "data": dict(data_cfg),
             "metrics": list(metrics_cfg.keys()),
             "protocol": protocol,

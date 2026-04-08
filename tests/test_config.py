@@ -49,6 +49,22 @@ def test_stage_configs_do_not_use_legacy_prepare_entries() -> None:
     assert legacy_hits == []
 
 
+def test_stage_configs_do_not_use_legacy_load_profile_or_tokenizer_overrides() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+
+    legacy_hits: list[str] = []
+    for config_path in repo_root.joinpath("configs").rglob("*.yaml"):
+        text = config_path.read_text(encoding="utf-8")
+        if (
+            "profile:" in text
+            or "\n    tokenizer:\n" in text
+            or '"tokenizer": {' in text
+        ):
+            legacy_hits.append(str(config_path.relative_to(repo_root)))
+
+    assert legacy_hits == []
+
+
 def test_all_repo_configs_load() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     config_paths = sorted(repo_root.joinpath("configs").rglob("*.yaml"))
