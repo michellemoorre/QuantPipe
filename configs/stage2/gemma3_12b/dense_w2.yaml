@@ -20,7 +20,7 @@ load:
     kind: hf_causal_lm
     hf_id: google/gemma-3-12b-pt
     model_class: Gemma3ForConditionalGeneration
-    dtype: float16
+    dtype: bfloat16
     device: cuda
 
 quantize:
