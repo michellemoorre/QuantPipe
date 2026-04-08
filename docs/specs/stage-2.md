@@ -955,3 +955,12 @@ Checkpoint note [8]:
   - legacy `prepare` entries are removed from committed configs and matrix generator output
   - regression tests now verify both that all repo configs load and that no committed config reintroduces legacy `prepare` step/namespace entries
   - a representative migrated SpinQuant config executes end-to-end through `transform`
+
+Checkpoint note [9]:
+
+- checkpoint commit: `d33e849` (`Remove prepare compatibility alias`)
+- status at this checkpoint:
+  - the runtime code no longer exposes `prepare` as a supported step type
+  - `pipeline/steps/prepare.py` is removed and `transform` is the only live step entry point
+  - config loading now rejects legacy `step: prepare` instead of silently aliasing it
+  - remote regression tests remain green after alias removal
