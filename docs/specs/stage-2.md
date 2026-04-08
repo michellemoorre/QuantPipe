@@ -964,3 +964,12 @@ Checkpoint note [9]:
   - `pipeline/steps/prepare.py` is removed and `transform` is the only live step entry point
   - config loading now rejects legacy `step: prepare` instead of silently aliasing it
   - remote regression tests remain green after alias removal
+
+Checkpoint note [10]:
+
+- checkpoint commit: `4b18d3a` (`Finish transform terminology cleanup`)
+- status at this checkpoint:
+  - `load` and `eval` now participate in the same `meta.json` artifact contract as the other steps
+  - `eval` reads SpinQuant rotation state through the runtime namespace instead of reaching directly into the legacy object bag
+  - internal transform helpers are renamed around `transform_*`, so live pipeline code no longer uses `prepare` terminology outside explicit legacy-rejection paths
+  - remote regression tests remain green after the final structural cleanup pass
