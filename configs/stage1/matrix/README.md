@@ -4,7 +4,7 @@ Layout:
 - one folder per model
 - `fp16.yaml` for the floating-point baseline
 - `ptq_<wa>.yaml` for plain QLIP PTQ
-- `spinquant_<wa>.yaml` for SpinQuant prepare + QLIP PTQ
+- `spinquant_<wa>.yaml` for SpinQuant transform + QLIP PTQ
 
 WA presets:
 - `48` = `W4A8`

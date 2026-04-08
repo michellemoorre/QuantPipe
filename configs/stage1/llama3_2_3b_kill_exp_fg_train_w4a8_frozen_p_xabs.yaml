@@ -6,8 +6,8 @@ pipeline:
   - step: load
     name: load_model
     use: llama3_2_3b_fp16
-  - step: prepare
-    name: prepare_kill_exp_fg
+  - step: transform
+    name: transform_kill_exp_fg
     use: kill_exp_fg_xabs_frozen
   - step: train
     name: train_adapter
@@ -23,7 +23,7 @@ load:
     dtype: float16
     device: cuda
 
-prepare:
+transform:
   kill_exp_fg_xabs_frozen:
     method: kill_exp_fg
     projector_dim: 128

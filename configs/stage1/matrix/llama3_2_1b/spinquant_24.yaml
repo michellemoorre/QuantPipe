@@ -10,8 +10,8 @@
       "use": "llama3_2_1b_fp16"
     },
     {
-      "step": "prepare",
-      "name": "prepare_spinquant",
+      "step": "transform",
+      "name": "transform_spinquant",
       "use": "spinquant_weight_baked_had"
     },
     {
@@ -33,7 +33,7 @@
       "device": "cuda"
     }
   },
-  "prepare": {
+  "transform": {
     "spinquant_weight_baked_had": {
       "method": "spinquant",
       "fuse_norms": true,

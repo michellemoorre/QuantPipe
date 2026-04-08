@@ -7,7 +7,7 @@ pipeline:
     name: load_model
     use: llama3_2_1b_fp16
 
-  - step: prepare
+  - step: transform
     name: init_rotations
     use: spinquant_trainable_r1_r2
 
@@ -30,7 +30,7 @@ load:
     dtype: float16
     device: cuda
 
-prepare:
+transform:
   spinquant_trainable_r1_r2:
     method: spinquant
     fuse_norms: true

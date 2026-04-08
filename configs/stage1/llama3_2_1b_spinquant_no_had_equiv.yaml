@@ -7,7 +7,7 @@ pipeline:
     name: load_baseline_model
     use: llama3_2_1b_fp16
 
-  - step: prepare
+  - step: transform
     name: fuse_baseline
     use: spinquant_fused_baseline
 
@@ -19,7 +19,7 @@ pipeline:
     name: load_rotated_model
     use: llama3_2_1b_fp16
 
-  - step: prepare
+  - step: transform
     name: rotate_spinquant_no_had
     use: spinquant_no_had
 
@@ -34,7 +34,7 @@ load:
     dtype: float16
     device: cuda
 
-prepare:
+transform:
   spinquant_fused_baseline:
     method: spinquant
     fuse_norms: true
