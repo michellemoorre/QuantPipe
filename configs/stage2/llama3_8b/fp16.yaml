@@ -18,7 +18,7 @@ load:
       add_bos_token: false
       add_eos_token: false
       pad_token: eos
-    hf_id: meta-llama/Meta-Llama-3-8B
+    hf_id: meta-llama/Meta-Llama-3.1-8B
     dtype: float16
     device: cuda
 
