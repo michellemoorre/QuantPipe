@@ -54,6 +54,12 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     qlip_dir = artifacts.step_dir / "qlip"
     qlip_dir.mkdir(parents=True, exist_ok=True)
     context.write_json(qlip_dir / "config.json", qlip_meta)
+    step_meta = {
+        "step_kind": "quantize",
+        **qlip_meta,
+        "artifacts_dir": str(qlip_dir),
+    }
+    context.write_json(artifacts.step_dir / "meta.json", step_meta)
     context.replace_runtime_namespace(
         "quantization",
         {

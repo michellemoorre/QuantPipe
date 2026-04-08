@@ -223,6 +223,7 @@ def test_train_step_updates_only_selected_adapter_params(tmp_path: Path, monkeyp
     assert artifacts.metrics["completed_steps"] == 3
     assert (artifacts.step_dir / "adapter_state.pt").exists()
     assert (artifacts.step_dir / "train_meta.json").exists()
+    assert (artifacts.step_dir / "meta.json").exists()
 
 
 def test_train_step_rebuilds_optimizer_after_quantization_materializes_params(

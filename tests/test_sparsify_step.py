@@ -77,6 +77,7 @@ def test_sparsify_step_materializes_magnitude_mask_and_records_artifacts(tmp_pat
     assert torch.allclose(model.lm_head.weight, lm_head_before)
     assert (artifacts.step_dir / "mask.pt").exists()
     assert (artifacts.step_dir / "mask_meta.json").exists()
+    assert (artifacts.step_dir / "meta.json").exists()
     assert artifacts.metrics["method"] == "magnitude"
     assert artifacts.metrics["pruning_type"] == "semi-structured"
     assert artifacts.metrics["n"] == 2

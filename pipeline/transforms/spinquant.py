@@ -75,6 +75,18 @@ def prepare_inference_spinquant(
             "baseline_only: true"
         )
         log.info("no rotations.r1 configured; leaving model in fused-only baseline state")
+        meta = {
+            "method": config.get("method"),
+            "step_kind": "transform",
+            "fuse_norms": config.get("fuse_norms", True),
+            "baseline_only": True,
+            "rotation_mode": None,
+            "residual_mode": None,
+            "apply_r2": False,
+            "apply_r4": False,
+            "online_hadamard": False,
+        }
+        context.write_json(artifacts.step_dir / "meta.json", meta)
         context.record_runtime_value(
             "transforms",
             "spinquant_runtime_r1_hooks",
@@ -170,17 +182,18 @@ def prepare_inference_spinquant(
         legacy_object_key="spinquant_runtime_r1_hooks",
     )
 
-    context.write_json(
-        artifacts.step_dir / "rotation_meta.json",
-        {
-            "mode": rotation_mode,
-            "source": rotation_source,
-            "seed": context.seed,
-            "has_r2": apply_r2,
-            "r2_layers": len(r2_rotations),
-            **rotation_meta,
-        },
-    )
+    meta = {
+        "method": config.get("method"),
+        "step_kind": "transform",
+        "mode": rotation_mode,
+        "source": rotation_source,
+        "seed": context.seed,
+        "has_r2": apply_r2,
+        "r2_layers": len(r2_rotations),
+        **rotation_meta,
+    }
+    context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
     artifacts.metrics["rotation_mode"] = rotation_mode
     artifacts.metrics["residual_mode"] = residual_mode
     artifacts.metrics["apply_r2"] = apply_r2
@@ -295,6 +308,18 @@ def setup_trainable_r1(
     log.info(
         f"trainable rotations initialized  |  R1 dim: {hidden_size}  |  R2 count: {len(r2_names)}  |  device: {device}  |  apply_r4: {apply_r4}"
     )
+    meta = {
+        "method": config.get("method", "spinquant"),
+        "step_kind": "transform",
+        "trainable": True,
+        "rotation_mode": mode,
+        "fuse_norms": config.get("fuse_norms", True),
+        "apply_r2": apply_r2,
+        "apply_r4": apply_r4,
+        "r2_count": len(r2_names),
+    }
+    context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
 
     artifacts.metrics["method"] = config.get("method", "spinquant")
     artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)

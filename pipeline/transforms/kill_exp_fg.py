@@ -232,6 +232,7 @@ def prepare_kill_exp_fg(
 
     meta = {
         "method": "kill_exp_fg",
+        "step_kind": "transform",
         "nonlinearity": nonlinearity.name,
         "projector_dim": projector_dim,
         "trainable_projector": trainable_projector,
@@ -240,6 +241,7 @@ def prepare_kill_exp_fg(
         "modules": projector_specs,
     }
     context.write_json(artifacts.step_dir / "adapter_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
     context.record_runtime_value(
         "transforms",
         "kill_exp_fg_hooks",

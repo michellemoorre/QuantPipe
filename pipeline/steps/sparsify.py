@@ -70,6 +70,7 @@ def _magnitude_sparsify_step(
     torch.save(mask_state, mask_path)
     meta = {
         "method": "magnitude",
+        "step_kind": "sparsify",
         "pruning_type": pruning_type,
         "scheme": scheme_meta,
         "excluded_modules": sorted(exclude),
@@ -78,6 +79,7 @@ def _magnitude_sparsify_step(
         "materialized": True,
     }
     context.write_json(artifacts.step_dir / "mask_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
     context.replace_runtime_namespace(
         "sparsity",
         {

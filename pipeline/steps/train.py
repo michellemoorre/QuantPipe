@@ -131,6 +131,7 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     checkpoint_path = artifacts.step_dir / "adapter_state.pt"
     torch.save(_adapter_state_dict(named_params), checkpoint_path)
     train_meta = {
+        "step_kind": "train",
         "optimizer": optimizer_cfg.get("name", "adamw"),
         "epochs": epochs,
         "max_steps": max_steps,
@@ -140,6 +141,7 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
         "checkpoint": str(checkpoint_path),
     }
     context.write_json(artifacts.step_dir / "train_meta.json", train_meta)
+    context.write_json(artifacts.step_dir / "meta.json", train_meta)
 
     artifacts.metrics["optimizer"] = optimizer_cfg.get("name", "adamw")
     artifacts.metrics["epochs"] = epochs

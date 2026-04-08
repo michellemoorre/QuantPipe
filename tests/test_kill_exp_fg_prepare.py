@@ -59,6 +59,7 @@ def test_prepare_step_preserves_baseline_with_zero_initialized_b(tmp_path: Path)
     assert torch.allclose(actual, expected, atol=1e-6)
     assert artifacts.metrics["adapted_modules"] == 2
     assert (artifacts.step_dir / "adapter_meta.json").exists()
+    assert (artifacts.step_dir / "meta.json").exists()
 
 
 def test_prepare_step_adapts_linear_modules_and_records_metadata(tmp_path: Path) -> None:
