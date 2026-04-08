@@ -994,3 +994,12 @@ Checkpoint note [12]:
   - this keeps `magnitude` and `sparsegpt` aligned on one pruning backend without introducing `PruningManager` lifecycle overhead into the data-free path
   - remote unit tests for `sparsify` remain green after the switch
   - live remote run for `configs/stage2/llama3_2_1b/magnitude_2_4_w4.yaml` still completes end-to-end and produces finite output (`perplexity = 5984.0496`)
+
+Checkpoint note [13]:
+
+- checkpoint commit: `d55487d` (`Split sparsify step into helper modules`)
+- status at this checkpoint:
+  - pruning-specific logic is split out of `pipeline/steps/sparsify.py` into `pipeline/sparsity/common.py`, `pipeline/sparsity/magnitude.py`, and `pipeline/sparsity/sparsegpt.py`
+  - `pipeline/steps/sparsify.py` is back to a thin dispatcher, matching the same orchestration-only style already used by `transform` and `quantize`
+  - remote `tests/test_sparsify_step.py` remains green after the split
+  - live remote smoke for `configs/stage2/llama3_2_1b/sparsegpt_2_4_w4_smoke.yaml` still reproduces the same finite result (`perplexity = 248.6154`)
