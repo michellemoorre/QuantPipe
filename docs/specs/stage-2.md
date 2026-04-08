@@ -920,3 +920,12 @@ Checkpoint note [4]:
   - legacy `state["objects"]` compatibility is still preserved, so existing tests and callers do not need a big-bang migration
   - remote regression tests remain green after the runtime-state cleanup
   - old stage-1 PTQ baselines still reproduce the same remote perplexities: `20.9082` for `llama3_2_1b_ptq_w4a8` and `10.7507` for `ptq_48`
+
+Checkpoint note [5]:
+
+- checkpoint commit: `a638d89` (`Standardize step meta artifacts`)
+- status at this checkpoint:
+  - stage-2 steps now write a standard `meta.json` alongside method-specific metadata files
+  - `transform`, `train`, `sparsify`, and `quantize` artifacts are easier to inspect uniformly without special-case filenames
+  - method-specific files are still preserved (`rotation_meta.json`, `adapter_meta.json`, `mask_meta.json`, `train_meta.json`, `qlip/config.json`)
+  - remote regression tests remain green after the artifact-contract cleanup
