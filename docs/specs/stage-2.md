@@ -938,3 +938,11 @@ Checkpoint note [6]:
   - `prepare_step` remains as a compatibility alias instead of being the implementation root
   - config loading supports `prepare`/`transform` namespace aliasing in both directions, which enables gradual YAML migration
   - remote regression tests remain green after the semantic-center shift
+
+Checkpoint note [7]:
+
+- checkpoint commit: `5ab11a3` (`Write per-step config snapshots`)
+- status at this checkpoint:
+  - the runner now writes `steps/<step_name>/config.json` for every step before execution
+  - each step directory is more self-contained for inspection and replay debugging
+  - remote regression tests remain green after the artifact snapshot addition
