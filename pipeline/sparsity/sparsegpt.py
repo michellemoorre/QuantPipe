@@ -6,7 +6,7 @@ import torch
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.datasets import load_token_batches
+from pipeline.datasets import load_token_batches, resolve_text_encoder
 from pipeline.selectors import iter_named_linear_modules
 
 from .common import finalize_sparsify_outputs, resolve_pruning_scheme, resolve_sparse_module_selection
@@ -19,6 +19,7 @@ def run_sparsegpt_sparsify(
 ) -> None:
     model = context.state.get("model")
     tokenizer = context.state.get("tokenizer")
+    processor = context.state.get("processor")
     device = context.state.get("device")
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("sparsify sparsegpt requires model, tokenizer, and device in runtime state.")
@@ -33,6 +34,11 @@ def run_sparsegpt_sparsify(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
+        text_encoder=resolve_text_encoder(
+            tokenizer=tokenizer,
+            processor=processor,
+            model_profile=context.state.get("model_profile"),
+        ),
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 

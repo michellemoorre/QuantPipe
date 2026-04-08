@@ -22,6 +22,7 @@ pipeline:
 load:
   gemma3_12b_fp16:
     kind: hf_causal_lm
+    profile: multimodal_text
     hf_id: google/gemma-3-12b-pt
     model_class: Gemma3ForConditionalGeneration
     dtype: bfloat16

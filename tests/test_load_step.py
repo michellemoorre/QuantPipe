@@ -18,6 +18,11 @@ class FakeTokenizer:
         self.eos_token = "<eos>"
 
 
+class FakeProcessor:
+    def __init__(self, tokenizer: FakeTokenizer) -> None:
+        self.tokenizer = tokenizer
+
+
 class FakeModel(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -54,6 +59,9 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(
         from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
+    )
+    transformers.AutoProcessor = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
     )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(
         from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
@@ -106,6 +114,9 @@ def test_load_step_preserves_tokenizer_defaults_without_explicit_config(
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(
         from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
+    )
+    transformers.AutoProcessor = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
     )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(
         from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
@@ -169,6 +180,9 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
 
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=tokenizer_from_pretrained)
+    transformers.AutoProcessor = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
+    )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=model_from_pretrained)
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
@@ -212,6 +226,9 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
     transformers.AutoTokenizer = types.SimpleNamespace(
         from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
     )
+    transformers.AutoProcessor = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(fake_tokenizer)
+    )
     transformers.AutoModelForCausalLM = types.SimpleNamespace(
         from_pretrained=lambda hf_id, torch_dtype=None, token=None: None
     )
@@ -238,3 +255,44 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
     )
 
     assert context.state["model"] is fake_model
+
+
+def test_load_step_uses_processor_tokenizer_for_multimodal_profile(tmp_path: Path, monkeypatch) -> None:
+    processor_tokenizer = FakeTokenizer()
+    fallback_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: None
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, use_fast=True: fallback_tokenizer
+    )
+    transformers.AutoProcessor = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, **kwargs: FakeProcessor(processor_tokenizer)
+    )
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
+    )
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "profile": "multimodal_text",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+        },
+        artifacts,
+    )
+
+    assert context.state["processor"].tokenizer is processor_tokenizer
+    assert context.state["tokenizer"] is processor_tokenizer
+    assert context.state["model_profile"] == "multimodal_text"

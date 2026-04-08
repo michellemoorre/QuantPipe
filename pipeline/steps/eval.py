@@ -12,13 +12,19 @@ from pipeline.activations import (
     write_activations,
 )
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.datasets import load_token_batches
+from pipeline.datasets import load_token_batches, resolve_text_encoder
+from pipeline.evaluation.perplexity import (
+    accumulate_perplexity_nll,
+    finalize_perplexity,
+    resolve_perplexity_protocol,
+)
 import pipeline.logging as log
 
 
 def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
     model = context.state.get("model")
     tokenizer = context.state.get("tokenizer")
+    processor = context.state.get("processor")
     device = context.state.get("device")
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("eval step requires model, tokenizer, and device in runtime state.")
@@ -39,6 +45,10 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     metrics_cfg = config.get("metrics") or {}
     activations_cfg = config.get("activations") or {}
     dump_activations = bool(activations_cfg.get("dump"))
+    protocol = resolve_perplexity_protocol(
+        config,
+        model_profile=context.state.get("model_profile"),
+    )
     sample_mode = data_cfg.get("sample_mode", "random_rows")
     sample_count = data_cfg.get("n_samples")
     sample_spec = f"all×{data_cfg['seq_len']}" if sample_count is None else f"{sample_count}×{data_cfg['seq_len']}"
@@ -48,12 +58,20 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         f"data:    {data_cfg['dataset']}:{data_cfg['split']}  "
         f"{sample_spec}  [{sample_mode}]"
     )
-    log.info(f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}")
+    log.info(
+        f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}"
+    )
+    log.info(f"protocol: {protocol}")
 
     batches, snapshot = load_token_batches(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
+        text_encoder=resolve_text_encoder(
+            tokenizer=tokenizer,
+            processor=processor,
+            model_profile=context.state.get("model_profile"),
+        ),
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
@@ -69,33 +87,30 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     token_count = 0
     total_nll = 0.0
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
     model.eval()
     with torch.no_grad():
         for batch_index, batch in enumerate(log.progress(batches, "forward pass", total=len(batches))):
             batch = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch, labels=batch["input_ids"])
             if "perplexity" in metrics_cfg:
-                loss = float(outputs.loss.detach().cpu())
-                if not math.isfinite(loss):
-                    raise RuntimeError(
-                        f"Non-finite eval loss at batch {batch_index}: {loss}. "
-                        "Model outputs are numerically unstable."
+                try:
+                    batch_nll, batch_tokens = accumulate_perplexity_nll(
+                        model=model,
+                        batch=batch,
+                        protocol=protocol,
+                        pad_token_id=pad_token_id,
                     )
-                labels = batch["input_ids"][:, 1:]
-                token_count += int(labels.numel())
-                total_nll += loss * int(labels.numel())
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{exc} [batch={batch_index}, protocol={protocol}]") from exc
+                token_count += batch_tokens
+                total_nll += batch_nll
 
     for hook in hooks:
         hook.remove()
 
     results: dict[str, Any] = {}
     if "perplexity" in metrics_cfg:
-        perplexity = math.exp(total_nll / token_count)
-        if not math.isfinite(perplexity):
-            raise RuntimeError(
-                f"Non-finite perplexity computed from total_nll={total_nll} and token_count={token_count}."
-            )
-        results["perplexity"] = perplexity
+        results["perplexity"] = finalize_perplexity(total_nll=total_nll, token_count=token_count)
 
     activations_dir: Path | None = None
     if dump_activations:
@@ -157,6 +172,7 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             "step_kind": "eval",
             "data": dict(data_cfg),
             "metrics": list(metrics_cfg.keys()),
+            "protocol": protocol,
             "dump_activations": dump_activations,
             "activation_layers": list((activations_cfg.get("layers") or [])),
             "results": results,
