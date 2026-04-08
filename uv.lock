@@ -1726,8 +1726,8 @@ wheels = [
 
 [[package]]
 name = "qlip-core"
-version = "0.2.0"
-source = { registry = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple" }
+version = "0.2.2"
+source = { registry = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/simple" }
 dependencies = [
     { name = "cvxpy" },
     { name = "cython" },
@@ -1737,6 +1737,7 @@ dependencies = [
     { name = "packaging" },
     { name = "protobuf" },
     { name = "requests" },
+    { name = "safetensors" },
     { name = "scikit-learn", version = "1.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scikit-learn", version = "1.8.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1747,9 +1748,9 @@ dependencies = [
     { name = "tqdm" },
 ]
 wheels = [
-    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/qlip.core/0.2.0/qlip_core-0.2.0-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:02d097fea58f84e1f0b541778e26c0ff61a4df9400fc07f81fd240907c1b9d17" },
-    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/qlip.core/0.2.0/qlip_core-0.2.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:64f1562a9e384b945ea23e2f17bcb3f426945c81eed685ac4ae25aac436bd6a4" },
-    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/qlip.core/0.2.0/qlip_core-0.2.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:9466e118ecf63113b1354d54d0ffdfe56ce3168786310198df7b5783864d229f" },
+    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/qlip.core/0.2.2/qlip.core-0.2.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:007383bc21d63d42eac64fbb7f20d047a23b3305fe2883b10c0944c091138efa" },
+    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/qlip.core/0.2.2/qlip.core-0.2.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:ed9fc25dd04dc9cd3b9097535cc1ab0700eb901782651aadc3bfedae1f532326" },
+    { url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/qlip.core/0.2.2/qlip.core-0.2.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_34_x86_64.whl", hash = "sha256:160c5a9826427ede5f0ff9b892b19993de12c8fb8184ec59b8df2c1b7d23157f" },
 ]
 
 [package.optional-dependencies]
@@ -2551,6 +2552,7 @@ dependencies = [
     { name = "qlip-core", extra = ["nvidia"] },
     { name = "safetensors" },
     { name = "sentencepiece" },
+    { name = "tqdm" },
     { name = "transformers" },
 ]
 
@@ -2562,9 +2564,10 @@ requires-dist = [
     { name = "protobuf", specifier = ">=6.33.6" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "qlip-algorithms", specifier = ">=0.1.2", index = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple" },
-    { name = "qlip-core", extras = ["nvidia"], specifier = ">=0.2.0", index = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple" },
+    { name = "qlip-core", extras = ["nvidia"], specifier = "==0.2.2", index = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/simple" },
     { name = "safetensors", specifier = ">=0.7.0" },
     { name = "sentencepiece", specifier = ">=0.2.1" },
+    { name = "tqdm", specifier = ">=4.65.0" },
     { name = "transformers", specifier = ">=5.3.0" },
 ]
 

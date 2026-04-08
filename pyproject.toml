@@ -11,7 +11,7 @@ dependencies = [
     "protobuf>=6.33.6",
     "pyyaml>=6.0.3",
     "qlip-algorithms>=0.1.2",
-    "qlip-core[nvidia]>=0.2.0",
+    "qlip-core[nvidia]==0.2.2",
     "safetensors>=0.7.0",
     "sentencepiece>=0.2.1",
     "tqdm>=4.65.0",
@@ -29,6 +29,10 @@ package = false
 name = "thestage"
 url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple"
 
+[[tool.uv.index]]
+name = "thestage-staging"
+url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/simple"
+
 [tool.uv.sources]
 qlip-algorithms = { index = "thestage" }
-qlip-core = { index = "thestage" }
+qlip-core = { index = "thestage-staging" }
