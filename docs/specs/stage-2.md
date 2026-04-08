@@ -270,6 +270,10 @@ Notes:
 - `weights_only: true` is clearer than overloading missing `activations`.
 - `data` remains optional and method-dependent.
 - weight-only PTQ must be explicitly supported in the QLIP adapter layer.
+- current practical QLIP policy is compatibility mode rather than a custom hidden path:
+  - route `weights_only: true` through `WnA32` with `per-batch` activation granularity
+  - do not mutate or disable QLIP activation quantizers after setup
+  - preserve the old stable `W4A8` PTQ path unchanged for non-weight-only configs
 
 ### Stage-2 benchmark interpretation
 
@@ -886,3 +890,13 @@ Checkpoint note [1]:
   - old stage-1 QLIP PTQ configs still reproduce finite numbers on remote
   - new stage-2 weight-only path is only partially stable: `1B W4` is finite, but `3B` weight-only PTQ still becomes non-finite
   - next refactor target after this checkpoint is to stop treating weight-only PTQ as a special fragile path and preserve old stable PTQ numbers while cleaning step boundaries
+
+Checkpoint note [2]:
+
+- checkpoint commit: `dfa5128` (`Extract QLIP adapter and stabilize weight-only compat`)
+- status at this checkpoint:
+  - QLIP-specific code is moved out of `steps/quantize.py` into a dedicated adapter module
+  - old stage-1 PTQ baselines still reproduce the same remote numbers after the refactor
+  - stage-2 `weights_only` path no longer relies on ad hoc quantizer disabling
+  - `3B` dense `W4` weight-only PTQ is finite again under `WnA32/per-batch` compat mode
+  - `3B` dense `W2` weight-only PTQ is finite but extremely degraded, so low-bit quality remains an algorithmic issue rather than a lifecycle bug
