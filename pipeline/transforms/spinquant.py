@@ -14,12 +14,12 @@ def prepare_spinquant(
 ) -> None:
     model = context.state.get("model")
     if model is None:
-        raise RuntimeError("transform/prepare step requires model in runtime state.")
+        raise RuntimeError("transform step requires model in runtime state.")
 
     try:
         import torch
     except ImportError as exc:
-        raise RuntimeError("torch is required for transform/prepare.") from exc
+        raise RuntimeError("torch is required for transform.") from exc
 
     from pipeline.rotations import fuse_layer_norms
 

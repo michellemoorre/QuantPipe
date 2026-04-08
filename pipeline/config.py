@@ -5,12 +5,6 @@ from pathlib import Path
 from typing import Any
 
 
-STEP_NAMESPACE_ALIASES: dict[str, tuple[str, ...]] = {
-    "prepare": ("prepare", "transform"),
-    "transform": ("transform", "prepare"),
-}
-
-
 @dataclass(frozen=True)
 class StepConfig:
     step: str
@@ -70,10 +64,19 @@ def load_config(path: Path) -> ResolvedConfig:
         if name in names:
             raise ValueError(f"Duplicate step name: {name}")
         names.add(name)
+        if step_kind == "prepare":
+            raise ValueError(
+                f"Step '{name}' uses legacy step type 'prepare'. "
+                "Use 'transform' instead."
+            )
 
         if use:
-            namespace = _resolve_step_namespace(raw, str(step_kind), use)
+            namespace = raw.get(step_kind)
             if namespace is None:
+                raise ValueError(f"Missing config for {step_kind}.{use}")
+            if not isinstance(namespace, dict):
+                raise ValueError(f"Config namespace '{step_kind}' must be a mapping.")
+            if use not in namespace:
                 raise ValueError(f"Missing config for {step_kind}.{use}")
             config = namespace[use]
         else:
@@ -92,20 +95,6 @@ def load_config(path: Path) -> ResolvedConfig:
         )
 
     return ResolvedConfig(raw=raw, run=run_cfg, steps=steps)
-
-
-def _resolve_step_namespace(
-    raw: dict[str, Any],
-    step_kind: str,
-    preset_name: str,
-) -> dict[str, Any] | None:
-    candidate_names = STEP_NAMESPACE_ALIASES.get(step_kind, (step_kind,))
-    for namespace_name in candidate_names:
-        namespace = raw.get(namespace_name)
-        if isinstance(namespace, dict) and preset_name in namespace:
-            return namespace
-    return None
-
 
 def dump_yaml(data: dict[str, Any], path: Path) -> None:
     yaml = _require_yaml()

@@ -15,7 +15,7 @@ def transform_step(context: RunContext, config: dict[str, Any], artifacts: StepA
     if method == "kill_exp_fg":
         prepare_kill_exp_fg(context, config, artifacts)
         return
-    raise ValueError(f"Unsupported transform/prepare.method: {method}")
+    raise ValueError(f"Unsupported transform.method: {method}")
 
 
 _setup_trainable_r1 = setup_trainable_r1

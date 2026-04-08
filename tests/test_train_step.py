@@ -14,7 +14,7 @@ from pipeline.rotations import (
     generate_orthogonal_matrix,
     register_trainable_r1,
 )
-from pipeline.steps.prepare import _setup_trainable_r1
+from pipeline.steps.transform import _setup_trainable_r1
 from pipeline.steps.train import (
     CayleySGD,
     _build_optimizer,

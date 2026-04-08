@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.steps.prepare import prepare_step
+from pipeline.steps.transform import transform_step
 from pipeline.steps.train import _resolve_trainable_parameters
 from pipeline.train_runtime import TrainableParametersSpec
 
@@ -35,7 +35,7 @@ def _make_context(tmp_path: Path, model: torch.nn.Module) -> tuple[RunContext, S
     return context, artifacts
 
 
-def test_prepare_step_preserves_baseline_with_zero_initialized_b(tmp_path: Path) -> None:
+def test_transform_step_preserves_baseline_with_zero_initialized_b(tmp_path: Path) -> None:
     torch.manual_seed(0)
     model = ToyBlock().eval()
     baseline = ToyBlock().eval()
@@ -43,7 +43,7 @@ def test_prepare_step_preserves_baseline_with_zero_initialized_b(tmp_path: Path)
     x = torch.randn(2, 4)
 
     context, artifacts = _make_context(tmp_path, model)
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
@@ -62,11 +62,11 @@ def test_prepare_step_preserves_baseline_with_zero_initialized_b(tmp_path: Path)
     assert (artifacts.step_dir / "meta.json").exists()
 
 
-def test_prepare_step_adapts_linear_modules_and_records_metadata(tmp_path: Path) -> None:
+def test_transform_step_adapts_linear_modules_and_records_metadata(tmp_path: Path) -> None:
     model = ToyBlock().eval()
     context, artifacts = _make_context(tmp_path, model)
 
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
@@ -107,7 +107,7 @@ def test_forward_pre_hooks_after_adapter_observe_expanded_inputs() -> None:
     linear = torch.nn.Linear(4, 2, bias=False).eval()
     step_dir = Path("/tmp/kill-exp-fg-single-linear/steps/prepare_kill_exp_fg")
     step_dir.mkdir(parents=True, exist_ok=True)
-    prepare_step(
+    transform_step(
         RunContext(
             run_name="single-linear",
             seed=11,
@@ -153,7 +153,7 @@ def test_adapted_linear_matches_manual_expanded_formula() -> None:
     )
     artifacts.step_dir.mkdir(parents=True, exist_ok=True)
 
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
@@ -175,11 +175,11 @@ def test_adapted_linear_matches_manual_expanded_formula() -> None:
     assert torch.allclose(actual, expected, atol=1e-6)
 
 
-def test_prepare_step_registers_trainable_projector_and_adapter_params(tmp_path: Path) -> None:
+def test_transform_step_registers_trainable_projector_and_adapter_params(tmp_path: Path) -> None:
     model = ToyBlock().eval()
     context, artifacts = _make_context(tmp_path, model)
 
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
@@ -207,11 +207,11 @@ def test_prepare_step_registers_trainable_projector_and_adapter_params(tmp_path:
     assert stiefel_names == set()
 
 
-def test_prepare_step_supports_asinh_nonlinearity(tmp_path: Path) -> None:
+def test_transform_step_supports_asinh_nonlinearity(tmp_path: Path) -> None:
     model = ToyBlock().eval()
     context, artifacts = _make_context(tmp_path, model)
 
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
@@ -231,7 +231,7 @@ def test_prepare_step_supports_asinh_nonlinearity(tmp_path: Path) -> None:
     assert torch.allclose(observed, expected_extra, atol=1e-6)
 
 
-def test_prepare_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
+def test_transform_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
     class ToyHeadModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -244,7 +244,7 @@ def test_prepare_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
     model = ToyHeadModel().eval()
     context, artifacts = _make_context(tmp_path, model)
 
-    prepare_step(
+    transform_step(
         context,
         {
             "method": "kill_exp_fg",
