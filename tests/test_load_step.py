@@ -71,6 +71,11 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
             "hf_id": "fake/model",
             "dtype": "float16",
             "device": "cpu",
+            "tokenizer": {
+                "add_bos_token": False,
+                "add_eos_token": False,
+                "pad_token": "eos",
+            },
         },
         artifacts,
     )
@@ -86,6 +91,45 @@ def test_load_step_writes_meta_and_clones_tied_lm_head(tmp_path: Path, monkeypat
     assert fake_tokenizer.add_eos_token is False
     assert fake_tokenizer.pad_token == fake_tokenizer.eos_token
     assert (artifacts.step_dir / "meta.json").exists()
+
+
+def test_load_step_preserves_tokenizer_defaults_without_explicit_config(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    fake_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: "cached-token"
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
+    )
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
+    )
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+        },
+        artifacts,
+    )
+
+    assert fake_tokenizer.add_bos_token is True
+    assert fake_tokenizer.add_eos_token is True
+    assert fake_tokenizer.pad_token is None
 
 
 def test_resolve_hf_tokens_includes_ordered_fallbacks() -> None:
@@ -141,6 +185,9 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
             "hf_id": "fake/model",
             "dtype": "float16",
             "device": "cpu",
+            "tokenizer": {
+                "add_bos_token": False,
+            },
         },
         artifacts,
     )
@@ -183,6 +230,9 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
             "dtype": "float16",
             "device": "cpu",
             "model_class": "FakeConditionalGeneration",
+            "tokenizer": {
+                "add_bos_token": False,
+            },
         },
         artifacts,
     )

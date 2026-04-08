@@ -24,6 +24,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     device = config.get("device", "cuda")
     hf_id = config["hf_id"]
     model_class_name = config.get("model_class")
+    tokenizer_config = _validate_tokenizer_config(config.get("tokenizer") or {})
     hf_tokens = _resolve_hf_tokens(config, env=os.environ, cached_token=hf_get_token())
     model_loader_cls = _resolve_model_loader_class(
         transformers_module=transformers,
@@ -38,18 +39,13 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         tokens=hf_tokens,
         auto_tokenizer_cls=AutoTokenizer,
         model_loader_cls=model_loader_cls,
+        tokenizer_config=tokenizer_config,
     )
     if used_token:
         log.info("loaded with explicit HF token")
     else:
         log.info("loaded with default Hugging Face auth state")
-    # Match SpinQuant's benchmark setup: no implicit BOS/EOS injection.
-    if hasattr(tokenizer, "add_bos_token"):
-        tokenizer.add_bos_token = False
-    if hasattr(tokenizer, "add_eos_token"):
-        tokenizer.add_eos_token = False
-    if tokenizer.pad_token is None and tokenizer.eos_token is not None:
-        tokenizer.pad_token = tokenizer.eos_token
+    applied_tokenizer_settings = _apply_tokenizer_config(tokenizer, tokenizer_config)
 
     # SpinQuant clones tied Llama v3.2 embeddings before PTQ/RTN so lm_head can be handled separately.
     if getattr(model.config, "tie_word_embeddings", False) and hasattr(model, "lm_head"):
@@ -75,6 +71,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             "dtype": config.get("dtype", "float16"),
             "device": device,
             "hf_token_source": _describe_token_source(used_token),
+            "tokenizer": applied_tokenizer_settings,
         },
     )
 
@@ -83,6 +80,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         "model_class": _describe_model_loader_class(model_loader_cls),
         "dtype": config.get("dtype", "float16"),
         "device": device,
+        "tokenizer": applied_tokenizer_settings,
     })
 
 
@@ -135,13 +133,19 @@ def _load_hf_model(
     tokens: list[str | None],
     auto_tokenizer_cls: Any,
     model_loader_cls: Any,
+    tokenizer_config: dict[str, Any],
 ) -> tuple[Any, Any, str | None]:
     last_error: Exception | None = None
 
     for token in tokens:
         try:
             log.info("loading tokenizer ...")
-            tokenizer = _load_tokenizer(auto_tokenizer_cls, hf_id=hf_id, token=token)
+            tokenizer = _load_tokenizer(
+                auto_tokenizer_cls,
+                hf_id=hf_id,
+                token=token,
+                tokenizer_config=tokenizer_config,
+            )
             log.info("loading model weights ...")
             model = model_loader_cls.from_pretrained(hf_id, torch_dtype=dtype, token=token)
             return tokenizer, model, token
@@ -156,13 +160,23 @@ def _load_hf_model(
     raise RuntimeError(f"Could not load Hugging Face model {hf_id}: no token candidates available.")
 
 
-def _load_tokenizer(auto_tokenizer_cls: Any, *, hf_id: str, token: str | None) -> Any:
+def _load_tokenizer(
+    auto_tokenizer_cls: Any,
+    *,
+    hf_id: str,
+    token: str | None,
+    tokenizer_config: dict[str, Any],
+) -> Any:
+    kwargs = dict(tokenizer_config.get("from_pretrained_kwargs") or {})
+    kwargs.setdefault("use_fast", tokenizer_config.get("use_fast", True))
     try:
-        return auto_tokenizer_cls.from_pretrained(hf_id, token=token)
+        return auto_tokenizer_cls.from_pretrained(hf_id, token=token, **kwargs)
     except Exception as exc:
-        if "PyPreTokenizerTypeWrapper" not in str(exc):
+        if "PyPreTokenizerTypeWrapper" not in str(exc) or kwargs.get("use_fast") is False:
             raise
-        return auto_tokenizer_cls.from_pretrained(hf_id, token=token, use_fast=False)
+        slow_kwargs = dict(kwargs)
+        slow_kwargs["use_fast"] = False
+        return auto_tokenizer_cls.from_pretrained(hf_id, token=token, **slow_kwargs)
 
 
 def _is_hf_auth_error(exc: Exception) -> bool:
@@ -203,3 +217,62 @@ def _resolve_model_loader_class(
         return getattr(transformers_module, str(model_class_name))
     except AttributeError as exc:
         raise ValueError(f"Unknown transformers model_class: {model_class_name}") from exc
+
+
+def _validate_tokenizer_config(tokenizer_config: dict[str, Any]) -> dict[str, Any]:
+    allowed_keys = {
+        "use_fast",
+        "from_pretrained_kwargs",
+        "add_bos_token",
+        "add_eos_token",
+        "pad_token",
+        "padding_side",
+        "truncation_side",
+    }
+    unknown_keys = sorted(set(tokenizer_config) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(f"Unsupported load.tokenizer keys: {', '.join(unknown_keys)}")
+    from_pretrained_kwargs = tokenizer_config.get("from_pretrained_kwargs")
+    if from_pretrained_kwargs is not None and not isinstance(from_pretrained_kwargs, dict):
+        raise ValueError("load.tokenizer.from_pretrained_kwargs must be a mapping.")
+    return dict(tokenizer_config)
+
+
+def _apply_tokenizer_config(tokenizer: Any, tokenizer_config: dict[str, Any]) -> dict[str, Any]:
+    applied: dict[str, Any] = {}
+    for key in ("add_bos_token", "add_eos_token", "padding_side", "truncation_side"):
+        if key not in tokenizer_config:
+            continue
+        if not hasattr(tokenizer, key):
+            raise ValueError(f"Tokenizer does not expose attribute '{key}'.")
+        setattr(tokenizer, key, tokenizer_config[key])
+        applied[key] = getattr(tokenizer, key)
+
+    if "pad_token" in tokenizer_config:
+        if not hasattr(tokenizer, "pad_token"):
+            raise ValueError("Tokenizer does not expose attribute 'pad_token'.")
+        tokenizer.pad_token = _resolve_tokenizer_token_value(tokenizer, tokenizer_config["pad_token"])
+        applied["pad_token"] = tokenizer.pad_token
+
+    return applied
+
+
+def _resolve_tokenizer_token_value(tokenizer: Any, value: Any) -> Any:
+    if value is None:
+        return None
+    if value == "eos":
+        resolved = getattr(tokenizer, "eos_token", None)
+        if resolved is None:
+            raise ValueError("Tokenizer does not define eos_token.")
+        return resolved
+    if value == "bos":
+        resolved = getattr(tokenizer, "bos_token", None)
+        if resolved is None:
+            raise ValueError("Tokenizer does not define bos_token.")
+        return resolved
+    if value == "unk":
+        resolved = getattr(tokenizer, "unk_token", None)
+        if resolved is None:
+            raise ValueError("Tokenizer does not define unk_token.")
+        return resolved
+    return value
