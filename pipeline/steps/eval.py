@@ -113,7 +113,11 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         if match_cfg.get("unwind_r1"):
             align_basis = "residual_r1"
         if align_basis == "residual_r1":
-            rotations = context.state.get("objects", {}).get("spinquant_rotations")
+            rotations = context.get_runtime_value(
+                "transforms",
+                "spinquant_rotations",
+                legacy_object_key="spinquant_rotations",
+            )
             if not rotations or "R1" not in rotations:
                 raise ValueError(
                     "activations_match.align_basis=residual_r1 requires SpinQuant R1 in runtime state."
@@ -140,4 +144,16 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             require_all_layers=bool(match_cfg.get("require_all_layers", True)),
         )
 
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "data": dict(data_cfg),
+            "metrics": list(metrics_cfg.keys()),
+            "dump_activations": dump_activations,
+            "activation_layers": list((activations_cfg.get("layers") or [])),
+            "results": results,
+            "activations_dir": str(activations_dir) if activations_dir is not None else None,
+        },
+    )
     artifacts.metrics.update(results)

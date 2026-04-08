@@ -170,7 +170,7 @@ def adapt_linear_to_kill_exp_fg(
     module._kill_exp_fg_hook_handle = module.register_forward_pre_hook(kill_exp_fg_pre_hook)
 
 
-def prepare_kill_exp_fg(
+def transform_kill_exp_fg(
     context: RunContext,
     config: dict[str, Any],
     artifacts: StepArtifacts,

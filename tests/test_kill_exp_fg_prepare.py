@@ -28,8 +28,8 @@ def _make_context(tmp_path: Path, model: torch.nn.Module) -> tuple[RunContext, S
         state={"model": model, "objects": {}},
     )
     artifacts = StepArtifacts(
-        step_name="prepare_kill_exp_fg",
-        step_dir=tmp_path / "run" / "steps" / "prepare_kill_exp_fg",
+        step_name="transform_kill_exp_fg",
+        step_dir=tmp_path / "run" / "steps" / "transform_kill_exp_fg",
     )
     artifacts.step_dir.mkdir(parents=True, exist_ok=True)
     return context, artifacts
@@ -105,7 +105,7 @@ def test_transform_step_adapts_linear_modules_and_records_metadata(tmp_path: Pat
 
 def test_forward_pre_hooks_after_adapter_observe_expanded_inputs() -> None:
     linear = torch.nn.Linear(4, 2, bias=False).eval()
-    step_dir = Path("/tmp/kill-exp-fg-single-linear/steps/prepare_kill_exp_fg")
+    step_dir = Path("/tmp/kill-exp-fg-single-linear/steps/transform_kill_exp_fg")
     step_dir.mkdir(parents=True, exist_ok=True)
     transform_step(
         RunContext(
@@ -120,7 +120,7 @@ def test_forward_pre_hooks_after_adapter_observe_expanded_inputs() -> None:
             "nonlinearity": "relu",
         },
         StepArtifacts(
-            step_name="prepare_kill_exp_fg",
+            step_name="transform_kill_exp_fg",
             step_dir=step_dir,
         ),
     )
@@ -148,8 +148,8 @@ def test_adapted_linear_matches_manual_expanded_formula() -> None:
         state={"model": linear, "objects": {}},
     )
     artifacts = StepArtifacts(
-        step_name="prepare_kill_exp_fg",
-        step_dir=Path("/tmp/kill-exp-fg-formula/steps/prepare_kill_exp_fg"),
+        step_name="transform_kill_exp_fg",
+        step_dir=Path("/tmp/kill-exp-fg-formula/steps/transform_kill_exp_fg"),
     )
     artifacts.step_dir.mkdir(parents=True, exist_ok=True)
 

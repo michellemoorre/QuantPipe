@@ -84,6 +84,7 @@ def test_eval_step_reports_perplexity_for_finite_loss(tmp_path: Path, monkeypatc
     )
 
     assert artifacts.metrics["perplexity"] > 0.0
+    assert (artifacts.step_dir / "meta.json").exists()
 
 
 def test_eval_step_raises_on_non_finite_loss(tmp_path: Path, monkeypatch) -> None:

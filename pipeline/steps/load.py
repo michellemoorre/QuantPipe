@@ -62,6 +62,16 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     context.state["tokenizer"] = tokenizer
     context.state["device"] = device
     context.state["model_id"] = hf_id
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "load",
+            "kind": config.get("kind"),
+            "model": hf_id,
+            "dtype": config.get("dtype", "float16"),
+            "device": device,
+        },
+    )
 
     artifacts.metrics.update({
         "model": hf_id,

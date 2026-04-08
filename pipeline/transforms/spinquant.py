@@ -7,7 +7,7 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
-def prepare_spinquant(
+def transform_spinquant(
     context: RunContext,
     config: dict[str, Any],
     artifacts: StepArtifacts,
@@ -38,7 +38,7 @@ def prepare_spinquant(
         setup_trainable_r1(model, context, config, rotations_cfg, artifacts)
         return
 
-    prepare_inference_spinquant(
+    transform_inference_spinquant(
         model=model,
         context=context,
         config=config,
@@ -49,7 +49,7 @@ def prepare_spinquant(
     )
 
 
-def prepare_inference_spinquant(
+def transform_inference_spinquant(
     *,
     model: Any,
     context: RunContext,
