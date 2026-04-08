@@ -973,3 +973,15 @@ Checkpoint note [10]:
   - `eval` reads SpinQuant rotation state through the runtime namespace instead of reaching directly into the legacy object bag
   - internal transform helpers are renamed around `transform_*`, so live pipeline code no longer uses `prepare` terminology outside explicit legacy-rejection paths
   - remote regression tests remain green after the final structural cleanup pass
+
+Checkpoint note [11]:
+
+- checkpoint commits:
+  - `7aeb28a` (`Pin qlip-core 0.2.2 from staging`)
+  - `da7f2b7` (`Add SparseGPT sparsify step`)
+- status at this checkpoint:
+  - project dependencies are pinned so remote `uv sync` resolves `qlip-core==0.2.2` from TheStage staging index, which exposes `qlip.pruning` required by `SparseGPT`
+  - `sparsify` now supports `method: sparsegpt` with step-owned calibration data, immediate materialization, `mask.pt`, `mask_meta.json`, `meta.json`, and runtime-state registration under `runtime.sparsity`
+  - unit coverage includes a mock-backed `SparseGPT` orchestration test in addition to the existing magnitude sparsity checks
+  - a live smoke config exists for `load -> sparsify(sparsegpt) -> quantize(ptq) -> eval`: `configs/stage2/llama3_2_1b/sparsegpt_2_4_w4_smoke.yaml`
+  - remote smoke run on `meta-llama/Llama-3.2-1B` completed end-to-end with finite output and `perplexity = 248.6154` on the reduced smoke protocol (`8 x 512` eval after `8 x 512` SparseGPT calibration)
