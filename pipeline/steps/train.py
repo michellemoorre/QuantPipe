@@ -11,7 +11,11 @@ import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
 from pipeline.steps.quantize import run_qlip_quantization
-from pipeline.train_runtime import activate_train_runtime, get_trainable_parameters_spec
+from pipeline.train_runtime import (
+    activate_train_runtime,
+    get_train_runtime,
+    get_trainable_parameters_spec,
+)
 
 
 def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -46,7 +50,7 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
         raise ValueError("train step could not build any batches.")
 
     quantization_cfg = config.get("quantization")
-    train_runtime = context.state.get("objects", {}).get("train_runtime")
+    train_runtime = get_train_runtime(context)
     requires_quantized_training = bool(
         getattr(train_runtime, "requires_quantized_training", False)
     )

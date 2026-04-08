@@ -78,14 +78,18 @@ def _magnitude_sparsify_step(
         "materialized": True,
     }
     context.write_json(artifacts.step_dir / "mask_meta.json", meta)
-    context.state.setdefault("objects", {})["sparsity"] = {
+    context.replace_runtime_namespace(
+        "sparsity",
+        {
         "method": "magnitude",
         "pruning_type": pruning_type,
         "scheme": scheme_meta,
         "materialized": True,
         "mask_path": mask_path,
         "modules": list(mask_meta),
-    }
+        },
+        legacy_object_key="sparsity",
+    )
 
     artifacts.metrics["method"] = "magnitude"
     artifacts.metrics["pruning_type"] = pruning_type

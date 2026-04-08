@@ -82,3 +82,4 @@ def test_sparsify_step_materializes_magnitude_mask_and_records_artifacts(tmp_pat
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["objects"]["sparsity"]["materialized"] is True
+    assert context.state["runtime"]["sparsity"]["materialized"] is True

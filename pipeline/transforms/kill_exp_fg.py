@@ -240,17 +240,32 @@ def prepare_kill_exp_fg(
         "modules": projector_specs,
     }
     context.write_json(artifacts.step_dir / "adapter_meta.json", meta)
-    context.state["objects"]["kill_exp_fg_hooks"] = handles
-    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
-        names=trainable_names,
-        stiefel_names=[],
+    context.record_runtime_value(
+        "transforms",
+        "kill_exp_fg_hooks",
+        handles,
+        legacy_object_key="kill_exp_fg_hooks",
     )
-    context.state["objects"]["kill_exp_fg"] = {
-        "nonlinearity": nonlinearity.name,
-        "projector_dim": projector_dim,
-        "trainable_projector": trainable_projector,
-        "adapted_modules": adapted_names,
-    }
+    context.record_runtime_value(
+        "train",
+        "trainable_parameters",
+        TrainableParametersSpec(
+            names=trainable_names,
+            stiefel_names=[],
+        ),
+        legacy_object_key="trainable_parameters",
+    )
+    context.record_runtime_value(
+        "transforms",
+        "kill_exp_fg",
+        {
+            "nonlinearity": nonlinearity.name,
+            "projector_dim": projector_dim,
+            "trainable_projector": trainable_projector,
+            "adapted_modules": adapted_names,
+        },
+        legacy_object_key="kill_exp_fg",
+    )
     artifacts.metrics["method"] = "kill_exp_fg"
     artifacts.metrics["nonlinearity"] = nonlinearity.name
     artifacts.metrics["projector_dim"] = projector_dim

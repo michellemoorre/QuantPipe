@@ -87,13 +87,19 @@ def test_prepare_step_adapts_linear_modules_and_records_metadata(tmp_path: Path)
     assert model.fc2.in_features == 3
 
     state = context.state["objects"]["kill_exp_fg"]
+    runtime_state = context.state["runtime"]["transforms"]["kill_exp_fg"]
     assert state["adapted_modules"] == ["fc1"]
+    assert runtime_state["adapted_modules"] == ["fc1"]
     assert state["nonlinearity"] == "tanh"
     assert len(context.state["objects"]["kill_exp_fg_hooks"]) == 1
+    assert len(context.state["runtime"]["transforms"]["kill_exp_fg_hooks"]) == 1
     trainable_spec = context.state["objects"]["trainable_parameters"]
     assert isinstance(trainable_spec, TrainableParametersSpec)
     assert trainable_spec.names == ["fc1.kill_exp_fg_weight_adapter.B"]
     assert trainable_spec.stiefel_names == []
+    assert context.state["runtime"]["train"]["trainable_parameters"].names == [
+        "fc1.kill_exp_fg_weight_adapter.B"
+    ]
 
 
 def test_forward_pre_hooks_after_adapter_observe_expanded_inputs() -> None:

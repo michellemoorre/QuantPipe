@@ -75,8 +75,18 @@ def prepare_inference_spinquant(
             "baseline_only: true"
         )
         log.info("no rotations.r1 configured; leaving model in fused-only baseline state")
-        context.state["objects"]["spinquant_runtime_r1_hooks"] = None
-        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        context.record_runtime_value(
+            "transforms",
+            "spinquant_runtime_r1_hooks",
+            None,
+            legacy_object_key="spinquant_runtime_r1_hooks",
+        )
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            None,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["rotation_mode"] = None
         artifacts.metrics["residual_mode"] = None
         artifacts.metrics["apply_r2"] = False
@@ -143,15 +153,21 @@ def prepare_inference_spinquant(
         rotation_path,
     )
     log.info(f"saved rotations -> {rotation_path}")
-    context.state["objects"]["spinquant_rotations"] = {
-        "R1": R1,
-        "R2": list(r2_rotations),
-        "path": rotation_path,
-    }
-    context.state["objects"]["spinquant_runtime_r1_hooks"] = getattr(
-        model,
-        "_spinquant_residual_rotation_hooks",
-        None,
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_rotations",
+        {
+            "R1": R1,
+            "R2": list(r2_rotations),
+            "path": rotation_path,
+        },
+        legacy_object_key="spinquant_rotations",
+    )
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_runtime_r1_hooks",
+        getattr(model, "_spinquant_residual_rotation_hooks", None),
+        legacy_object_key="spinquant_runtime_r1_hooks",
     )
 
     context.write_json(
@@ -178,10 +194,20 @@ def prepare_inference_spinquant(
     if apply_r4:
         log.info("registering online Hadamard hooks on down_proj ...")
         manager = register_down_proj_hadamard_hooks(model)
-        context.state["objects"]["down_proj_hadamard_hooks"] = manager
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            manager,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["online_hadamard"] = True
     else:
-        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            None,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["online_hadamard"] = False
 
     artifacts.metrics["method"] = config.get("method")
@@ -229,25 +255,41 @@ def setup_trainable_r1(
             r2_names.append(name)
     log.info(f"initialized train-time R1 ({mode}, dim={hidden_size}) without offline baking")
 
-    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
-        names=["_sq_R1", *r2_names],
-        stiefel_names=["_sq_R1", *r2_names],
+    context.record_runtime_value(
+        "train",
+        "trainable_parameters",
+        TrainableParametersSpec(
+            names=["_sq_R1", *r2_names],
+            stiefel_names=["_sq_R1", *r2_names],
+        ),
+        legacy_object_key="trainable_parameters",
     )
-    context.state["objects"]["spinquant_rotations"] = {
-        "R1": model._sq_R1,
-        "R2": [getattr(model, name) for name in r2_names] if r2_names else list(r2_rotations),
-        "path": None,
-    }
-    context.state["objects"]["down_proj_hadamard_hooks"] = getattr(
-        model,
-        "_spinquant_down_proj_hadamard_hooks",
-        None,
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_rotations",
+        {
+            "R1": model._sq_R1,
+            "R2": [getattr(model, name) for name in r2_names] if r2_names else list(r2_rotations),
+            "path": None,
+        },
+        legacy_object_key="spinquant_rotations",
     )
-    context.state["objects"]["train_runtime"] = SpinQuantTrainRuntime(
-        r2_rotations=list(r2_rotations),
-        r2_names=list(r2_names),
-        apply_r2=apply_r2,
-        apply_r4=apply_r4,
+    context.record_runtime_value(
+        "transforms",
+        "down_proj_hadamard_hooks",
+        getattr(model, "_spinquant_down_proj_hadamard_hooks", None),
+        legacy_object_key="down_proj_hadamard_hooks",
+    )
+    context.record_runtime_value(
+        "train",
+        "runtime",
+        SpinQuantTrainRuntime(
+            r2_rotations=list(r2_rotations),
+            r2_names=list(r2_names),
+            apply_r2=apply_r2,
+            apply_r4=apply_r4,
+        ),
+        legacy_object_key="train_runtime",
     )
 
     log.info(

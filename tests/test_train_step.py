@@ -289,6 +289,7 @@ def test_train_step_activates_generic_train_runtime(tmp_path: Path, monkeypatch)
     model = TinyAdapterLM()
     context = _context(tmp_path, model)
     context.state["objects"]["train_runtime"] = DummyRuntime()
+    context.runtime_namespace("train")["runtime"] = context.state["objects"]["train_runtime"]
     artifacts = _artifacts(tmp_path)
     train_step(
         context,
@@ -304,6 +305,7 @@ def test_train_step_activates_generic_train_runtime(tmp_path: Path, monkeypatch)
     )
 
     assert context.state["objects"]["train_runtime"].calls == 1
+    assert context.state["runtime"]["train"]["runtime"].calls == 1
 
 
 def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_path: Path) -> None:
@@ -337,6 +339,8 @@ def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_p
     assert runtime.activated is False
     assert runtime.r2_names == ["_sq_R2_0"]
     assert hasattr(model, "_sq_R2_0")
+    assert context.state["runtime"]["train"]["runtime"] is runtime
+    assert context.state["runtime"]["transforms"]["spinquant_rotations"]["path"] is None
 
 
 def test_r4_is_baked_before_down_proj_parametrization() -> None:
