@@ -5,6 +5,12 @@ from pathlib import Path
 from typing import Any
 
 
+STEP_NAMESPACE_ALIASES: dict[str, tuple[str, ...]] = {
+    "prepare": ("prepare", "transform"),
+    "transform": ("transform", "prepare"),
+}
+
+
 @dataclass(frozen=True)
 class StepConfig:
     step: str
@@ -66,8 +72,8 @@ def load_config(path: Path) -> ResolvedConfig:
         names.add(name)
 
         if use:
-            namespace = raw.get(step_kind)
-            if not isinstance(namespace, dict) or use not in namespace:
+            namespace = _resolve_step_namespace(raw, str(step_kind), use)
+            if namespace is None:
                 raise ValueError(f"Missing config for {step_kind}.{use}")
             config = namespace[use]
         else:
@@ -86,6 +92,19 @@ def load_config(path: Path) -> ResolvedConfig:
         )
 
     return ResolvedConfig(raw=raw, run=run_cfg, steps=steps)
+
+
+def _resolve_step_namespace(
+    raw: dict[str, Any],
+    step_kind: str,
+    preset_name: str,
+) -> dict[str, Any] | None:
+    candidate_names = STEP_NAMESPACE_ALIASES.get(step_kind, (step_kind,))
+    for namespace_name in candidate_names:
+        namespace = raw.get(namespace_name)
+        if isinstance(namespace, dict) and preset_name in namespace:
+            return namespace
+    return None
 
 
 def dump_yaml(data: dict[str, Any], path: Path) -> None:

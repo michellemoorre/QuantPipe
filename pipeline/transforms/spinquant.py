@@ -14,12 +14,12 @@ def prepare_spinquant(
 ) -> None:
     model = context.state.get("model")
     if model is None:
-        raise RuntimeError("prepare step requires model in runtime state.")
+        raise RuntimeError("transform/prepare step requires model in runtime state.")
 
     try:
         import torch
     except ImportError as exc:
-        raise RuntimeError("torch is required for prepare.") from exc
+        raise RuntimeError("torch is required for transform/prepare.") from exc
 
     from pipeline.rotations import fuse_layer_norms
 
@@ -29,7 +29,7 @@ def prepare_spinquant(
     residual_mode = config.get("residual_mode", "runtime_hooks")
 
     if not fuse_norms:
-        raise ValueError("SpinQuant prepare requires fuse_norms: true for equivalence.")
+        raise ValueError("SpinQuant transform requires fuse_norms: true for equivalence.")
 
     log.info("fusing layer norms into adjacent linears ...")
     fuse_layer_norms(model)
@@ -201,7 +201,7 @@ def prepare_inference_spinquant(
 
     if apply_r4 and not online_hadamard:
         raise ValueError(
-            "SpinQuant prepare requires online_hadamard: true to compensate down_proj."
+            "SpinQuant transform requires online_hadamard: true to compensate down_proj."
         )
 
     if apply_r4:

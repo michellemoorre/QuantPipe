@@ -177,7 +177,7 @@ def prepare_kill_exp_fg(
 ) -> None:
     model = context.state.get("model")
     if model is None:
-        raise RuntimeError("prepare step requires model in runtime state.")
+        raise RuntimeError("transform/prepare step requires model in runtime state.")
 
     projector_dim = int(
         config.get(
