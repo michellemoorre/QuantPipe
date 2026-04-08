@@ -14,6 +14,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     try:
         import torch
         import torch.nn as nn
+        import transformers
         from huggingface_hub import get_token as hf_get_token
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
@@ -22,15 +23,21 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     dtype = getattr(torch, config.get("dtype", "float16"))
     device = config.get("device", "cuda")
     hf_id = config["hf_id"]
+    model_class_name = config.get("model_class")
     hf_tokens = _resolve_hf_tokens(config, env=os.environ, cached_token=hf_get_token())
+    model_loader_cls = _resolve_model_loader_class(
+        transformers_module=transformers,
+        model_class_name=model_class_name,
+        default_class=AutoModelForCausalLM,
+    )
 
     log.info(f"model:  {hf_id}  [{config.get('dtype', 'float16')} → {device}]")
-    tokenizer, model, used_token = _load_hf_causal_lm(
+    tokenizer, model, used_token = _load_hf_model(
         hf_id=hf_id,
         dtype=dtype,
         tokens=hf_tokens,
         auto_tokenizer_cls=AutoTokenizer,
-        auto_model_cls=AutoModelForCausalLM,
+        model_loader_cls=model_loader_cls,
     )
     if used_token:
         log.info("loaded with explicit HF token")
@@ -64,6 +71,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             "step_kind": "load",
             "kind": config.get("kind"),
             "model": hf_id,
+            "model_class": _describe_model_loader_class(model_loader_cls),
             "dtype": config.get("dtype", "float16"),
             "device": device,
             "hf_token_source": _describe_token_source(used_token),
@@ -72,6 +80,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     artifacts.metrics.update({
         "model": hf_id,
+        "model_class": _describe_model_loader_class(model_loader_cls),
         "dtype": config.get("dtype", "float16"),
         "device": device,
     })
@@ -119,13 +128,13 @@ def _resolve_hf_tokens(
     return deduped
 
 
-def _load_hf_causal_lm(
+def _load_hf_model(
     *,
     hf_id: str,
     dtype: Any,
     tokens: list[str | None],
     auto_tokenizer_cls: Any,
-    auto_model_cls: Any,
+    model_loader_cls: Any,
 ) -> tuple[Any, Any, str | None]:
     last_error: Exception | None = None
 
@@ -134,7 +143,7 @@ def _load_hf_causal_lm(
             log.info("loading tokenizer ...")
             tokenizer = _load_tokenizer(auto_tokenizer_cls, hf_id=hf_id, token=token)
             log.info("loading model weights ...")
-            model = auto_model_cls.from_pretrained(hf_id, torch_dtype=dtype, token=token)
+            model = model_loader_cls.from_pretrained(hf_id, torch_dtype=dtype, token=token)
             return tokenizer, model, token
         except Exception as exc:
             last_error = exc
@@ -176,3 +185,21 @@ def _is_hf_auth_error(exc: Exception) -> bool:
 
 def _describe_token_source(token: str | None) -> str:
     return "explicit_or_env" if token else "default_auth"
+
+
+def _describe_model_loader_class(model_loader_cls: Any) -> str:
+    return getattr(model_loader_cls, "__name__", model_loader_cls.__class__.__name__)
+
+
+def _resolve_model_loader_class(
+    *,
+    transformers_module: Any,
+    model_class_name: Any,
+    default_class: Any,
+) -> Any:
+    if not model_class_name:
+        return default_class
+    try:
+        return getattr(transformers_module, str(model_class_name))
+    except AttributeError as exc:
+        raise ValueError(f"Unknown transformers model_class: {model_class_name}") from exc

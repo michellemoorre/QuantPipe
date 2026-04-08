@@ -17,15 +17,14 @@ from pipeline.runner import run_pipeline
 
 CONFIG_SETS = {
     "llama3_8b": ROOT / "configs" / "stage2" / "llama3_8b",
-    "llama3_2_1b": ROOT / "configs" / "stage2" / "llama3_2_1b",
-    "llama3_2_3b": ROOT / "configs" / "stage2" / "llama3_2_3b",
+    "gemma3_12b": ROOT / "configs" / "stage2" / "gemma3_12b",
 }
 CONFIG_FILENAMES = {
-    "fp16": "fp16.yaml",
-    "dense-4bit": "dense_w4.yaml",
-    "magnitude-2:4-ptq-4bit": "magnitude_2_4_w4.yaml",
-    "magnitude-1:4-ptq-4bit": "magnitude_1_4_w4.yaml",
-    "dense-ptq-2bit": "dense_w2.yaml",
+    "dense-fp16": "fp16.yaml",
+    "dense-w4": "dense_w4.yaml",
+    "dense-w2": "dense_w2.yaml",
+    "magnitude[2:4]-w4": "magnitude_2_4_w4.yaml",
+    "magnitude[1:4]-w4": "magnitude_1_4_w4.yaml",
 }
 
 
@@ -34,7 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-config-set",
         choices=sorted(CONFIG_SETS),
-        default="llama3_8b",
+        required=True,
         help="Config set under configs/stage2/ to execute.",
     )
     parser.add_argument("--runs-root", default="runs")

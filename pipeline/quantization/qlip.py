@@ -3,6 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 import pipeline.logging as log
+from pipeline.selectors import (
+    is_excluded_module_name,
+    iter_named_linear_modules,
+    resolve_excluded_module_names,
+)
 
 
 def describe_qlip_quantization(config: dict[str, Any]) -> str:
@@ -48,9 +53,7 @@ def run_qlip_quantization(
         "symmetric": bool(activations_cfg["symmetric"]),
     }
 
-    except_layers: list[str] = []
-    if config.get("exclude_lm_head", False):
-        except_layers.append("lm_head")
+    except_layers = resolve_excluded_linear_layer_names(model, config)
 
     observer_kwargs: dict[str, Any] = config.get("observer_kwargs") or {}
     data_cfg = config.get("data") or {}
@@ -131,3 +134,14 @@ def materialize_parameters_for_qlip(model: Any) -> None:
                 param.detach().clone(),
                 requires_grad=param.requires_grad,
             )
+
+
+def resolve_excluded_linear_layer_names(model: Any, config: dict[str, Any]) -> list[str]:
+    exclude = resolve_excluded_module_names(config, exclude_lm_head_default=False)
+    if not exclude:
+        return []
+    return [
+        name
+        for name, _module in iter_named_linear_modules(model)
+        if is_excluded_module_name(name, exclude)
+    ]

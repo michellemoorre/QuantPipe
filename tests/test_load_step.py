@@ -147,3 +147,44 @@ def test_load_step_retries_with_hf_token_fallback(tmp_path: Path, monkeypatch) -
 
     assert seen_tokens == ["primary", "fallback"]
     assert context.state["model"] is fake_model
+
+
+def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, monkeypatch) -> None:
+    fake_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: None
+
+    class FakeConditionalGeneration:
+        @staticmethod
+        def from_pretrained(hf_id, torch_dtype=None, token=None):
+            return fake_model
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None, use_fast=True: fake_tokenizer
+    )
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, torch_dtype=None, token=None: None
+    )
+    transformers.FakeConditionalGeneration = FakeConditionalGeneration
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+            "model_class": "FakeConditionalGeneration",
+        },
+        artifacts,
+    )
+
+    assert context.state["model"] is fake_model

@@ -23,9 +23,13 @@ def resolve_excluded_module_names(
     return exclude
 
 
+def is_excluded_module_name(name: str, exclude: set[str]) -> bool:
+    return any(name == candidate or name.endswith(f".{candidate}") for candidate in exclude)
+
+
 def filter_named_modules(
     named_modules: Iterable[tuple[str, Any]],
     *,
     exclude: set[str],
 ) -> list[tuple[str, Any]]:
-    return [(name, module) for name, module in named_modules if name not in exclude]
+    return [(name, module) for name, module in named_modules if not is_excluded_module_name(name, exclude)]
