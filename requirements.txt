@@ -1,5 +1,4 @@
 --extra-index-url https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple
---extra-index-url https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/simple
 
 setuptools==82.0.1
 wheel
@@ -124,7 +123,6 @@ setuptools==82.0.1
 shellingham==1.5.4
 six==1.17.0
 smmap==5.0.3
-sqlitedict==2.1.0
 streamlit==1.55.0
 streamlit-image-comparison==0.0.4
 sympy==1.14.0
