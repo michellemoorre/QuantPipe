@@ -14,7 +14,7 @@ from pipeline.rotations import (
     generate_orthogonal_matrix,
     register_trainable_r1,
 )
-from pipeline.steps.prepare import _setup_trainable_r1
+from pipeline.steps.transform import _setup_trainable_r1
 from pipeline.steps.train import (
     CayleySGD,
     _build_optimizer,
@@ -223,6 +223,7 @@ def test_train_step_updates_only_selected_adapter_params(tmp_path: Path, monkeyp
     assert artifacts.metrics["completed_steps"] == 3
     assert (artifacts.step_dir / "adapter_state.pt").exists()
     assert (artifacts.step_dir / "train_meta.json").exists()
+    assert (artifacts.step_dir / "meta.json").exists()
 
 
 def test_train_step_rebuilds_optimizer_after_quantization_materializes_params(
@@ -289,6 +290,7 @@ def test_train_step_activates_generic_train_runtime(tmp_path: Path, monkeypatch)
     model = TinyAdapterLM()
     context = _context(tmp_path, model)
     context.state["objects"]["train_runtime"] = DummyRuntime()
+    context.runtime_namespace("train")["runtime"] = context.state["objects"]["train_runtime"]
     artifacts = _artifacts(tmp_path)
     train_step(
         context,
@@ -304,6 +306,7 @@ def test_train_step_activates_generic_train_runtime(tmp_path: Path, monkeypatch)
     )
 
     assert context.state["objects"]["train_runtime"].calls == 1
+    assert context.state["runtime"]["train"]["runtime"].calls == 1
 
 
 def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_path: Path) -> None:
@@ -337,6 +340,8 @@ def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_p
     assert runtime.activated is False
     assert runtime.r2_names == ["_sq_R2_0"]
     assert hasattr(model, "_sq_R2_0")
+    assert context.state["runtime"]["train"]["runtime"] is runtime
+    assert context.state["runtime"]["transforms"]["spinquant_rotations"]["path"] is None
 
 
 def test_r4_is_baked_before_down_proj_parametrization() -> None:

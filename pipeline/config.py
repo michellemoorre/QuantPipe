@@ -64,10 +64,19 @@ def load_config(path: Path) -> ResolvedConfig:
         if name in names:
             raise ValueError(f"Duplicate step name: {name}")
         names.add(name)
+        if step_kind == "prepare":
+            raise ValueError(
+                f"Step '{name}' uses legacy step type 'prepare'. "
+                "Use 'transform' instead."
+            )
 
         if use:
             namespace = raw.get(step_kind)
-            if not isinstance(namespace, dict) or use not in namespace:
+            if namespace is None:
+                raise ValueError(f"Missing config for {step_kind}.{use}")
+            if not isinstance(namespace, dict):
+                raise ValueError(f"Config namespace '{step_kind}' must be a mapping.")
+            if use not in namespace:
                 raise ValueError(f"Missing config for {step_kind}.{use}")
             config = namespace[use]
         else:
@@ -86,7 +95,6 @@ def load_config(path: Path) -> ResolvedConfig:
         )
 
     return ResolvedConfig(raw=raw, run=run_cfg, steps=steps)
-
 
 def dump_yaml(data: dict[str, Any], path: Path) -> None:
     yaml = _require_yaml()

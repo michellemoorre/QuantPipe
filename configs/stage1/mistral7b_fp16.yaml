@@ -20,10 +20,10 @@ load:
 
 eval:
   wiki_ppl:
+    protocol: blockwise
     data:
       dataset: wikitext2-raw
       split: test
       seq_len: 2048
-      sample_mode: joined_chunks
     metrics:
       perplexity: {}

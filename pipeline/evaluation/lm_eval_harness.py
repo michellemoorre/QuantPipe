@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pipeline.logging as log
+
+
+def _make_jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _make_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_make_jsonable(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def run_lm_eval_harness(
+    model: Any,
+    tokenizer: Any,
+    config: dict[str, Any],
+    device: str,
+    seed: int,
+) -> dict[str, Any]:
+    """Run lm-evaluation-harness tasks on an already-loaded model.
+
+    The model may be a plain HF causal LM, a QLIP-quantized model, a sparse
+    model, or a SpinQuant-transformed model — all are standard nn.Module
+    instances and are handled transparently by HFLM.
+    """
+    try:
+        import lm_eval
+        from lm_eval import evaluator
+        from lm_eval.models.huggingface import HFLM
+    except ImportError as exc:
+        raise RuntimeError(
+            "lm-evaluation-harness is required for eval.method=lm_eval. "
+            "Install with: pip install lm-eval"
+        ) from exc
+
+    tasks = config["tasks"]
+    num_fewshot = config.get("num_fewshot")
+    limit = config.get("limit")
+    batch_size = config.get("batch_size", 1)
+    max_batch_size = config.get("max_batch_size")
+    add_bos_token = bool(config.get("add_bos_token", True))
+
+    log.info(f"tasks:    {tasks}")
+    log.info(f"fewshot:  {num_fewshot if num_fewshot is not None else 'task default'}")
+    log.info(f"limit:    {limit if limit is not None else 'full'}")
+    log.info(
+        f"batch:    {batch_size}"
+        f"{f' (max={max_batch_size})' if max_batch_size is not None else ''}"
+        f"  |  add_bos: {add_bos_token}"
+    )
+
+    lm_kwargs: dict[str, Any] = dict(
+        pretrained=model,
+        tokenizer=tokenizer,
+        batch_size=batch_size,
+        device=device,
+        add_bos_token=add_bos_token,
+    )
+    if max_batch_size is not None:
+        lm_kwargs["max_batch_size"] = int(max_batch_size)
+
+    lm = HFLM(**lm_kwargs)
+
+    results = evaluator.simple_evaluate(
+        model=lm,
+        tasks=tasks,
+        num_fewshot=num_fewshot,
+        limit=limit,
+        random_seed=seed,
+        numpy_random_seed=seed,
+        torch_random_seed=seed,
+    )
+
+    task_results: dict[str, Any] = {}
+    for task_name, task_metrics in results["results"].items():
+        task_results[task_name] = {
+            k: v
+            for k, v in task_metrics.items()
+            if not k.endswith(",stderr") and k != "alias"
+        }
+
+    raw_results = _make_jsonable({k: v for k, v in results.items() if k != "samples"})
+
+    return {
+        "tasks": task_results,
+        "groups": results.get("groups", {}),
+        "group_subtasks": results.get("group_subtasks", {}),
+        "lm_eval_version": getattr(lm_eval, "__version__", "unknown"),
+        "raw_results": raw_results,
+    }

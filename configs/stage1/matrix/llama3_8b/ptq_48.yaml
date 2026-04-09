@@ -23,7 +23,7 @@
   "load": {
     "llama3_8b_fp16": {
       "kind": "hf_causal_lm",
-      "hf_id": "meta-llama/Meta-Llama-3-8B",
+      "hf_id": "meta-llama/Meta-Llama-3.1-8B",
       "dtype": "float16",
       "device": "cuda"
     }
@@ -57,11 +57,11 @@
   },
   "eval": {
     "wiki_ppl": {
+      "protocol": "blockwise",
       "data": {
         "dataset": "wikitext2-raw",
         "split": "test",
-        "seq_len": 2048,
-        "sample_mode": "joined_chunks"
+        "seq_len": 2048
       },
       "metrics": {
         "perplexity": {}

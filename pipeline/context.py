@@ -31,6 +31,58 @@ class RunContext:
     def steps_dir(self) -> Path:
         return self.root_dir / "steps"
 
+    @property
+    def objects(self) -> dict[str, Any]:
+        return self.state.setdefault("objects", {})
+
+    def runtime_namespace(self, name: str) -> dict[str, Any]:
+        runtime = self.state.setdefault("runtime", {})
+        return runtime.setdefault(name, {})
+
+    def replace_runtime_namespace(
+        self,
+        name: str,
+        values: dict[str, Any],
+        *,
+        legacy_object_key: str | None = None,
+    ) -> dict[str, Any]:
+        namespace = self.runtime_namespace(name)
+        namespace.clear()
+        namespace.update(values)
+        if legacy_object_key is not None:
+            self.objects[legacy_object_key] = values
+        return namespace
+
+    def record_runtime_value(
+        self,
+        namespace: str,
+        key: str,
+        value: Any,
+        *,
+        legacy_object_key: str | None = None,
+    ) -> Any:
+        self.runtime_namespace(namespace)[key] = value
+        if legacy_object_key is not None:
+            self.objects[legacy_object_key] = value
+        return value
+
+    def get_runtime_value(
+        self,
+        namespace: str,
+        key: str,
+        *,
+        legacy_object_key: str | None = None,
+        default: Any = None,
+    ) -> Any:
+        runtime = self.state.get("runtime")
+        if isinstance(runtime, dict):
+            namespace_state = runtime.get(namespace)
+            if isinstance(namespace_state, dict) and key in namespace_state:
+                return namespace_state[key]
+        if legacy_object_key is not None:
+            return self.state.get("objects", {}).get(legacy_object_key, default)
+        return default
+
     def ensure(self, force: bool = False) -> None:
         if self.root_dir.exists():
             if not force:

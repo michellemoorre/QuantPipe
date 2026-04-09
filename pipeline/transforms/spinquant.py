@@ -7,27 +7,21 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
-def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
-    method = config.get("method")
-    if method != "spinquant":
-        raise ValueError(f"Unsupported prepare.method: {method}")
-
+def transform_spinquant(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+) -> None:
     model = context.state.get("model")
     if model is None:
-        raise RuntimeError("prepare step requires model in runtime state.")
+        raise RuntimeError("transform step requires model in runtime state.")
 
     try:
         import torch
     except ImportError as exc:
-        raise RuntimeError("torch is required for prepare.") from exc
+        raise RuntimeError("torch is required for transform.") from exc
 
-    from pipeline.rotations import (
-        apply_r1_rotation,
-        build_r2_rotations,
-        fuse_layer_norms,
-        generate_orthogonal_matrix,
-        register_down_proj_hadamard_hooks,
-    )
+    from pipeline.rotations import fuse_layer_norms
 
     fuse_norms = config.get("fuse_norms", True)
     rotations_cfg = config.get("rotations") or {}
@@ -35,17 +29,16 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
     residual_mode = config.get("residual_mode", "runtime_hooks")
 
     if not fuse_norms:
-        raise ValueError("SpinQuant prepare requires fuse_norms: true for equivalence.")
+        raise ValueError("SpinQuant transform requires fuse_norms: true for equivalence.")
 
-    # --- Norm fusion --------------------------------------------------------
     log.info("fusing layer norms into adjacent linears ...")
     fuse_layer_norms(model)
 
     if config.get("trainable", False):
-        _setup_trainable_r1(model, context, config, rotations_cfg, artifacts)
+        setup_trainable_r1(model, context, config, rotations_cfg, artifacts)
         return
 
-    _prepare_inference_spinquant(
+    transform_inference_spinquant(
         model=model,
         context=context,
         config=config,
@@ -56,7 +49,7 @@ def prepare_step(context: RunContext, config: dict[str, Any], artifacts: StepArt
     )
 
 
-def _prepare_inference_spinquant(
+def transform_inference_spinquant(
     *,
     model: Any,
     context: RunContext,
@@ -68,6 +61,13 @@ def _prepare_inference_spinquant(
 ) -> None:
     import torch
 
+    from pipeline.rotations import (
+        apply_r1_rotation,
+        build_r2_rotations,
+        generate_orthogonal_matrix,
+        register_down_proj_hadamard_hooks,
+    )
+
     r1_cfg = rotations_cfg.get("r1")
     if not r1_cfg:
         log.info(
@@ -75,8 +75,30 @@ def _prepare_inference_spinquant(
             "baseline_only: true"
         )
         log.info("no rotations.r1 configured; leaving model in fused-only baseline state")
-        context.state["objects"]["spinquant_runtime_r1_hooks"] = None
-        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        meta = {
+            "method": config.get("method"),
+            "step_kind": "transform",
+            "fuse_norms": config.get("fuse_norms", True),
+            "baseline_only": True,
+            "rotation_mode": None,
+            "residual_mode": None,
+            "apply_r2": False,
+            "apply_r4": False,
+            "online_hadamard": False,
+        }
+        context.write_json(artifacts.step_dir / "meta.json", meta)
+        context.record_runtime_value(
+            "transforms",
+            "spinquant_runtime_r1_hooks",
+            None,
+            legacy_object_key="spinquant_runtime_r1_hooks",
+        )
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            None,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["rotation_mode"] = None
         artifacts.metrics["residual_mode"] = None
         artifacts.metrics["apply_r2"] = False
@@ -86,7 +108,6 @@ def _prepare_inference_spinquant(
         artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
         return
 
-    # --- R1 rotation --------------------------------------------------------
     r2_cfg = (rotations_cfg.get("r2") or {}) if rotations_cfg else {}
     apply_r2 = bool(r2_cfg.get("enabled", True))
     apply_r4 = bool(config.get("apply_r4", True))
@@ -143,29 +164,36 @@ def _prepare_inference_spinquant(
         },
         rotation_path,
     )
-    log.info(f"saved rotations → {rotation_path}")
-    context.state["objects"]["spinquant_rotations"] = {
-        "R1": R1,
-        "R2": list(r2_rotations),
-        "path": rotation_path,
-    }
-    context.state["objects"]["spinquant_runtime_r1_hooks"] = getattr(
-        model,
-        "_spinquant_residual_rotation_hooks",
-        None,
+    log.info(f"saved rotations -> {rotation_path}")
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_rotations",
+        {
+            "R1": R1,
+            "R2": list(r2_rotations),
+            "path": rotation_path,
+        },
+        legacy_object_key="spinquant_rotations",
+    )
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_runtime_r1_hooks",
+        getattr(model, "_spinquant_residual_rotation_hooks", None),
+        legacy_object_key="spinquant_runtime_r1_hooks",
     )
 
-    context.write_json(
-        artifacts.step_dir / "rotation_meta.json",
-        {
-            "mode": rotation_mode,
-            "source": rotation_source,
-            "seed": context.seed,
-            "has_r2": apply_r2,
-            "r2_layers": len(r2_rotations),
-            **rotation_meta,
-        },
-    )
+    meta = {
+        "method": config.get("method"),
+        "step_kind": "transform",
+        "mode": rotation_mode,
+        "source": rotation_source,
+        "seed": context.seed,
+        "has_r2": apply_r2,
+        "r2_layers": len(r2_rotations),
+        **rotation_meta,
+    }
+    context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
     artifacts.metrics["rotation_mode"] = rotation_mode
     artifacts.metrics["residual_mode"] = residual_mode
     artifacts.metrics["apply_r2"] = apply_r2
@@ -173,30 +201,39 @@ def _prepare_inference_spinquant(
 
     if apply_r4 and not online_hadamard:
         raise ValueError(
-            "SpinQuant prepare requires online_hadamard: true to compensate down_proj."
+            "SpinQuant transform requires online_hadamard: true to compensate down_proj."
         )
 
     if apply_r4:
         log.info("registering online Hadamard hooks on down_proj ...")
         manager = register_down_proj_hadamard_hooks(model)
-        context.state["objects"]["down_proj_hadamard_hooks"] = manager
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            manager,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["online_hadamard"] = True
     else:
-        context.state["objects"]["down_proj_hadamard_hooks"] = None
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            None,
+            legacy_object_key="down_proj_hadamard_hooks",
+        )
         artifacts.metrics["online_hadamard"] = False
 
     artifacts.metrics["method"] = config.get("method")
     artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
 
 
-def _setup_trainable_r1(
+def setup_trainable_r1(
     model: Any,
-    context: "RunContext",
+    context: RunContext,
     config: dict[str, Any],
     rotations_cfg: dict[str, Any],
-    artifacts: "StepArtifacts",
+    artifacts: StepArtifacts,
 ) -> None:
-    """Register train-time SpinQuant R1 as the learned rotation itself."""
     import torch
 
     from pipeline.rotations import build_r2_rotations, generate_orthogonal_matrix
@@ -231,30 +268,58 @@ def _setup_trainable_r1(
             r2_names.append(name)
     log.info(f"initialized train-time R1 ({mode}, dim={hidden_size}) without offline baking")
 
-    context.state["objects"]["trainable_parameters"] = TrainableParametersSpec(
-        names=["_sq_R1", *r2_names],
-        stiefel_names=["_sq_R1", *r2_names],
+    context.record_runtime_value(
+        "train",
+        "trainable_parameters",
+        TrainableParametersSpec(
+            names=["_sq_R1", *r2_names],
+            stiefel_names=["_sq_R1", *r2_names],
+        ),
+        legacy_object_key="trainable_parameters",
     )
-    context.state["objects"]["spinquant_rotations"] = {
-        "R1": model._sq_R1,
-        "R2": [getattr(model, name) for name in r2_names] if r2_names else list(r2_rotations),
-        "path": None,
-    }
-    context.state["objects"]["down_proj_hadamard_hooks"] = getattr(
-        model,
-        "_spinquant_down_proj_hadamard_hooks",
-        None,
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_rotations",
+        {
+            "R1": model._sq_R1,
+            "R2": [getattr(model, name) for name in r2_names] if r2_names else list(r2_rotations),
+            "path": None,
+        },
+        legacy_object_key="spinquant_rotations",
     )
-    context.state["objects"]["train_runtime"] = SpinQuantTrainRuntime(
-        r2_rotations=list(r2_rotations),
-        r2_names=list(r2_names),
-        apply_r2=apply_r2,
-        apply_r4=apply_r4,
+    context.record_runtime_value(
+        "transforms",
+        "down_proj_hadamard_hooks",
+        getattr(model, "_spinquant_down_proj_hadamard_hooks", None),
+        legacy_object_key="down_proj_hadamard_hooks",
+    )
+    context.record_runtime_value(
+        "train",
+        "runtime",
+        SpinQuantTrainRuntime(
+            r2_rotations=list(r2_rotations),
+            r2_names=list(r2_names),
+            apply_r2=apply_r2,
+            apply_r4=apply_r4,
+        ),
+        legacy_object_key="train_runtime",
     )
 
     log.info(
         f"trainable rotations initialized  |  R1 dim: {hidden_size}  |  R2 count: {len(r2_names)}  |  device: {device}  |  apply_r4: {apply_r4}"
     )
+    meta = {
+        "method": config.get("method", "spinquant"),
+        "step_kind": "transform",
+        "trainable": True,
+        "rotation_mode": mode,
+        "fuse_norms": config.get("fuse_norms", True),
+        "apply_r2": apply_r2,
+        "apply_r4": apply_r4,
+        "r2_count": len(r2_names),
+    }
+    context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
+    context.write_json(artifacts.step_dir / "meta.json", meta)
 
     artifacts.metrics["method"] = config.get("method", "spinquant")
     artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)

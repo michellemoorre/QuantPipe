@@ -1,57 +1,71 @@
 from __future__ import annotations
 
+import sys
+import types
+
 import torch
 
-from pipeline.datasets import _load_tokenized_row_blocks, BatchSpec
+from pipeline.datasets import load_joined_text_encoding, load_token_batches
 
 
-class ToyDataset:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def __iter__(self):
-        return iter(self._rows)
-
-
-class ToyTokenizer:
-    def __call__(self, text: str, return_tensors: str | None = None):
-        tokens = [ord(ch) - 96 for ch in text if ch.strip()]
+class FakeTokenizer:
+    def __call__(
+        self,
+        text: str,
+        return_tensors: str | None = None,
+        truncation: bool | None = None,
+        max_length: int | None = None,
+    ) -> dict[str, torch.Tensor | list[int]]:
+        token_count = max_length or 8
+        values = list(range(1, token_count + 1))
         if return_tensors == "pt":
+            tensor = torch.tensor([values], dtype=torch.long)
             return {
-                "input_ids": torch.tensor([tokens], dtype=torch.long),
-                "attention_mask": torch.ones(1, len(tokens), dtype=torch.long),
+                "input_ids": tensor,
+                "attention_mask": torch.ones_like(tensor),
+                "token_type_ids": torch.zeros_like(tensor),
             }
         return {
-            "input_ids": tokens,
-            "attention_mask": [1] * len(tokens),
+            "input_ids": values,
+            "attention_mask": [1] * len(values),
+            "token_type_ids": [0] * len(values),
         }
 
 
-def test_tokenized_row_blocks_matches_custom_json_dataset_semantics() -> None:
-    dataset = ToyDataset([{"text": "ab"}, {"text": "cd"}, {"text": "efg"}])
-    tokenizer = ToyTokenizer()
-    spec = BatchSpec(
-        dataset="toy",
-        split="train",
-        n_samples=2,
-        seq_len=3,
-        sample_mode="tokenized_row_blocks",
-        join_texts_with="\n\n",
+def test_load_token_batches_preserves_extra_sequence_keys(monkeypatch) -> None:
+    datasets = types.ModuleType("datasets")
+    datasets.load_dataset = lambda name, subset, split: {"text": ["alpha", "beta", "gamma"]}
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+
+    batches, snapshot = load_token_batches(
+        data_cfg={
+            "dataset": "toy",
+            "split": "test",
+            "n_samples": 1,
+            "seq_len": 4,
+            "sample_mode": "joined_chunks",
+        },
+        tokenizer=FakeTokenizer(),
+        seed=0,
     )
 
-    batches, snapshot = _load_tokenized_row_blocks(dataset, tokenizer, spec)
+    assert snapshot["actual_n_samples"] == 1
+    assert sorted(batches[0].keys()) == ["attention_mask", "input_ids", "token_type_ids"]
+    assert batches[0]["token_type_ids"].shape == (1, 4)
 
-    assert [batch["input_ids"].tolist() for batch in batches] == [
-        [[1, 2, 3]],
-        [[4, 5, 6]],
-    ]
-    assert [batch["labels"].tolist() for batch in batches] == [
-        [[1, 2, 3]],
-        [[4, 5, 6]],
-    ]
-    assert snapshot["blocks"] == [
-        {"block_index": 0, "token_start": 0, "token_end": 3},
-        {"block_index": 1, "token_start": 3, "token_end": 6},
-    ]
-    assert snapshot["available_blocks"] == 2
-    assert snapshot["tokenization_mode"] == "per_row_then_concatenate"
+
+def test_load_joined_text_encoding_returns_joined_snapshot(monkeypatch) -> None:
+    datasets = types.ModuleType("datasets")
+    datasets.load_dataset = lambda name, subset, split: {"text": ["alpha", "beta", "gamma"]}
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+
+    encoded, snapshot = load_joined_text_encoding(
+        data_cfg={"dataset": "toy", "split": "test"},
+        tokenizer=FakeTokenizer(),
+    )
+
+    assert sorted(encoded.keys()) == ["attention_mask", "input_ids", "token_type_ids"]
+    assert snapshot["dataset"] == "toy"
+    assert snapshot["split"] == "test"
+    assert snapshot["source_row_count"] == 3
+    assert snapshot["total_token_count"] == 8

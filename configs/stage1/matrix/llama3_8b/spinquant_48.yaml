@@ -10,8 +10,8 @@
       "use": "llama3_8b_fp16"
     },
     {
-      "step": "prepare",
-      "name": "prepare_spinquant",
+      "step": "transform",
+      "name": "transform_spinquant",
       "use": "spinquant_weight_baked_had"
     },
     {
@@ -28,12 +28,12 @@
   "load": {
     "llama3_8b_fp16": {
       "kind": "hf_causal_lm",
-      "hf_id": "meta-llama/Meta-Llama-3-8B",
+      "hf_id": "meta-llama/Meta-Llama-3.1-8B",
       "dtype": "float16",
       "device": "cuda"
     }
   },
-  "prepare": {
+  "transform": {
     "spinquant_weight_baked_had": {
       "method": "spinquant",
       "fuse_norms": true,
@@ -80,11 +80,11 @@
   },
   "eval": {
     "wiki_ppl": {
+      "protocol": "blockwise",
       "data": {
         "dataset": "wikitext2-raw",
         "split": "test",
-        "seq_len": 2048,
-        "sample_mode": "joined_chunks"
+        "seq_len": 2048
       },
       "metrics": {
         "perplexity": {}

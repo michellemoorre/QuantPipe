@@ -1,6 +1,4 @@
 from __future__ import annotations
-
-import math
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +10,13 @@ from pipeline.activations import (
     write_activations,
 )
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.datasets import load_token_batches
+from pipeline.datasets import load_joined_text_encoding
+from pipeline.evaluation.perplexity import (
+    accumulate_perplexity_nll,
+    build_perplexity_batches,
+    finalize_perplexity,
+    resolve_perplexity_protocol,
+)
 import pipeline.logging as log
 
 
@@ -23,6 +27,13 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("eval step requires model, tokenizer, and device in runtime state.")
 
+    method = config.get("method", "perplexity")
+    if method == "lm_eval":
+        _lm_eval_step(context, config, artifacts, model=model, tokenizer=tokenizer, device=device)
+        return
+    if method != "perplexity":
+        raise ValueError(f"Unsupported eval.method: {method!r}")
+
     try:
         import torch
     except ImportError as exc:
@@ -32,22 +43,25 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     metrics_cfg = config.get("metrics") or {}
     activations_cfg = config.get("activations") or {}
     dump_activations = bool(activations_cfg.get("dump"))
-    sample_mode = data_cfg.get("sample_mode", "random_rows")
-    sample_count = data_cfg.get("n_samples")
-    sample_spec = f"all×{data_cfg['seq_len']}" if sample_count is None else f"{sample_count}×{data_cfg['seq_len']}"
+    protocol = resolve_perplexity_protocol(config)
 
     enabled_metrics = list(metrics_cfg.keys())
+    log.info(f"data:    {data_cfg['dataset']}:{data_cfg['split']}")
     log.info(
-        f"data:    {data_cfg['dataset']}:{data_cfg['split']}  "
-        f"{sample_spec}  [{sample_mode}]"
+        f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}"
     )
-    log.info(f"metrics: {', '.join(enabled_metrics) or 'none'}{'  +activations' if dump_activations else ''}")
+    log.info(f"protocol: {protocol}")
 
-    batches, snapshot = load_token_batches(
+    encoded, snapshot = load_joined_text_encoding(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
-        seed=context.seed,
     )
+    batches, protocol_snapshot = build_perplexity_batches(
+        encoded=encoded,
+        protocol=protocol,
+        data_cfg=data_cfg,
+    )
+    snapshot = {**snapshot, "protocol": protocol, **protocol_snapshot}
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     capture_store: dict[str, list[Any]] = {}
@@ -64,20 +78,25 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     total_nll = 0.0
     model.eval()
     with torch.no_grad():
-        for batch in log.progress(batches, "forward pass", total=len(batches)):
+        for batch_index, batch in enumerate(log.progress(batches, "forward pass", total=len(batches))):
             batch = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch, labels=batch["input_ids"])
             if "perplexity" in metrics_cfg:
-                labels = batch["input_ids"][:, 1:]
-                token_count += int(labels.numel())
-                total_nll += float(outputs.loss.detach().cpu()) * int(labels.numel())
+                try:
+                    batch_nll, batch_tokens = accumulate_perplexity_nll(
+                        model=model,
+                        batch=batch,
+                    )
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{exc} [batch={batch_index}, protocol={protocol}]") from exc
+                token_count += batch_tokens
+                total_nll += batch_nll
 
     for hook in hooks:
         hook.remove()
 
     results: dict[str, Any] = {}
     if "perplexity" in metrics_cfg:
-        results["perplexity"] = math.exp(total_nll / token_count)
+        results["perplexity"] = finalize_perplexity(total_nll=total_nll, token_count=token_count)
 
     activations_dir: Path | None = None
     if dump_activations:
@@ -102,7 +121,11 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         if match_cfg.get("unwind_r1"):
             align_basis = "residual_r1"
         if align_basis == "residual_r1":
-            rotations = context.state.get("objects", {}).get("spinquant_rotations")
+            rotations = context.get_runtime_value(
+                "transforms",
+                "spinquant_rotations",
+                legacy_object_key="spinquant_rotations",
+            )
             if not rotations or "R1" not in rotations:
                 raise ValueError(
                     "activations_match.align_basis=residual_r1 requires SpinQuant R1 in runtime state."
@@ -129,4 +152,55 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             require_all_layers=bool(match_cfg.get("require_all_layers", True)),
         )
 
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "method": "perplexity",
+            "data": dict(data_cfg),
+            "metrics": list(metrics_cfg.keys()),
+            "protocol": protocol,
+            "dump_activations": dump_activations,
+            "activation_layers": list((activations_cfg.get("layers") or [])),
+            "results": results,
+            "activations_dir": str(activations_dir) if activations_dir is not None else None,
+        },
+    )
     artifacts.metrics.update(results)
+
+
+def _lm_eval_step(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+    *,
+    model: Any,
+    tokenizer: Any,
+    device: str,
+) -> None:
+    from pipeline.evaluation.lm_eval_harness import run_lm_eval_harness
+
+    results = run_lm_eval_harness(
+        model=model,
+        tokenizer=tokenizer,
+        config=config,
+        device=device,
+        seed=context.seed,
+    )
+
+    context.write_json(
+        artifacts.step_dir / "lm_eval_results.json",
+        results["raw_results"],
+    )
+
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "method": "lm_eval",
+            "tasks": config["tasks"],
+            "results": results,
+        },
+    )
+    artifacts.metrics.update(results["tasks"])
+    artifacts.metrics["lm_eval_version"] = results["lm_eval_version"]

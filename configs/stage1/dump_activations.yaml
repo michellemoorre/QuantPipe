@@ -20,11 +20,11 @@ load:
 
 eval:
   wiki_dump:
+    protocol: blockwise
     data:
       dataset: wikitext2-raw
       split: test
       seq_len: 2048
-      sample_mode: joined_chunks
     activations:
       dump: true
       layers: []

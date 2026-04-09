@@ -6,13 +6,13 @@ This note documents the current state of the SpinQuant train-step implementation
 
 ## What Changed
 
-The trainable SpinQuant path was reworked so that `prepare(trainable=true)` no longer bakes `R1_init` into model weights and then learns a correction adapter on top.
+The trainable SpinQuant path was reworked so that `transform(trainable=true)` no longer bakes `R1_init` into model weights and then learns a correction adapter on top.
 
 Current behavior:
 
-- `prepare` fuses norms and initializes a trainable `_sq_R1`.
-- `prepare` stores fixed per-layer `R2` rotations for later use.
-- `prepare` does not activate runtime train-time rotations yet.
+- `transform` fuses norms and initializes a trainable `_sq_R1`.
+- `transform` stores fixed per-layer `R2` rotations for later use.
+- `transform` does not activate runtime train-time rotations yet.
 - `train` activates train-time SpinQuant rotations immediately before QLIP fake-quant is attached.
 - `train` then runs QLIP-backed fake quantization and optimizes `_sq_R1` with the Cayley/Stiefel optimizer.
 

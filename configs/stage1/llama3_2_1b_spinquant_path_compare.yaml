@@ -7,8 +7,8 @@ pipeline:
     name: load_fused_baseline
     use: llama3_2_1b_fp16
 
-  - step: prepare
-    name: prepare_fused_baseline
+  - step: transform
+    name: transform_fused_baseline
     use: fused_baseline
 
   - step: eval
@@ -19,8 +19,8 @@ pipeline:
     name: load_runtime_hooks
     use: llama3_2_1b_fp16
 
-  - step: prepare
-    name: prepare_runtime_hooks
+  - step: transform
+    name: transform_runtime_hooks
     use: spinquant_runtime_hooks_had
 
   - step: eval
@@ -31,8 +31,8 @@ pipeline:
     name: load_weight_baked
     use: llama3_2_1b_fp16
 
-  - step: prepare
-    name: prepare_weight_baked
+  - step: transform
+    name: transform_weight_baked
     use: spinquant_weight_baked_had
 
   - step: eval
@@ -46,7 +46,7 @@ load:
     dtype: float16
     device: cuda
 
-prepare:
+transform:
   fused_baseline:
     method: spinquant
     fuse_norms: true
@@ -85,6 +85,5 @@ eval:
       dataset: wikitext2-raw
       split: test
       seq_len: 2048
-      sample_mode: joined_chunks
     metrics:
       perplexity: {}

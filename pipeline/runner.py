@@ -35,6 +35,15 @@ def run_pipeline(
     for i, step in enumerate(resolved.steps, 1):
         log.step_start(i, len(resolved.steps), step.step, step.name)
         artifacts = context.step_artifacts(step.name)
+        context.write_json(
+            artifacts.step_dir / "config.json",
+            {
+                "step": step.step,
+                "name": step.name,
+                "use": step.use,
+                "config": step.config,
+            },
+        )
         step_runner = STEP_REGISTRY.get(step.step)
         if step_runner is None:
             raise ValueError(f"Unsupported step type: {step.step}")

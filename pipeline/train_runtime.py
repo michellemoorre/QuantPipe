@@ -46,15 +46,24 @@ class SpinQuantTrainRuntime:
             apply_r4=self.apply_r4,
         )
         self.activated = True
-        context.state.setdefault("objects", {})["down_proj_hadamard_hooks"] = getattr(
-            model,
-            "_spinquant_down_proj_hadamard_hooks",
-            None,
+        context.record_runtime_value(
+            "transforms",
+            "down_proj_hadamard_hooks",
+            getattr(model, "_spinquant_down_proj_hadamard_hooks", None),
+            legacy_object_key="down_proj_hadamard_hooks",
         )
 
 
+def get_train_runtime(context: "RunContext") -> Any:
+    return context.get_runtime_value(
+        "train",
+        "runtime",
+        legacy_object_key="train_runtime",
+    )
+
+
 def activate_train_runtime(context: "RunContext") -> None:
-    runtime = context.state.get("objects", {}).get("train_runtime")
+    runtime = get_train_runtime(context)
     if runtime is None:
         return
     activate = getattr(runtime, "activate", None)
@@ -68,7 +77,11 @@ def get_trainable_parameters_spec(
     fallback_names: list[str],
     fallback_stiefel_names: list[str],
 ) -> TrainableParametersSpec:
-    state_entry = context.state.get("objects", {}).get("trainable_parameters")
+    state_entry = context.get_runtime_value(
+        "train",
+        "trainable_parameters",
+        legacy_object_key="trainable_parameters",
+    )
     if isinstance(state_entry, TrainableParametersSpec):
         return state_entry
     if isinstance(state_entry, dict):

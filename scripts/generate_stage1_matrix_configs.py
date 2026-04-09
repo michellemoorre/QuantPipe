@@ -19,7 +19,7 @@ MODELS = {
         "label": "llama3.2-3b",
     },
     "llama3_8b": {
-        "hf_id": "meta-llama/Meta-Llama-3-8B",
+        "hf_id": "meta-llama/Meta-Llama-3.1-8B",
         "label": "llama3-8b",
     },
 }
@@ -34,11 +34,11 @@ WA_PRESETS = {
 def _base_eval_cfg() -> dict:
     return {
         "wiki_ppl": {
+            "protocol": "blockwise",
             "data": {
                 "dataset": "wikitext2-raw",
                 "split": "test",
                 "seq_len": 2048,
-                "sample_mode": "joined_chunks",
             },
             "metrics": {"perplexity": {}},
         }
@@ -86,7 +86,7 @@ def _base_quant_cfg(weights_n_bit: int, activations_n_bit: int, preset_name: str
     }
 
 
-def _spinquant_prepare_cfg() -> dict:
+def _spinquant_transform_cfg() -> dict:
     return {
         "spinquant_weight_baked_had": {
             "method": "spinquant",
@@ -142,12 +142,12 @@ def _spinquant_config(model_key: str, hf_id: str, wa_key: str, wa_cfg: dict) -> 
         "run": {"name": f"{model_key}_spinquant_{wa_cfg['suffix']}", "seed": 42},
         "pipeline": [
             {"step": "load", "name": "load_model", "use": load_name},
-            {"step": "prepare", "name": "prepare_spinquant", "use": "spinquant_weight_baked_had"},
+            {"step": "transform", "name": "transform_spinquant", "use": "spinquant_weight_baked_had"},
             {"step": "quantize", "name": "ptq", "use": quant_name},
             {"step": "eval", "name": "eval", "use": "wiki_ppl"},
         ],
         "load": _base_load_cfg(hf_id, load_name),
-        "prepare": _spinquant_prepare_cfg(),
+        "transform": _spinquant_transform_cfg(),
         "quantize": _base_quant_cfg(
             weights_n_bit=wa_cfg["weights_n_bit"],
             activations_n_bit=wa_cfg["activations_n_bit"],
