@@ -189,6 +189,11 @@ def _lm_eval_step(
     )
 
     context.write_json(
+        artifacts.step_dir / "lm_eval_results.json",
+        results["raw_results"],
+    )
+
+    context.write_json(
         artifacts.step_dir / "meta.json",
         {
             "step_kind": "eval",

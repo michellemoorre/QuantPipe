@@ -24,7 +24,17 @@ def resolve_excluded_module_names(
 
 
 def is_excluded_module_name(name: str, exclude: set[str]) -> bool:
-    return any(name == candidate or name.endswith(f".{candidate}") for candidate in exclude)
+    name_parts = name.split(".")
+    for candidate in exclude:
+        if name == candidate:
+            return True
+        candidate_parts = candidate.split(".")
+        if len(candidate_parts) > len(name_parts):
+            continue
+        for start in range(len(name_parts) - len(candidate_parts) + 1):
+            if name_parts[start : start + len(candidate_parts)] == candidate_parts:
+                return True
+    return False
 
 
 def filter_named_modules(

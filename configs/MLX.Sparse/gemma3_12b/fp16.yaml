@@ -1,0 +1,43 @@
+run:
+  name: mlx_sparse_gemma3_12b_fp16
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma3_12b_bf16
+
+  - step: eval
+    name: eval_hellaswag
+    use: hellaswag_0shot
+
+  - step: eval
+    name: eval_mmlu
+    use: mmlu_0shot
+
+load:
+  gemma3_12b_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-3-12b-pt
+    model_class: Gemma3ForConditionalGeneration
+    dtype: bfloat16
+    device: cuda
+
+eval:
+  hellaswag_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
+
+  mmlu_0shot:
+    method: lm_eval
+    tasks:
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
