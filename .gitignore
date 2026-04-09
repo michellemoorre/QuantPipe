@@ -4,5 +4,7 @@
 /runs/
 /.cache/
 /.venv/
+/.claude/
+/tmp/
 __pycache__/
 *.pyc
