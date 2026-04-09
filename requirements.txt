@@ -107,7 +107,7 @@ pytablewriter==1.2.1
 python-dateutil==2.9.0.post0
 pytz==2026.1.post1
 pyyaml==6.0.3
-git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@develop#subdirectory=qlip_algorithms/pruning
+git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@develop
 qlip-core==0.2.2
 rapidfuzz==3.14.3
 referencing==0.37.0
