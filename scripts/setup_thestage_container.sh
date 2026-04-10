@@ -4,8 +4,18 @@ set -euo pipefail
 ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
 RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/runs}"
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/torsionquant-bootstrap}"
-BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-${BOOTSTRAP_DIR}/.env}"
-BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-${BOOTSTRAP_DIR}/github_id_ed25519}"
+BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
+BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-}"
+
+find_first_existing_path() {
+  for candidate in "$@"; do
+    if [ -n "${candidate}" ] && [ -f "${candidate}" ]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
 
 mkdir -p /root/.ssh
 touch /root/.ssh/known_hosts
@@ -17,13 +27,36 @@ fi
 
 mkdir -p "${RUNS_ROOT}"
 
-if [ -f "${BOOTSTRAP_ENV_PATH}" ]; then
-  cp "${BOOTSTRAP_ENV_PATH}" "${ROOT_ENV_PATH}"
+resolved_env_path="${BOOTSTRAP_ENV_PATH}"
+if [ -z "${resolved_env_path}" ]; then
+  resolved_env_path="$(
+    find_first_existing_path \
+      /workspace/.local/.env \
+      /workspace/.local/.env.local \
+      /workspace/bootstrap/.env \
+      "${BOOTSTRAP_DIR}/.env" || true
+  )"
+fi
+
+resolved_github_key_path="${BOOTSTRAP_GITHUB_KEY_PATH}"
+if [ -z "${resolved_github_key_path}" ]; then
+  resolved_github_key_path="$(
+    find_first_existing_path \
+      /workspace/.local/github_id_ed25519 \
+      /workspace/bootstrap/github_id_ed25519 \
+      /workspace/github_id_ed25519/github_id_ed25519 \
+      /workspace/github_id_ed25519 \
+      "${BOOTSTRAP_DIR}/github_id_ed25519" || true
+  )"
+fi
+
+if [ -n "${resolved_env_path}" ] && [ -f "${resolved_env_path}" ]; then
+  cp "${resolved_env_path}" "${ROOT_ENV_PATH}"
   chmod 600 "${ROOT_ENV_PATH}"
 fi
 
-if [ -f "${BOOTSTRAP_GITHUB_KEY_PATH}" ]; then
-  cp "${BOOTSTRAP_GITHUB_KEY_PATH}" /root/.ssh/id_ed25519
+if [ -n "${resolved_github_key_path}" ] && [ -f "${resolved_github_key_path}" ]; then
+  cp "${resolved_github_key_path}" /root/.ssh/id_ed25519
   chmod 600 /root/.ssh/id_ed25519
 fi
 
@@ -52,4 +85,10 @@ if [ -f /root/.ssh/id_ed25519 ]; then
   echo "github key: /root/.ssh/id_ed25519"
 fi
 echo "env file: ${ROOT_ENV_PATH}"
+if [ -n "${resolved_env_path}" ]; then
+  echo "resolved env source: ${resolved_env_path}"
+fi
+if [ -n "${resolved_github_key_path}" ]; then
+  echo "resolved github key source: ${resolved_github_key_path}"
+fi
 echo "runs root: ${RUNS_ROOT}"
