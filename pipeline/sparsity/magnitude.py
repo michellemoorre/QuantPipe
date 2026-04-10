@@ -107,7 +107,7 @@ def magnitude_semi_structured_mask(
 def load_magnitude_backend() -> dict[str, Any]:
     try:
         from qlip.pruning.pconfigs import PruningScheme
-        from qlip_algorithms.pruning import magnitude_unstructured, semi_structured_mask
+        from qlip_algorithms.pruning import magnitude_unstructured, magnitude_semi_structured
     except ImportError as exc:
         raise RuntimeError(
             "Magnitude sparsify via QLIP requires qlip.core>=0.2.2 and qlip.algorithms pruning."
@@ -115,5 +115,5 @@ def load_magnitude_backend() -> dict[str, Any]:
     return {
         "scheme_cls": PruningScheme,
         "unstructured": magnitude_unstructured,
-        "semi_structured": semi_structured_mask,
+        "semi_structured": magnitude_semi_structured,
     }
