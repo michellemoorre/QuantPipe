@@ -95,7 +95,9 @@ if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
   if [ ! -x "${UV_BIN}" ]; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
   fi
-  "${UV_BIN}" venv "${WORKSPACE_VENV}"
+  if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
+    "${UV_BIN}" venv "${WORKSPACE_VENV}"
+  fi
   "${UV_BIN}" sync --python "${WORKSPACE_VENV}/bin/python"
 fi
 
