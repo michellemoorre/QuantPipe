@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pipeline.runner import run_pipeline
+
+
+def default_runs_root() -> str:
+    env_value = os.environ.get("TORSIONQUANT_RUNS_ROOT")
+    if env_value:
+        return env_value
+    if Path("/workspace").exists():
+        return "/workspace/runs"
+    return "runs"
 
 
 CONFIG_SETS = {
@@ -36,7 +46,7 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Config set under configs/stage2/ to execute.",
     )
-    parser.add_argument("--runs-root", default="runs")
+    parser.add_argument("--runs-root", default=default_runs_root())
     parser.add_argument("--configs", nargs="*", default=list(CONFIG_FILENAMES))
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--summary-path", default=None)

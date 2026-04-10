@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,15 @@ if str(ROOT) not in sys.path:
 from pipeline.runner import run_pipeline
 
 
+def default_runs_root() -> str:
+    env_value = os.environ.get("TORSIONQUANT_RUNS_ROOT")
+    if env_value:
+        return env_value
+    if Path("/workspace").exists():
+        return "/workspace/runs"
+    return "runs"
+
+
 MODELS = ["llama3_2_1b", "llama3_2_3b", "llama3_8b"]
 BASELINES = ["fp16", "ptq", "spinquant"]
 WA_KEYS = ["48", "44", "24"]
@@ -23,7 +33,7 @@ WA_KEYS = ["48", "44", "24"]
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the stage1 model/baseline/WA matrix.")
     parser.add_argument("--configs-root", default="configs/stage1/matrix")
-    parser.add_argument("--runs-root", default="runs")
+    parser.add_argument("--runs-root", default=default_runs_root())
     parser.add_argument("--models", nargs="*", default=MODELS)
     parser.add_argument("--baselines", nargs="*", default=BASELINES)
     parser.add_argument("--wa", nargs="*", default=WA_KEYS)

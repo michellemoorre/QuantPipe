@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -12,12 +13,21 @@ if str(ROOT) not in sys.path:
 from pipeline.runner import run_pipeline
 
 
+def default_runs_root() -> str:
+    env_value = os.environ.get("TORSIONQUANT_RUNS_ROOT")
+    if env_value:
+        return env_value
+    if Path("/workspace").exists():
+        return "/workspace/runs"
+    return "runs"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run a research pipeline config.")
     parser.add_argument("--config", required=True, help="Path to YAML config.")
     parser.add_argument(
         "--runs-root",
-        default="runs",
+        default=default_runs_root(),
         help="Directory where run artifacts are written.",
     )
     parser.add_argument(
