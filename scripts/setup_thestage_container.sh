@@ -6,6 +6,8 @@ RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/runs}"
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/torsionquant-bootstrap}"
 BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
 BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-}"
+INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
+QLIP_ALGORITHMS_GIT_REF="${QLIP_ALGORITHMS_GIT_REF:-develop}"
 
 find_first_existing_path() {
   for candidate in "$@"; do
@@ -79,6 +81,20 @@ if [ ! -f "${ROOT_ENV_PATH}" ]; then
   done
 fi
 
+if [ -f "${ROOT_ENV_PATH}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ROOT_ENV_PATH}"
+  set +a
+fi
+
+if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
+  python -m pip uninstall -y librosa qlip-algorithms qlip.algorithms || true
+  python -m pip install --no-cache-dir \
+    "git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@${QLIP_ALGORITHMS_GIT_REF}"
+  python -m pip install --force-reinstall --no-deps transformers==5.5.3
+fi
+
 echo "Bootstrap complete."
 echo "known_hosts: /root/.ssh/known_hosts"
 if [ -f /root/.ssh/id_ed25519 ]; then
@@ -92,3 +108,4 @@ if [ -n "${resolved_github_key_path}" ]; then
   echo "resolved github key source: ${resolved_github_key_path}"
 fi
 echo "runs root: ${RUNS_ROOT}"
+echo "install python runtime: ${INSTALL_PYTHON_RUNTIME}"

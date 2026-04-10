@@ -49,10 +49,13 @@ uv run python -c "import torch, transformers, datasets, sentencepiece; print(tor
 
 TheStage project tasks are just commands executed in a chosen project container, so the important part is the command you submit.
 
-For a clean container, run a one-time bootstrap first. It does three things:
-- adds `github.com` to `/root/.ssh/known_hosts` so `git+ssh` dependencies can be installed
+For a clean container, run a one-time bootstrap first. It:
+- adds `github.com` to `/root/.ssh/known_hosts`
+- installs `/root/.ssh/id_ed25519` and `/root/.env` from uploaded bootstrap files when present
 - creates `/workspace/runs`
-- creates `/root/.env` from any already-present auth env vars
+- removes conflicting base-image packages like `librosa`
+- reinstalls `Qlip.Algorithms@develop`
+- force-reinstalls `transformers==5.5.3`
 
 Example bootstrap:
 
@@ -78,7 +81,7 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "PTQ baseline" \
-  "if [ -f /root/.env ]; then set -a && source /root/.env && set +a; fi && export TORSIONQUANT_RUNS_ROOT=/workspace/runs && python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml"
+  "bash scripts/run_thestage_pipeline.sh configs/stage1/mistral7b_ptq.yaml"
 ```
 
 If you want to pass a different config:
@@ -88,7 +91,7 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "Custom research run" \
-  "if [ -f /root/.env ]; then set -a && source /root/.env && set +a; fi && export TORSIONQUANT_RUNS_ROOT=/workspace/runs && python scripts/run_pipeline.py --config configs/my_run.yaml"
+  "bash scripts/run_thestage_pipeline.sh configs/my_run.yaml --force"
 ```
 
 ## Dependency model
