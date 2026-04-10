@@ -18,6 +18,7 @@ The repo is now `uv`-managed. Dependency installation belongs in the container i
 - `configs/`: run configs
 - `pipeline/`: pipeline core and step implementations
 - `scripts/run_pipeline.py`: main entrypoint
+- `scripts/setup_thestage_container.sh`: one-time bootstrap for a clean TheStage container
 - `scripts/run_stage1.sh`: convenience wrapper for the baseline config
 - `pyproject.toml`: Python dependencies managed by `uv`
 
@@ -48,6 +49,20 @@ uv run python -c "import torch, transformers, datasets, sentencepiece; print(tor
 
 TheStage project tasks are just commands executed in a chosen project container, so the important part is the command you submit.
 
+For a clean container, run a one-time bootstrap first. It does three things:
+- adds `github.com` to `/root/.ssh/known_hosts` so `git+ssh` dependencies can be installed
+- creates `/workspace/runs`
+- creates `/root/.env` from any already-present auth env vars
+
+Example bootstrap:
+
+```bash
+thestage project run \
+  --container-id <container_id> \
+  --title "Container bootstrap" \
+  "bash scripts/setup_thestage_container.sh"
+```
+
 If your model is gated on Hugging Face, set one of these environment variables inside the container before running:
 
 - `HF_TOKEN`
@@ -63,7 +78,7 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "PTQ baseline" \
-  "uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml"
+  "if [ -f /root/.env ]; then set -a && source /root/.env && set +a; fi && export TORSIONQUANT_RUNS_ROOT=/workspace/runs && python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml"
 ```
 
 If you want to pass a different config:
@@ -73,7 +88,7 @@ thestage project run \
   --container-id <container_id> \
   --working-directory "$PWD" \
   --title "Custom research run" \
-  "uv run python scripts/run_pipeline.py --config configs/my_run.yaml"
+  "if [ -f /root/.env ]; then set -a && source /root/.env && set +a; fi && export TORSIONQUANT_RUNS_ROOT=/workspace/runs && python scripts/run_pipeline.py --config configs/my_run.yaml"
 ```
 
 ## Dependency model
