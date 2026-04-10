@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
-RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/runs}"
+RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/torsionquant-bootstrap}"
 BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
 BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-}"

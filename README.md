@@ -52,7 +52,7 @@ TheStage project tasks are just commands executed in a chosen project container,
 For a clean container, run a one-time bootstrap first. It:
 - adds `github.com` to `/root/.ssh/known_hosts`
 - installs `/root/.ssh/id_ed25519` and `/root/.env` from uploaded bootstrap files when present
-- creates `/workspace/runs`
+- creates `/workspace/logs`
 - removes conflicting base-image packages like `librosa`
 - reinstalls `Qlip.Algorithms@develop`
 - force-reinstalls `transformers==5.5.3`

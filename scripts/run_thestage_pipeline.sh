@@ -9,7 +9,7 @@ fi
 CONFIG_PATH="$1"
 shift
 
-export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/runs}"
+export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
 
 bash scripts/setup_thestage_container.sh
 
