@@ -92,13 +92,14 @@ fi
 
 if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
   export PATH="${UV_BIN_DIR}:${PATH}"
+  export UV_PROJECT_ENVIRONMENT="${WORKSPACE_VENV}"
   if [ ! -x "${UV_BIN}" ]; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
   fi
   if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
     "${UV_BIN}" venv "${WORKSPACE_VENV}"
   fi
-  "${UV_BIN}" sync --python "${WORKSPACE_VENV}/bin/python"
+  "${UV_BIN}" sync
 fi
 
 echo "Bootstrap complete."
