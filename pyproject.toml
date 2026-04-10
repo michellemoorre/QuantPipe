@@ -7,7 +7,7 @@ requires-python = ">=3.10,<3.13"
 dependencies = [
     "accelerate>=1.13.0",
     "datasets>=4.8.3",
-    "huggingface-hub<1.0",
+    "huggingface-hub==1.7.2",
     "lm-eval>=0.4.11",
     "numpy<2",
     "protobuf>=6.33.6",
