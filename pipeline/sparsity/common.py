@@ -71,7 +71,7 @@ def finalize_sparsify_outputs(
     mask_path = artifacts.step_dir / "mask.pt"
     packed = {
         name: {
-            "bits": torch.packbits(t.bool().flatten().cpu()),
+            "bits": pack_mask_bits(t),
             "shape": list(t.shape),
         }
         for name, t in mask_state.items()
@@ -115,3 +115,18 @@ def finalize_sparsify_outputs(
     if pruning_type == "semi-structured":
         artifacts.metrics["n"] = scheme_meta["n"]
         artifacts.metrics["m"] = scheme_meta["m"]
+
+
+def pack_mask_bits(mask: torch.Tensor) -> torch.Tensor:
+    flat = mask.bool().flatten().to(device="cpu", dtype=torch.uint8)
+    if hasattr(torch, "packbits"):
+        return torch.packbits(flat)
+
+    remainder = flat.numel() % 8
+    if remainder:
+        padding = torch.zeros(8 - remainder, dtype=torch.uint8)
+        flat = torch.cat([flat, padding], dim=0)
+
+    flat = flat.view(-1, 8)
+    weights = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8)
+    return (flat * weights).sum(dim=1).to(torch.uint8)
