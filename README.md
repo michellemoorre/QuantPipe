@@ -220,7 +220,7 @@ Persistent caches are kept under:
 - `/workspace/cache/uv`
 
 Run logs and artifacts are kept under:
-- `/workspace/torsionquant-logs`
+- `/workspace/logs`
 
 Bootstrap files can be mounted or copied into any of these locations:
 - `/workspace/.local/.env`
