@@ -22,4 +22,11 @@ if [ -f /root/.env ]; then
   set +a
 fi
 
+mkdir -p "${TORSIONQUANT_RUNS_ROOT}"
+mkdir -p "${HF_HOME:-/workspace/cache/huggingface}"
+mkdir -p "${HUGGINGFACE_HUB_CACHE:-/workspace/cache/huggingface/hub}"
+mkdir -p "${HF_DATASETS_CACHE:-/workspace/cache/huggingface/datasets}"
+mkdir -p "${TRANSFORMERS_CACHE:-/workspace/cache/huggingface/transformers}"
+mkdir -p "${UV_CACHE_DIR}"
+
 "${WORKSPACE_VENV}/bin/python" scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"
