@@ -10,6 +10,7 @@ CONFIG_PATH="$1"
 shift
 
 export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
+export WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
 
 bash scripts/setup_thestage_container.sh
 
@@ -20,4 +21,4 @@ if [ -f /root/.env ]; then
   set +a
 fi
 
-python scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"
+"${WORKSPACE_VENV}/bin/python" scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"

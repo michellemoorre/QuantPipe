@@ -53,9 +53,9 @@ For a clean container, run a one-time bootstrap first. It:
 - adds `github.com` to `/root/.ssh/known_hosts`
 - installs `/root/.ssh/id_ed25519` and `/root/.env` from uploaded bootstrap files when present
 - creates `/workspace/logs`
-- removes conflicting base-image packages like `librosa`
-- reinstalls `Qlip.Algorithms@develop`
-- force-reinstalls `transformers==5.5.3`
+- installs `uv` if needed
+- creates `/workspace/.venv`
+- installs the project into that venv with `uv sync`
 
 Example bootstrap:
 
@@ -97,9 +97,10 @@ thestage project run \
 ## Dependency model
 
 - PyTorch comes from the base container image.
-- Project Python dependencies come from `pyproject.toml` and are installed with `uv sync`.
-- Task commands should not install dependencies.
-- If you need QLIP in the image, add it during container build from TheStage's package index.
+- Project Python dependencies come from `pyproject.toml` and are installed into `/workspace/.venv` with `uv sync`.
+- `requirements.txt` is intentionally not used in the TheStage flow.
+- Task commands should run the project venv, not the system Python.
+- `qlip-algorithms` is resolved from the `develop` branch via the `tool.uv.sources` entry in `pyproject.toml`.
 
 Example QLIP install during image build:
 

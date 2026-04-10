@@ -7,7 +7,9 @@ BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/torsionquant-bootstrap}"
 BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
 BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-}"
 INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
-QLIP_ALGORITHMS_GIT_REF="${QLIP_ALGORITHMS_GIT_REF:-develop}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
+UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
+UV_BIN="${UV_BIN:-${UV_BIN_DIR}/uv}"
 
 find_first_existing_path() {
   for candidate in "$@"; do
@@ -89,13 +91,12 @@ if [ -f "${ROOT_ENV_PATH}" ]; then
 fi
 
 if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
-  python -m pip install --upgrade pip
-  python -m pip uninstall -y librosa qlip-algorithms qlip.algorithms || true
-  python -m pip install --no-cache-dir \
-    "git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@${QLIP_ALGORITHMS_GIT_REF}"
-  python -m pip install --force-reinstall --no-deps \
-    "huggingface-hub<1.0" \
-    transformers==5.5.3
+  export PATH="${UV_BIN_DIR}:${PATH}"
+  if [ ! -x "${UV_BIN}" ]; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
+  "${UV_BIN}" venv "${WORKSPACE_VENV}"
+  "${UV_BIN}" sync --python "${WORKSPACE_VENV}/bin/python"
 fi
 
 echo "Bootstrap complete."
@@ -112,3 +113,7 @@ if [ -n "${resolved_github_key_path}" ]; then
 fi
 echo "runs root: ${RUNS_ROOT}"
 echo "install python runtime: ${INSTALL_PYTHON_RUNTIME}"
+if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
+  echo "workspace venv: ${WORKSPACE_VENV}"
+  echo "uv: ${UV_BIN}"
+fi

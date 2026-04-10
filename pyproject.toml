@@ -7,17 +7,18 @@ requires-python = ">=3.10,<3.13"
 dependencies = [
     "accelerate>=1.13.0",
     "datasets>=4.8.3",
+    "huggingface-hub<1.0",
     "lm-eval>=0.4.11",
     "numpy<2",
     "protobuf>=6.33.6",
     "pyyaml>=6.0.3",
-    "qlip-algorithms>=0.1.2",
     "qlip-core[nvidia]==0.2.2",
+    "qlip-algorithms>=0.1.2",
     "safetensors>=0.7.0",
     "sentencepiece>=0.2.1",
     "tensorboard>=2.19.0",
     "tqdm>=4.65.0",
-    "transformers>=5.5.0",
+    "transformers==5.5.3",
 ]
 
 [build-system]
@@ -36,5 +37,5 @@ name = "thestage-staging"
 url = "https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-staging/simple"
 
 [tool.uv.sources]
-qlip-algorithms = { index = "thestage" }
+qlip-algorithms = { git = "ssh://git@github.com/TheStageAI/Qlip.Algorithms.git", branch = "develop" }
 qlip-core = { index = "thestage-staging" }
