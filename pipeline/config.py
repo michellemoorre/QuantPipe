@@ -25,7 +25,7 @@ def _require_yaml():
         import yaml
     except ImportError as exc:
         raise RuntimeError(
-            "PyYAML is required to load pipeline configs. Install dependencies from requirements.txt."
+            "PyYAML is required to load pipeline configs. Install project dependencies first."
         ) from exc
     return yaml
 
@@ -54,12 +54,13 @@ def load_config(path: Path) -> ResolvedConfig:
         step_kind = item.get("step")
         name = item.get("name")
         use = item.get("use")
+        has_inline_cfg = "config" in item
         inline_cfg = item.get("config")
         if not step_kind or not name:
             raise ValueError("Each pipeline item must include step and name.")
-        if use and inline_cfg:
+        if use and has_inline_cfg:
             raise ValueError(f"Step '{name}' specifies both 'use' and 'config'. Use one.")
-        if not use and not inline_cfg:
+        if not use and not has_inline_cfg:
             raise ValueError(f"Step '{name}' must specify either 'use' (named preset) or 'config' (inline).")
         if name in names:
             raise ValueError(f"Duplicate step name: {name}")
@@ -100,3 +101,18 @@ def dump_yaml(data: dict[str, Any], path: Path) -> None:
     yaml = _require_yaml()
     with path.open("w", encoding="utf-8") as handle:
         yaml.safe_dump(data, handle, sort_keys=False)
+
+
+def build_resolved_config_payload(resolved: ResolvedConfig) -> dict[str, Any]:
+    return {
+        "run": dict(resolved.run),
+        "pipeline": [
+            {
+                "step": step.step,
+                "name": step.name,
+                "use": step.use,
+                "config": step.config,
+            }
+            for step in resolved.steps
+        ],
+    }

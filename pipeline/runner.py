@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pipeline.config import dump_yaml, load_config
+from pipeline.config import build_resolved_config_payload, dump_yaml, load_config
 from pipeline.context import RunContext, collect_manifest
 import pipeline.logging as log
 from pipeline.steps import STEP_REGISTRY, set_global_seed
@@ -29,6 +29,8 @@ def run_pipeline(
 
     set_global_seed(seed)
     dump_yaml(resolved.raw, context.root_dir / "config.yaml")
+    dump_yaml(resolved.raw, context.root_dir / "config.authored.yaml")
+    dump_yaml(build_resolved_config_payload(resolved), context.root_dir / "config.resolved.yaml")
     context.write_json(context.root_dir / "manifest.json", collect_manifest(seed))
 
     log.header(run_name, seed, len(resolved.steps))
@@ -53,7 +55,7 @@ def run_pipeline(
             step_runner(context, step.config, artifacts)
             context.metrics[step.name] = artifacts.metrics
             context.write_json(artifacts.step_dir / "metrics.json", artifacts.metrics)
-            log_step_metrics(tb_writer, step.name, i, artifacts.metrics)
+            log_step_metrics(tb_writer, step.step, step.name, i, artifacts.metrics)
             log.step_done(artifacts.metrics)
 
         context.write_json(context.root_dir / "metrics.json", context.metrics)

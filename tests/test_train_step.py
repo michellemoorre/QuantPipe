@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.rotations import (
+from pipeline.transforms.rotations import (
     _LeftMultiplyR1TransposeParametrization,
     apply_hadamard_to_linear,
     build_r2_rotations,
@@ -21,7 +21,7 @@ from pipeline.steps.train import (
     _resolve_trainable_parameters,
     train_step,
 )
-from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
+from pipeline.transforms.spinquant_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
 class TinyAdapterLM(torch.nn.Module):
@@ -219,7 +219,8 @@ def test_train_step_updates_only_selected_adapter_params(tmp_path: Path, monkeyp
     assert torch.allclose(model.lm_head.weight, base_weight_before)
     assert not torch.allclose(model.adapter_projector, projector_before)
     assert not torch.allclose(model.adapter_B, b_before)
-    assert artifacts.metrics["optimizer"] == "adamw"
+    assert artifacts.metrics["trainable_tensors"] == 2
+    assert artifacts.metrics["completed_steps"] == 3
     assert artifacts.metrics["completed_steps"] == 3
     assert (artifacts.step_dir / "adapter_state.pt").exists()
     assert (artifacts.step_dir / "train_meta.json").exists()

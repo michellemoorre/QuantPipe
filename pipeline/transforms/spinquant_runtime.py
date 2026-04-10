@@ -34,7 +34,7 @@ class SpinQuantTrainRuntime:
         if model is None:
             raise RuntimeError("SpinQuant train runtime requires model in runtime state.")
 
-        from pipeline.rotations import register_trainable_r1
+        from pipeline.transforms.rotations import register_trainable_r1
 
         log.info("activating train-time SpinQuant rotations ...")
         register_trainable_r1(

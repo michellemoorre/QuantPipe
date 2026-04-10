@@ -1,63 +1,228 @@
 # TorsionQuant Research Pipeline
 
-Container-oriented research runner for model transformations and quantization experiments on TheStage.
+YAML-driven research pipeline for model transforms, sparsity, quantization, and evaluation.
 
-The repo is now `uv`-managed. Dependency installation belongs in the container image build, not in each task run.
+The intended operator flow is:
+- write a config
+- run it locally with `uv` or remotely on TheStage
+- inspect resolved configs and artifacts under the run directory
 
-## What this repo contains
+## Main Concepts
 
-- A YAML-driven pipeline runner matching the `docs/specs/stage-1.md` design.
-- Step types: `load`, `quantize`, `eval`.
-- Reusable `eval` step that can be inserted anywhere in the pipeline.
-- Run artifacts under `runs/<run_name>/`.
-- Activation dumping and thresholded `activations_match` checks for algebraic equivalence.
-- QLIP-backed PTQ adapter, with an explicit extension point for future SpinQuant work.
+Public pipeline steps:
+- `load`
+- `transform`
+- `train`
+- `sparsify`
+- `quantize`
+- `materialize`
+- `eval`
 
-## Layout
+Current focus areas:
+- SpinQuant-style transform and training paths
+- magnitude pruning and SparseGPT
+- QLIP-backed PTQ
+- `lm_eval` benchmarks and debug/research perplexity
 
-- `configs/`: run configs
-- `pipeline/`: pipeline core and step implementations
-- `scripts/run_pipeline.py`: main entrypoint
-- `scripts/setup_thestage_container.sh`: one-time bootstrap for a clean TheStage container
-- `scripts/run_stage1.sh`: convenience wrapper for the baseline config
-- `pyproject.toml`: Python dependencies managed by `uv`
+## Repository Layout
 
-## Local container usage
+- `configs/`: experiment configs
+- `pipeline/`: runner, step entrypoints, transforms, sparsity, quantization, evaluation
+- `scripts/run_pipeline.py`: generic local entrypoint
+- `scripts/setup_thestage_container.sh`: clean-container bootstrap for TheStage
+- `scripts/run_thestage_pipeline.sh`: short TheStage launcher
+- `scripts/legacy/`: older convenience wrappers and migration helpers
+- `docs/specs/`: design specs and historical refactor notes
 
-Build:
+## Config Model
 
-```bash
-docker build -t torsionquant-research .
+Each run config has:
+- `run`: run metadata
+- `pipeline`: ordered steps
+- top-level namespaces named after step kinds (`load`, `transform`, `quantize`, ...)
+
+Each pipeline item can either:
+- reference a named preset via `use`
+- or define inline `config`
+
+Example:
+
+```yaml
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_1_8b_fp16
+
+  - step: quantize
+    name: dense_w4
+    use: dense_w4
+
+  - step: materialize
+    name: materialize_model
+    config: {}
+
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
 ```
 
-Run:
+Run artifacts always include:
+- `config.authored.yaml`: the original authored config
+- `config.resolved.yaml`: the fully resolved pipeline config after `use`
+- `steps/<step_name>/config.json`: resolved config for a specific step
 
-```bash
-docker run --gpus all --rm -it \
-  -v "$PWD:/workspace" \
-  torsionquant-research \
-  uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq.yaml
+## Quantization Semantics
+
+Quantization uses one general schema:
+- `weights` is required
+- `activations` is optional
+
+If `activations` is absent, the run uses the weight-only path automatically.  
+If `activations` is present, the run uses joint weight/activation quantization.
+
+Typical weight-only block:
+
+```yaml
+quantize:
+  dense_w4:
+    backend: qlip
+    method: ptq
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: false
+      granularity:
+        type: block
+        axis: 1
+        block_size: 64
 ```
 
-Quick verification inside the container:
+Typical W4A4 block:
 
-```bash
-uv run python -c "import torch, transformers, datasets, sentencepiece; print(torch.__version__, transformers.__version__)"
+```yaml
+quantize:
+  q_w4a4:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: false
+      granularity:
+        type: block
+        axis: 1
+        block_size: 64
+    activations:
+      type: int
+      n_bit: 4
+      symmetric: false
+      granularity: per-batch
 ```
 
-## TheStage usage
+## Materialize
 
-TheStage project tasks are just commands executed in a chosen project container, so the important part is the command you submit.
+`materialize` is the step that converts runtime-managed model state into a plain inference model.
 
-For a clean container, run a one-time bootstrap first. It:
-- adds `github.com` to `/root/.ssh/known_hosts`
-- installs `/root/.ssh/id_ed25519` and `/root/.env` from uploaded bootstrap files when present
-- creates `/workspace/logs`
-- installs `uv` if needed
-- creates `/workspace/.venv`
-- installs the project into that venv with `uv sync`
+Current responsibilities:
+- persist full quantization state via `QlipConfig`
+- remove QLIP quantization manager hooks/parametrizations
+- save the resulting plain model state dict
 
-Example bootstrap:
+Recommended pattern before benchmarking:
+
+```yaml
+load -> transform -> train -> sparsify -> quantize -> materialize -> eval
+```
+
+## Evaluation
+
+Two evaluation modes are supported:
+
+- `lm_eval`
+- `perplexity`
+
+`lm_eval` is the primary quality path.  
+Use a single combined eval step for multiple tasks when possible:
+
+```yaml
+eval:
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
+```
+
+Perplexity is kept for:
+- debugging
+- paper-parity measurements
+
+Supported perplexity protocols:
+- `sliding_window`
+- `blockwise`
+
+## Artifacts
+
+Each step writes:
+- `meta.json`: descriptive metadata and step configuration summaries
+- `metrics.json`: numeric metrics only
+
+Additional notable artifacts:
+- `steps/<quantize>/qlip/config.json`
+- `steps/<quantize>/qlip/state.pth`
+- `steps/<materialize>/qlip/full_state.pth`
+- `steps/<materialize>/qlip/model_state_dict.pt`
+- `steps/<eval>/lm_eval_results.json`
+- `steps/<eval>/tasks/*.json`
+- `steps/<eval>/tasks/*_subtasks.json`
+- `tensorboard/` under the run root
+
+TensorBoard logs only numeric metrics. Descriptive configuration values stay in JSON/YAML artifacts.
+
+## Local Usage
+
+Install dependencies:
+
+```bash
+uv sync
+```
+
+Run a config:
+
+```bash
+uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq_w4a8.yaml
+```
+
+Override the run directory:
+
+```bash
+uv run python scripts/run_pipeline.py \
+  --config configs/MLX.Sparse/llama3_1_8b/fp16.yaml \
+  --runs-root runs \
+  --force
+```
+
+## TheStage Usage
+
+The clean-container flow is:
+1. upload `.env` and SSH key into the container workspace
+2. run the bootstrap script once
+3. launch configs through the short wrapper
+
+Bootstrap files can be mounted or copied into any of these locations:
+- `/workspace/.local/.env`
+- `/workspace/.local/github_id_ed25519`
+- `/workspace/bootstrap/.env`
+- `/workspace/bootstrap/github_id_ed25519`
+- `/workspace/github_id_ed25519/github_id_ed25519`
+
+Bootstrap command:
 
 ```bash
 thestage project run \
@@ -66,53 +231,44 @@ thestage project run \
   "bash scripts/setup_thestage_container.sh"
 ```
 
-If your model is gated on Hugging Face, set one of these environment variables inside the container before running:
-
-- `HF_TOKEN`
-- `HUGGINGFACE_TOKEN`
-- `HUGGING_FACE_HUB_TOKEN`
-
-The stage-1 preset uses `meta-llama/Llama-3.2-1B`, so the token must have access to that repo.
-
-Example:
+Run a config:
 
 ```bash
 thestage project run \
   --container-id <container_id> \
-  --working-directory "$PWD" \
-  --title "PTQ baseline" \
-  "bash scripts/run_thestage_pipeline.sh configs/stage1/mistral7b_ptq.yaml"
+  --title "Research run" \
+  "bash scripts/run_thestage_pipeline.sh configs/MLX.Sparse/llama3_1_8b/fp16.yaml --force"
 ```
 
-If you want to pass a different config:
+The bootstrap script:
+- provisions `/root/.env` and GitHub SSH key
+- installs `uv` if missing
+- creates `/workspace/.venv`
+- runs `uv sync`
+- creates `/workspace/logs`
+- configures persistent cache directories under `/workspace/cache`
 
-```bash
-thestage project run \
-  --container-id <container_id> \
-  --working-directory "$PWD" \
-  --title "Custom research run" \
-  "bash scripts/run_thestage_pipeline.sh configs/my_run.yaml --force"
-```
+### Persistent Cache Defaults
 
-## Dependency model
+If not already defined, bootstrap sets:
+- `HF_HOME=/workspace/cache/huggingface`
+- `HUGGINGFACE_HUB_CACHE=/workspace/cache/huggingface/hub`
+- `HF_DATASETS_CACHE=/workspace/cache/huggingface/datasets`
+- `TRANSFORMERS_CACHE=/workspace/cache/huggingface/transformers`
+- `TORSIONQUANT_RUNS_ROOT=/workspace/logs`
 
-- PyTorch comes from the base container image.
-- Project Python dependencies come from `pyproject.toml` and are installed into `/workspace/.venv` with `uv sync`.
-- `requirements.txt` is intentionally not used in the TheStage flow.
-- Task commands should run the project venv, not the system Python.
-- `qlip-algorithms` is resolved from the `develop` branch via the `tool.uv.sources` entry in `pyproject.toml`.
+This avoids repeated model and dataset downloads across tasks.
 
-Example QLIP install during image build:
+## Notes
 
-```bash
-uv pip install \
-  --python /workspace/.venv/bin/python \
-  qlip.core qlip.algorithms \
-  --extra-index-url https://thestage.jfrog.io/artifactory/api/pypi/pypi-thestage-ai-production/simple
-```
+- `load` is intentionally close to pure model/tokenizer loading.
+- quantization-specific model mutation belongs in `quantize`, not `load`.
+- `materialize` is the boundary between runtime-managed compression state and plain inference state.
+- `scripts/legacy/` contains older entrypoints that are no longer part of the main operator flow.
 
-Docs used while shaping this layout:
+## Specs
 
-- TheStage CLI: https://docs.thestage.ai/platform/src/thestage-ai-cli.html
-- QLIP Quantization API: https://docs.thestage.ai/qlip/docs/source/qlip.quantization_api.html
-- QLIP Algorithms API: https://docs.thestage.ai/qlip/docs/source/qlip_algorithms_api.html
+Historical design docs:
+- `docs/specs/stage-1.md`
+- `docs/specs/stage-2.md`
+- `docs/specs/stage-2_5.md`

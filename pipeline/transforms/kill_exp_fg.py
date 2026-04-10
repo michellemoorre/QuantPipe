@@ -8,7 +8,7 @@ import torch
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.selectors import iter_named_linear_modules, resolve_excluded_module_names
-from pipeline.train_runtime import TrainableParametersSpec
+from pipeline.transforms.spinquant_runtime import TrainableParametersSpec
 
 
 class KillExpFGNonlinearity:
@@ -268,12 +268,10 @@ def transform_kill_exp_fg(
         },
         legacy_object_key="kill_exp_fg",
     )
-    artifacts.metrics["method"] = "kill_exp_fg"
-    artifacts.metrics["nonlinearity"] = nonlinearity.name
-    artifacts.metrics["projector_dim"] = projector_dim
-    artifacts.metrics["trainable_projector"] = trainable_projector
-    artifacts.metrics["adapted_modules"] = len(adapted_names)
-    artifacts.metrics["excluded_modules"] = len(exclude)
+    artifacts.metrics["projector_dim"] = float(projector_dim)
+    artifacts.metrics["trainable_projector"] = float(trainable_projector)
+    artifacts.metrics["adapted_modules"] = float(len(adapted_names))
+    artifacts.metrics["excluded_modules"] = float(len(exclude))
 
     for _, module in iter_named_linear_modules(model):
         if hasattr(module, "kill_exp_fg_projector"):

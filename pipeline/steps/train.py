@@ -11,7 +11,7 @@ import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
 from pipeline.steps.quantize import run_qlip_quantization
-from pipeline.train_runtime import (
+from pipeline.transforms.spinquant_runtime import (
     activate_train_runtime,
     get_train_runtime,
     get_trainable_parameters_spec,
@@ -143,20 +143,17 @@ def train_step(context: RunContext, config: dict[str, Any], artifacts: StepArtif
     context.write_json(artifacts.step_dir / "train_meta.json", train_meta)
     context.write_json(artifacts.step_dir / "meta.json", train_meta)
 
-    artifacts.metrics["optimizer"] = optimizer_cfg.get("name", "adamw")
-    artifacts.metrics["epochs"] = epochs
-    artifacts.metrics["max_steps"] = max_steps
-    artifacts.metrics["completed_steps"] = steps
-    artifacts.metrics["trainable_tensors"] = len(named_params)
+    artifacts.metrics["epochs"] = float(epochs)
+    artifacts.metrics["max_steps"] = float(max_steps)
+    artifacts.metrics["completed_steps"] = float(steps)
+    artifacts.metrics["trainable_tensors"] = float(len(named_params))
     artifacts.metrics["trainable_parameters"] = int(
         sum(param.numel() for _, param in named_params)
     )
     artifacts.metrics["loss_initial"] = losses[0]
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
-    artifacts.metrics["quantized_training"] = bool(quantization_cfg)
-    if scheduler is not None:
-        artifacts.metrics["scheduler"] = str((config.get("scheduler") or {}).get("name", "constant"))
+    artifacts.metrics["quantized_training"] = float(bool(quantization_cfg))
 
 
 def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch.Tensor:

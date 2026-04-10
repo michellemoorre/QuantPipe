@@ -146,3 +146,45 @@ def test_eval_step_requires_explicit_perplexity_protocol(tmp_path: Path, monkeyp
             },
             artifacts,
         )
+
+
+def test_eval_step_writes_per_task_lm_eval_artifacts(tmp_path: Path, monkeypatch) -> None:
+    def fake_lm_eval(*args, **kwargs):
+        return {
+            "tasks": {
+                "hellaswag": {"acc_norm,none": 0.75},
+                "mmlu": {"acc,none": 0.66},
+            },
+            "groups": {},
+            "group_subtasks": {"mmlu": ["mmlu_abstract_algebra", "mmlu_anatomy"]},
+            "lm_eval_version": "test",
+            "raw_results": {
+                "results": {
+                    "hellaswag": {"acc_norm,none": 0.75},
+                    "mmlu": {"acc,none": 0.66},
+                }
+            },
+        }
+
+    monkeypatch.setattr(
+        "pipeline.evaluation.lm_eval_harness.run_lm_eval_harness",
+        fake_lm_eval,
+    )
+
+    artifacts = _artifacts(tmp_path)
+    context = _context(tmp_path, TinyEvalLM())
+    eval_step(
+        context,
+        {
+            "method": "lm_eval",
+            "tasks": ["hellaswag", "mmlu"],
+            "num_fewshot": 0,
+        },
+        artifacts,
+    )
+
+    assert artifacts.metrics["hellaswag"]["acc_norm,none"] == 0.75
+    assert artifacts.metrics["mmlu"]["acc,none"] == 0.66
+    assert (artifacts.step_dir / "lm_eval_results.json").exists()
+    assert (artifacts.step_dir / "tasks" / "hellaswag.json").exists()
+    assert (artifacts.step_dir / "tasks" / "mmlu.json").exists()

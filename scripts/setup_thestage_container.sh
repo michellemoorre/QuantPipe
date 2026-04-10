@@ -10,6 +10,11 @@ INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
 WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
 UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
 UV_BIN="${UV_BIN:-${UV_BIN_DIR}/uv}"
+CACHE_ROOT="${CACHE_ROOT:-/workspace/cache}"
+DEFAULT_HF_HOME="${DEFAULT_HF_HOME:-${CACHE_ROOT}/huggingface}"
+DEFAULT_HUB_CACHE="${DEFAULT_HUB_CACHE:-${DEFAULT_HF_HOME}/hub}"
+DEFAULT_DATASETS_CACHE="${DEFAULT_DATASETS_CACHE:-${DEFAULT_HF_HOME}/datasets}"
+DEFAULT_TRANSFORMERS_CACHE="${DEFAULT_TRANSFORMERS_CACHE:-${DEFAULT_HF_HOME}/transformers}"
 
 find_first_existing_path() {
   for candidate in "$@"; do
@@ -21,6 +26,17 @@ find_first_existing_path() {
   return 1
 }
 
+append_export_if_missing() {
+  local var_name="$1"
+  local default_value="$2"
+  if [ -z "${!var_name:-}" ]; then
+    export "${var_name}=${default_value}"
+    if ! grep -q "^export ${var_name}=" "${ROOT_ENV_PATH}" 2>/dev/null; then
+      printf 'export %s=%q\n' "${var_name}" "${default_value}" >> "${ROOT_ENV_PATH}"
+    fi
+  fi
+}
+
 mkdir -p /root/.ssh
 touch /root/.ssh/known_hosts
 chmod 600 /root/.ssh/known_hosts
@@ -28,8 +44,6 @@ chmod 600 /root/.ssh/known_hosts
 if ! ssh-keygen -F github.com >/dev/null 2>&1; then
   ssh-keyscan github.com >> /root/.ssh/known_hosts
 fi
-
-mkdir -p "${RUNS_ROOT}"
 
 resolved_env_path="${BOOTSTRAP_ENV_PATH}"
 if [ -z "${resolved_env_path}" ]; then
@@ -89,6 +103,16 @@ if [ -f "${ROOT_ENV_PATH}" ]; then
   source "${ROOT_ENV_PATH}"
   set +a
 fi
+
+append_export_if_missing TORSIONQUANT_RUNS_ROOT "${RUNS_ROOT}"
+append_export_if_missing HF_HOME "${DEFAULT_HF_HOME}"
+append_export_if_missing HUGGINGFACE_HUB_CACHE "${DEFAULT_HUB_CACHE}"
+append_export_if_missing HF_DATASETS_CACHE "${DEFAULT_DATASETS_CACHE}"
+append_export_if_missing TRANSFORMERS_CACHE "${DEFAULT_TRANSFORMERS_CACHE}"
+
+RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${RUNS_ROOT}}"
+mkdir -p "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${HF_DATASETS_CACHE}" "${TRANSFORMERS_CACHE}"
+mkdir -p "${RUNS_ROOT}"
 
 if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
   export PATH="${UV_BIN_DIR}:${PATH}"

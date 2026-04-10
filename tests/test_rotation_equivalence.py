@@ -13,7 +13,7 @@ import copy
 import pytest
 import torch
 
-from pipeline.rotations import (
+from pipeline.transforms.rotations import (
     apply_r1_rotation,
     fuse_layer_norms,
     generate_orthogonal_matrix,

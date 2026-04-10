@@ -68,10 +68,10 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     )
 
     artifacts.metrics.update({
-        "model": hf_id,
-        "model_class": _describe_model_loader_class(model_loader_cls),
-        "dtype": config.get("dtype", "float16"),
-        "device": device,
+        "parameter_count": float(sum(param.numel() for param in model.parameters())),
+        "trainable_parameter_count": float(
+            sum(param.numel() for param in model.parameters() if param.requires_grad)
+        ),
     })
 
 

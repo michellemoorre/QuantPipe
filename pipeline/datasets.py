@@ -36,7 +36,7 @@ def load_token_batches(
         from datasets import load_dataset
     except ImportError as exc:
         raise RuntimeError(
-            "datasets is required for loading calibration/eval data. Install requirements.txt."
+            "datasets is required for loading calibration/eval data. Install project dependencies first."
         ) from exc
 
     if tokenizer is None:
@@ -108,7 +108,7 @@ def load_joined_text_encoding(
         from datasets import load_dataset
     except ImportError as exc:
         raise RuntimeError(
-            "datasets is required for loading calibration/eval data. Install requirements.txt."
+            "datasets is required for loading calibration/eval data. Install project dependencies first."
         ) from exc
 
     if tokenizer is None:

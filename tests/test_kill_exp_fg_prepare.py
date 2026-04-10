@@ -7,7 +7,7 @@ import torch
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.transform import transform_step
 from pipeline.steps.train import _resolve_trainable_parameters
-from pipeline.train_runtime import TrainableParametersSpec
+from pipeline.transforms.spinquant_runtime import TrainableParametersSpec
 
 
 class ToyBlock(torch.nn.Module):

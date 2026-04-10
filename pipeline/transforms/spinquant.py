@@ -4,7 +4,7 @@ from typing import Any
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.train_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
+from pipeline.transforms.spinquant_runtime import SpinQuantTrainRuntime, TrainableParametersSpec
 
 
 def transform_spinquant(
@@ -21,7 +21,7 @@ def transform_spinquant(
     except ImportError as exc:
         raise RuntimeError("torch is required for transform.") from exc
 
-    from pipeline.rotations import fuse_layer_norms
+    from pipeline.transforms.rotations import fuse_layer_norms
 
     fuse_norms = config.get("fuse_norms", True)
     rotations_cfg = config.get("rotations") or {}
@@ -61,7 +61,7 @@ def transform_inference_spinquant(
 ) -> None:
     import torch
 
-    from pipeline.rotations import (
+    from pipeline.transforms.rotations import (
         apply_r1_rotation,
         build_r2_rotations,
         generate_orthogonal_matrix,
@@ -99,13 +99,10 @@ def transform_inference_spinquant(
             None,
             legacy_object_key="down_proj_hadamard_hooks",
         )
-        artifacts.metrics["rotation_mode"] = None
-        artifacts.metrics["residual_mode"] = None
-        artifacts.metrics["apply_r2"] = False
-        artifacts.metrics["apply_r4"] = False
-        artifacts.metrics["online_hadamard"] = False
-        artifacts.metrics["method"] = config.get("method")
-        artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
+        artifacts.metrics["apply_r2"] = 0.0
+        artifacts.metrics["apply_r4"] = 0.0
+        artifacts.metrics["online_hadamard"] = 0.0
+        artifacts.metrics["fuse_norms"] = float(bool(config.get("fuse_norms", True)))
         return
 
     r2_cfg = (rotations_cfg.get("r2") or {}) if rotations_cfg else {}
@@ -194,10 +191,9 @@ def transform_inference_spinquant(
     }
     context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
     context.write_json(artifacts.step_dir / "meta.json", meta)
-    artifacts.metrics["rotation_mode"] = rotation_mode
-    artifacts.metrics["residual_mode"] = residual_mode
-    artifacts.metrics["apply_r2"] = apply_r2
-    artifacts.metrics["apply_r4"] = apply_r4
+    artifacts.metrics["r2_layers"] = float(len(r2_rotations))
+    artifacts.metrics["apply_r2"] = float(apply_r2)
+    artifacts.metrics["apply_r4"] = float(apply_r4)
 
     if apply_r4 and not online_hadamard:
         raise ValueError(
@@ -213,7 +209,7 @@ def transform_inference_spinquant(
             manager,
             legacy_object_key="down_proj_hadamard_hooks",
         )
-        artifacts.metrics["online_hadamard"] = True
+        artifacts.metrics["online_hadamard"] = 1.0
     else:
         context.record_runtime_value(
             "transforms",
@@ -221,10 +217,9 @@ def transform_inference_spinquant(
             None,
             legacy_object_key="down_proj_hadamard_hooks",
         )
-        artifacts.metrics["online_hadamard"] = False
+        artifacts.metrics["online_hadamard"] = 0.0
 
-    artifacts.metrics["method"] = config.get("method")
-    artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
+    artifacts.metrics["fuse_norms"] = float(bool(config.get("fuse_norms", True)))
 
 
 def setup_trainable_r1(
@@ -236,7 +231,7 @@ def setup_trainable_r1(
 ) -> None:
     import torch
 
-    from pipeline.rotations import build_r2_rotations, generate_orthogonal_matrix
+    from pipeline.transforms.rotations import build_r2_rotations, generate_orthogonal_matrix
 
     r1_cfg = rotations_cfg.get("r1") or {}
     r2_cfg = rotations_cfg.get("r2") or {}
@@ -321,9 +316,8 @@ def setup_trainable_r1(
     context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
     context.write_json(artifacts.step_dir / "meta.json", meta)
 
-    artifacts.metrics["method"] = config.get("method", "spinquant")
-    artifacts.metrics["fuse_norms"] = config.get("fuse_norms", True)
-    artifacts.metrics["rotation_mode"] = mode
-    artifacts.metrics["trainable"] = True
-    artifacts.metrics["apply_r2"] = apply_r2
-    artifacts.metrics["apply_r4"] = apply_r4
+    artifacts.metrics["fuse_norms"] = float(bool(config.get("fuse_norms", True)))
+    artifacts.metrics["trainable"] = 1.0
+    artifacts.metrics["apply_r2"] = float(apply_r2)
+    artifacts.metrics["apply_r4"] = float(apply_r4)
+    artifacts.metrics["r2_count"] = float(len(r2_names))

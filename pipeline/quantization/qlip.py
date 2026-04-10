@@ -11,12 +11,11 @@ from pipeline.selectors import (
 
 
 def describe_qlip_quantization(config: dict[str, Any]) -> str:
+    if is_weights_only_config(config):
+        return f"W{config['weights']['n_bit']}  |  weight-only"
     activations_cfg = resolve_activation_config(config)
-    activations_label = f"A{activations_cfg['n_bit']}"
-    if bool(config.get("weights_only", False)):
-        activations_label += " (weights-only compat)"
     return (
-        f"W{config['weights']['n_bit']}{activations_label}  |  "
+        f"W{config['weights']['n_bit']}A{activations_cfg['n_bit']}  |  "
         f"mode: {config.get('quantization_mode', 'static')}"
     )
 
@@ -26,7 +25,7 @@ def run_qlip_quantization(
     config: dict[str, Any],
     calibration_batches: list[dict[str, Any]],
     device: str,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, Any, dict[str, Any]]:
     try:
         import torch
         from qlip_algorithms.quantization import PostTrainingQuantization
@@ -38,9 +37,9 @@ def run_qlip_quantization(
 
     method = config["method"]
     weights_cfg = config["weights"]
-    weights_only = bool(config.get("weights_only", False))
+    weights_only = is_weights_only_config(config)
     activations_cfg = resolve_activation_config(config)
-    quantization_mode = config.get("quantization_mode", "static")
+    quantization_mode = config.get("quantization_mode", "dynamic" if weights_only else "static")
 
     weights_scheme = {
         "type": weights_cfg["type"],
@@ -65,11 +64,15 @@ def run_qlip_quantization(
         "quantization_mode": quantization_mode,
         "weights_only": weights_only,
         "weights": {**weights_scheme, "granularity": weights_cfg["granularity"]},
-        "activations": {**activations_scheme, "granularity": activations_cfg["granularity"]},
+        "activations": (
+            None
+            if weights_only
+            else {**activations_scheme, "granularity": activations_cfg["granularity"]}
+        ),
         "except_layers": except_layers,
     }
     if weights_only:
-        qlip_meta["weights_only_compat_mode"] = "WnA16"
+        qlip_meta["weights_only_compat_mode"] = "WnA32_per_batch"
     if observer_kwargs:
         qlip_meta["observer_kwargs"] = observer_kwargs
     if calibration_iterations > 0:
@@ -93,7 +96,7 @@ def run_qlip_quantization(
 
     preflight_meta = prepare_model_for_quantization(model)
     materialize_parameters_for_qlip(model)
-    model, _handle, _param_groups = PostTrainingQuantization.setup_model(
+    model, quantization_manager, _param_groups = PostTrainingQuantization.setup_model(
         **shared_kwargs,
         modules_types=(torch.nn.Linear,),
         except_layers=except_layers,
@@ -107,11 +110,11 @@ def run_qlip_quantization(
                 model(**batch)
 
     qlip_meta["model_preflight"] = preflight_meta
-    return model, qlip_meta
+    return model, quantization_manager, qlip_meta
 
 
 def resolve_activation_config(config: dict[str, Any]) -> dict[str, Any]:
-    if not bool(config.get("weights_only", False)):
+    if not is_weights_only_config(config):
         return dict(config["activations"])
     return {
         "type": "int",
@@ -119,6 +122,28 @@ def resolve_activation_config(config: dict[str, Any]) -> dict[str, Any]:
         "symmetric": True,
         "granularity": "per-batch",
     }
+
+
+def is_weights_only_config(config: dict[str, Any]) -> bool:
+    return config.get("activations") is None
+
+
+_resolve_activation_config = resolve_activation_config
+
+
+def save_qlip_config(
+    model: Any,
+    path: Any,
+    *,
+    use_full_state_dict: bool = False,
+) -> None:
+    try:
+        from qlip.base import QlipConfig
+    except ImportError as exc:
+        raise RuntimeError("QLIP is required for saving quantization state.") from exc
+
+    qlip_config = QlipConfig.from_model(model, use_full_state_dict=use_full_state_dict)
+    qlip_config.save(path)
 
 
 def materialize_parameters_for_qlip(model: Any) -> None:

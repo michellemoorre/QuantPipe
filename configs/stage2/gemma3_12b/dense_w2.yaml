@@ -9,7 +9,11 @@ pipeline:
 
   - step: quantize
     name: dense_w2
-    use: dense_w2_weight_only
+    use: dense_w2
+
+  - step: materialize
+    name: materialize_model
+    config: {}
 
   - step: eval
     name: eval
@@ -24,16 +28,14 @@ load:
     device: cuda
 
 quantize:
-  dense_w2_weight_only:
+  dense_w2:
     backend: qlip
     method: ptq
-    quantization_mode: dynamic
-    weights_only: true
     exclude_lm_head: true
     weights:
       type: int
       n_bit: 2
-      symmetric: true
+      symmetric: false
       granularity: per-channel
 
 eval:

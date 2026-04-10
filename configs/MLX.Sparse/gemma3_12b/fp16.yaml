@@ -8,12 +8,12 @@ pipeline:
     use: gemma3_12b_bf16
 
   - step: eval
-    name: eval_hellaswag
-    use: hellaswag_0shot
+    name: eval_ppl
+    use: wiki_ppl
 
   - step: eval
-    name: eval_mmlu
-    use: mmlu_0shot
+    name: eval_lm
+    use: lm_eval_0shot
 
 load:
   gemma3_12b_bf16:
@@ -24,18 +24,21 @@ load:
     device: cuda
 
 eval:
-  hellaswag_0shot:
+  wiki_ppl:
+    method: perplexity
+    protocol: sliding_window
+    data:
+      dataset: wikitext2-raw
+      split: test
+      max_length: 2048
+      stride: 512
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
     method: lm_eval
     tasks:
       - hellaswag
-    num_fewshot: 0
-    batch_size: auto
-    max_batch_size: 64
-    add_bos_token: true
-
-  mmlu_0shot:
-    method: lm_eval
-    tasks:
       - mmlu
     num_fewshot: 0
     batch_size: auto

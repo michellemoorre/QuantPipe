@@ -7,6 +7,7 @@ from typing import Any
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.eval import eval_step
 from pipeline.steps.load import load_step
+from pipeline.steps.materialize import materialize_step
 from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.train import train_step
 from pipeline.steps.transform import transform_step
@@ -39,5 +40,6 @@ STEP_REGISTRY: dict[str, StepFn] = {
     "train": train_step,
     "sparsify": sparsify_step,
     "quantize": quantize_step,
+    "materialize": materialize_step,
     "eval": eval_step,
 }

@@ -192,6 +192,24 @@ def _lm_eval_step(
         artifacts.step_dir / "lm_eval_results.json",
         results["raw_results"],
     )
+    tasks_dir = artifacts.step_dir / "tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    for task_name, task_metrics in results["tasks"].items():
+        task_payload: dict[str, Any] = {
+            "task": task_name,
+            "metrics": task_metrics,
+        }
+        group_subtasks = results.get("group_subtasks", {})
+        if task_name in group_subtasks:
+            task_payload["subtasks"] = group_subtasks[task_name]
+            context.write_json(
+                tasks_dir / f"{task_name}_subtasks.json",
+                {
+                    "task": task_name,
+                    "subtasks": group_subtasks[task_name],
+                },
+            )
+        context.write_json(tasks_dir / f"{task_name}.json", task_payload)
 
     context.write_json(
         artifacts.step_dir / "meta.json",
@@ -203,4 +221,3 @@ def _lm_eval_step(
         },
     )
     artifacts.metrics.update(results["tasks"])
-    artifacts.metrics["lm_eval_version"] = results["lm_eval_version"]

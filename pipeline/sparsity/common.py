@@ -107,14 +107,12 @@ def finalize_sparsify_outputs(
         legacy_object_key="sparsity",
     )
 
-    artifacts.metrics["method"] = method
-    artifacts.metrics["pruning_type"] = pruning_type
-    artifacts.metrics["modules"] = len(mask_meta)
+    artifacts.metrics["modules"] = float(len(mask_meta))
     artifacts.metrics["density"] = total_kept / total_params if total_params else 0.0
     artifacts.metrics["sparsity"] = 1.0 - artifacts.metrics["density"]
     if pruning_type == "semi-structured":
-        artifacts.metrics["n"] = scheme_meta["n"]
-        artifacts.metrics["m"] = scheme_meta["m"]
+        artifacts.metrics["n"] = float(scheme_meta["n"])
+        artifacts.metrics["m"] = float(scheme_meta["m"])
 
 
 def pack_mask_bits(mask: torch.Tensor) -> torch.Tensor:
