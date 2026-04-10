@@ -68,9 +68,6 @@ def finalize_sparsify_outputs(
     total_params: int,
     extra_meta: dict[str, Any] | None = None,
 ) -> None:
-    mask_path = artifacts.step_dir / "mask.pt"
-    torch.save(mask_state, mask_path)
-
     meta = {
         "method": method,
         "step_kind": "sparsify",
@@ -78,7 +75,6 @@ def finalize_sparsify_outputs(
         "scheme": scheme_meta,
         "excluded_modules": sorted(exclude),
         "modules": mask_meta,
-        "mask_path": str(mask_path),
         "materialized": True,
     }
     if extra_meta:
@@ -93,7 +89,6 @@ def finalize_sparsify_outputs(
             "pruning_type": pruning_type,
             "scheme": scheme_meta,
             "materialized": True,
-            "mask_path": mask_path,
             "modules": list(mask_meta),
             **(extra_meta or {}),
         },
