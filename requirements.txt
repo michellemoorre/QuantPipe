@@ -109,7 +109,7 @@ pytablewriter==1.2.1
 python-dateutil==2.9.0.post0
 pytz==2026.1.post1
 pyyaml==6.0.3
-qlip-algorithms==0.2.0
+git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@develop
 qlip-core==0.2.2
 rapidfuzz==3.14.5
 referencing==0.37.0
