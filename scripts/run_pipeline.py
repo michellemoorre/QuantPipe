@@ -18,7 +18,7 @@ def default_runs_root() -> str:
     if env_value:
         return env_value
     if Path("/workspace").exists():
-        return "/workspace/logs"
+        return "/workspace/torsionquant-logs"
     return "runs"
 
 

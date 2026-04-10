@@ -9,7 +9,7 @@ fi
 CONFIG_PATH="$1"
 shift
 
-export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
+export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/torsionquant-logs}"
 export WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-/workspace/cache/uv}"
 
