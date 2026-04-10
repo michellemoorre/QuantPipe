@@ -126,9 +126,9 @@ quantize:
 `materialize` is the step that converts runtime-managed model state into a plain inference model.
 
 Current responsibilities:
-- persist full quantization state via `QlipConfig`
 - remove QLIP quantization manager hooks/parametrizations
-- save the resulting plain model state dict
+- optionally persist full quantization state via `QlipConfig`
+- optionally save the resulting plain model state dict
 
 Recommended pattern before benchmarking:
 
@@ -176,8 +176,8 @@ Each step writes:
 Additional notable artifacts:
 - `steps/<quantize>/qlip/config.json`
 - `steps/<quantize>/qlip/state.pth`
-- `steps/<materialize>/qlip/full_state.pth`
-- `steps/<materialize>/qlip/model_state_dict.pt`
+- `steps/<materialize>/qlip/full_state.pth` when `save_full_state: true`
+- `steps/<materialize>/qlip/model_state_dict.pt` when `save_model_state: true`
 - `steps/<eval>/lm_eval_results.json`
 - `steps/<eval>/tasks/*.json`
 - `steps/<eval>/tasks/*_subtasks.json`
@@ -214,6 +214,13 @@ The clean-container flow is:
 1. upload `.env` and SSH key into the container workspace
 2. run the bootstrap script once
 3. launch configs through the short wrapper
+
+Persistent caches are kept under:
+- `/workspace/cache/huggingface`
+- `/workspace/cache/uv`
+
+Run logs and artifacts are kept under:
+- `/workspace/logs`
 
 Bootstrap files can be mounted or copied into any of these locations:
 - `/workspace/.local/.env`

@@ -32,16 +32,30 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     if quantization_payload.get("backend") == "qlip":
         qlip_dir = artifacts.step_dir / "qlip"
         qlip_dir.mkdir(parents=True, exist_ok=True)
-        qlip_meta = materialize_quantized_model(model, quantization_payload, qlip_dir)
+        qlip_meta = materialize_quantized_model(
+            model,
+            quantization_payload,
+            qlip_dir,
+            save_full_state=bool(config.get("save_full_state", False)),
+            save_model_state=bool(config.get("save_model_state", False)),
+        )
+        serialized_paths = {
+            key: (str(path) if path is not None else None)
+            for key, path in qlip_meta.items()
+            if key.endswith("_path")
+        }
         qlip_meta = {
             **qlip_meta,
-            "full_state_path": str(qlip_meta["full_state_path"]),
-            "model_state_path": str(qlip_meta["model_state_path"]),
+            **serialized_paths,
         }
         materialized_paths.extend(
             [
-                qlip_meta["full_state_path"],
-                qlip_meta["model_state_path"],
+                path
+                for path in (
+                    qlip_meta.get("full_state_path"),
+                    qlip_meta.get("model_state_path"),
+                )
+                if path is not None
             ]
         )
         context.record_runtime_value("quantization", "manager", None)

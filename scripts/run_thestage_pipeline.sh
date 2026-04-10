@@ -11,6 +11,7 @@ shift
 
 export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
 export WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/workspace/cache/uv}"
 
 bash scripts/setup_thestage_container.sh
 
