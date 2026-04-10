@@ -1,0 +1,79 @@
+run:
+  name: mlx_sparse_gemma4_e4b_magnitude_1_4_w4
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_bf16
+
+  - step: sparsify
+    name: magnitude_1_4
+    use: magnitude_1_4
+
+  - step: quantize
+    name: dense_w4
+    use: dense_w4
+
+  - step: materialize
+    name: materialize_model
+    config: {}
+
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
+
+load:
+  gemma4_e4b_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B
+    dtype: bfloat16
+    device: cuda
+
+sparsify:
+  magnitude_1_4:
+    method: magnitude
+    pruning_type: semi-structured
+    n: 1
+    m: 4
+    exclude_lm_head: true
+
+quantize:
+  dense_w4:
+    backend: qlip
+    method: ptq
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: false
+      granularity:
+        type: block
+        axis: 1
+        block_size: 64
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: sliding_window
+    data:
+      dataset: wikitext2-raw
+      split: test
+      max_length: 2048
+      stride: 512
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
