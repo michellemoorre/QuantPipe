@@ -89,10 +89,13 @@ if [ -f "${ROOT_ENV_PATH}" ]; then
 fi
 
 if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
+  python -m pip install --upgrade pip
   python -m pip uninstall -y librosa qlip-algorithms qlip.algorithms || true
   python -m pip install --no-cache-dir \
     "git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@${QLIP_ALGORITHMS_GIT_REF}"
-  python -m pip install --force-reinstall --no-deps transformers==5.5.3
+  python -m pip install --force-reinstall --no-deps \
+    "huggingface-hub<1.0" \
+    transformers==5.5.3
 fi
 
 echo "Bootstrap complete."
