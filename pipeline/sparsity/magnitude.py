@@ -7,7 +7,12 @@ import torch
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 
-from .common import finalize_sparsify_outputs, resolve_pruning_scheme, resolve_sparse_module_selection
+from .common import (
+    ensure_qlip_pruning_compat,
+    finalize_sparsify_outputs,
+    resolve_pruning_scheme,
+    resolve_sparse_module_selection,
+)
 
 
 def run_magnitude_sparsify(
@@ -106,6 +111,7 @@ def magnitude_semi_structured_mask(
 
 def load_magnitude_backend() -> dict[str, Any]:
     try:
+        ensure_qlip_pruning_compat()
         from qlip.pruning.pconfigs import PruningScheme
         from qlip_algorithms.pruning import magnitude_unstructured, magnitude_semi_structured
     except ImportError as exc:

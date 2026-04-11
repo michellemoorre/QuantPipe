@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+import types
 from typing import Any
 
 import torch
@@ -10,6 +12,44 @@ from pipeline.selectors import (
     iter_named_linear_modules,
     resolve_excluded_module_names,
 )
+
+
+def ensure_qlip_pruning_compat() -> None:
+    """Backfill lightweight pruning APIs expected by newer qlip_algorithms builds.
+
+    The latest pruning algorithms on the Qlip.Algorithms `develop` branch import
+    `qlip.pruning.base_algorithm.PruningAlgorithm`, but the newest published
+    `qlip.core` build available in staging (0.2.2) does not expose that module.
+    The pruning algorithms only use it as a thin base class, so a minimal shim
+    keeps the latest algorithms importable without changing their runtime logic.
+    """
+
+    module_name = "qlip.pruning.base_algorithm"
+    if module_name in sys.modules:
+        return
+
+    try:
+        import qlip.pruning  # noqa: F401
+    except ImportError:
+        return
+
+    shim = types.ModuleType(module_name)
+
+    class PruningAlgorithm:
+        pass
+
+    shim.PruningAlgorithm = PruningAlgorithm
+    sys.modules[module_name] = shim
+
+    try:
+        from qlip.pruning.manager import PruningManager
+    except ImportError:
+        return
+
+    if not hasattr(PruningManager, "calibration_strategy"):
+        PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
+            lambda self: getattr(self, "_calibration_state", None)
+        )
 
 
 def resolve_sparse_module_selection(

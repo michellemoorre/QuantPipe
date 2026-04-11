@@ -9,7 +9,12 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
 from pipeline.selectors import iter_named_linear_modules
 
-from .common import finalize_sparsify_outputs, resolve_pruning_scheme, resolve_sparse_module_selection
+from .common import (
+    ensure_qlip_pruning_compat,
+    finalize_sparsify_outputs,
+    resolve_pruning_scheme,
+    resolve_sparse_module_selection,
+)
 
 
 def run_sparsegpt_sparsify(
@@ -44,16 +49,20 @@ def run_sparsegpt_sparsify(
 
     block_size = int(config.get("block_size", 128))
     damp_percent = float(config.get("damp_percent", 0.01))
+    calibration_mode = str(config.get("calibration", "sequential"))
     sparsegpt_backend = load_sparsegpt_backend()
 
     log.info(
         f"method: sparsegpt  |  pruning_type: {pruning_type}  |  "
-        f"modules: {len(named_modules)}  |  calib: {calibration_iterations}"
+        f"modules: {len(named_modules)}  |  calib: {calibration_iterations}  |  "
+        f"mode: {calibration_mode}"
     )
 
     was_training = bool(model.training)
     model.eval()
-    pruning_manager = sparsegpt_backend.setup_modules(
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    pruning_setup = sparsegpt_backend.setup_modules(
         [module for _, module in named_modules],
         pruning_type=pruning_type,
         sparsity=float(scheme_meta.get("sparsity", 0.0)),
@@ -62,8 +71,12 @@ def run_sparsegpt_sparsify(
         calibration_iterations=calibration_iterations,
         block_size=block_size,
         damp_percent=damp_percent,
+        calibration=calibration_mode,
     )
+    pruning_manager = unpack_sparsegpt_setup_result(pruning_setup)
 
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     with torch.no_grad():
         for batch in log.progress(calibration_batches, "sparsegpt calibration", total=len(calibration_batches)):
             model(**{key: value.to(device) for key, value in batch.items()})
@@ -89,6 +102,7 @@ def run_sparsegpt_sparsify(
             "calibration_iterations": calibration_iterations,
             "block_size": block_size,
             "damp_percent": damp_percent,
+            "calibration": calibration_mode,
             "data_snapshot_path": str(artifacts.step_dir / "data_snapshot.json"),
         },
     )
@@ -96,12 +110,21 @@ def run_sparsegpt_sparsify(
 
 def load_sparsegpt_backend() -> Any:
     try:
+        ensure_qlip_pruning_compat()
         from qlip_algorithms.pruning import SparseGPT
     except ImportError as exc:
         raise RuntimeError(
             "SparseGPT requires qlip.core>=0.2.2 and qlip.algorithms with pruning support."
         ) from exc
     return SparseGPT
+
+
+def unpack_sparsegpt_setup_result(setup_result: Any) -> Any:
+    if isinstance(setup_result, tuple):
+        if not setup_result:
+            raise RuntimeError("SparseGPT.setup_modules returned an empty tuple.")
+        return setup_result[0]
+    return setup_result
 
 
 def collect_sparsegpt_masks(
