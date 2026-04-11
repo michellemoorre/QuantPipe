@@ -189,6 +189,11 @@ def transform_inference_spinquant(
         "r2_layers": len(r2_rotations),
         **rotation_meta,
     }
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_meta",
+        meta,
+    )
     context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
     context.write_json(artifacts.step_dir / "meta.json", meta)
     artifacts.metrics["r2_layers"] = float(len(r2_rotations))
@@ -313,6 +318,11 @@ def setup_trainable_r1(
         "apply_r4": apply_r4,
         "r2_count": len(r2_names),
     }
+    context.record_runtime_value(
+        "transforms",
+        "spinquant_meta",
+        meta,
+    )
     context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
     context.write_json(artifacts.step_dir / "meta.json", meta)
 

@@ -12,12 +12,16 @@ from pipeline.quantization.qlip import (
     run_qlip_quantization,
     save_qlip_config,
 )
+from pipeline.quantization.spinquant_ptq import (
+    describe_spinquant_ptq,
+    run_spinquant_ptq,
+)
 
 
 def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
     backend = config.get("backend")
     method = config.get("method")
-    if backend != "qlip":
+    if backend not in {"qlip", "spinquant"}:
         raise ValueError(f"Unsupported quantize.backend: {backend}")
 
     model = context.state.get("model")
@@ -29,13 +33,21 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     quantization_mode = config.get("quantization_mode", "dynamic" if weights_only else "static")
     data_cfg = config.get("data") or {}
 
-    log.info(
-        f"method: {backend}/{method}  |  "
-        f"{describe_qlip_quantization(config)}"
-    )
+    if backend == "qlip":
+        log.info(
+            f"method: {backend}/{method}  |  "
+            f"{describe_qlip_quantization(config)}"
+        )
+    else:
+        log.info(
+            f"method: {backend}/{method}  |  "
+            f"{describe_spinquant_ptq(config)}"
+        )
 
     calibration_batches: list[dict[str, Any]] = []
-    if weights_only:
+    if backend == "spinquant":
+        log.info("spinquant ptq: calibration data is not used by this backend")
+    elif weights_only:
         log.info("weight-only mode: skipping activation calibration")
     elif quantization_mode == "dynamic":
         log.info("dynamic mode: skipping calibration (activation scales computed per-token at inference)")
@@ -49,48 +61,77 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     log.info("running quantization ...")
-    quantized_model, quantization_manager, qlip_meta = run_qlip_quantization(
-        model=model,
-        config=config,
-        calibration_batches=calibration_batches,
-        device=context.state["device"],
-    )
-    context.state["model"] = quantized_model
+    if backend == "qlip":
+        quantized_model, quantization_manager, quant_meta = run_qlip_quantization(
+            model=model,
+            config=config,
+            calibration_batches=calibration_batches,
+            device=context.state["device"],
+        )
+        context.state["model"] = quantized_model
 
-    qlip_dir = artifacts.step_dir / "qlip"
-    qlip_dir.mkdir(parents=True, exist_ok=True)
-    state_path = qlip_dir / "state.pth"
-    save_qlip_config(quantized_model, state_path)
-    context.write_json(qlip_dir / "config.json", qlip_meta)
-    step_meta = {
-        "step_kind": "quantize",
-        **qlip_meta,
-        "artifacts_dir": str(qlip_dir),
-        "state_path": str(state_path),
-    }
-    context.write_json(artifacts.step_dir / "meta.json", step_meta)
-    context.replace_runtime_namespace(
-        "quantization",
-        {
-            "backend": backend,
-            "method": method,
-            "weights_only": weights_only,
-            "manager": quantization_manager,
-            "meta": qlip_meta,
-            "artifacts_dir": qlip_dir,
-            "state_path": state_path,
-        },
-        legacy_object_key="quantization",
-    )
+        quant_dir = artifacts.step_dir / "qlip"
+        quant_dir.mkdir(parents=True, exist_ok=True)
+        state_path = quant_dir / "state.pth"
+        save_qlip_config(quantized_model, state_path)
+        context.write_json(quant_dir / "config.json", quant_meta)
+        step_meta = {
+            "step_kind": "quantize",
+            **quant_meta,
+            "artifacts_dir": str(quant_dir),
+            "state_path": str(state_path),
+        }
+        context.write_json(artifacts.step_dir / "meta.json", step_meta)
+        context.replace_runtime_namespace(
+            "quantization",
+            {
+                "backend": backend,
+                "method": method,
+                "weights_only": weights_only,
+                "manager": quantization_manager,
+                "meta": quant_meta,
+                "artifacts_dir": quant_dir,
+                "state_path": state_path,
+            },
+            legacy_object_key="quantization",
+        )
+    else:
+        quantized_model, quant_meta = run_spinquant_ptq(
+            model=model,
+            config=config,
+        )
+        context.state["model"] = quantized_model
+        quant_dir = artifacts.step_dir / "spinquant"
+        quant_dir.mkdir(parents=True, exist_ok=True)
+        context.write_json(quant_dir / "config.json", quant_meta)
+        step_meta = {
+            "step_kind": "quantize",
+            **quant_meta,
+            "artifacts_dir": str(quant_dir),
+        }
+        context.write_json(artifacts.step_dir / "meta.json", step_meta)
+        context.replace_runtime_namespace(
+            "quantization",
+            {
+                "backend": backend,
+                "method": method,
+                "weights_only": weights_only,
+                "manager": None,
+                "meta": quant_meta,
+                "artifacts_dir": quant_dir,
+                "state_path": None,
+            },
+            legacy_object_key="quantization",
+        )
     artifacts.metrics["weight_bits"] = float(config["weights"]["n_bit"])
     artifacts.metrics["activation_bits"] = (
         float(resolve_activation_config(config)["n_bit"])
         if not weights_only
         else 0.0
     )
-    artifacts.metrics["excluded_layers"] = float(len(qlip_meta.get("except_layers") or []))
+    artifacts.metrics["excluded_layers"] = float(len(quant_meta.get("except_layers") or []))
     artifacts.metrics["calibration_iterations"] = float(
-        qlip_meta.get("calibration_iterations", 0)
+        quant_meta.get("calibration_iterations", 0)
     )
 
 

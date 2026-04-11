@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+from pathlib import Path
 from typing import Any
 
 import pipeline.logging as log
@@ -28,12 +31,17 @@ def run_qlip_quantization(
 ) -> tuple[Any, Any, dict[str, Any]]:
     try:
         import torch
-        from qlip_algorithms.quantization import PostTrainingQuantization
+        from qlip_algorithms.quantization.post_training_quantization import (
+            PostTrainingQuantization,
+        )
     except ImportError as exc:
-        raise RuntimeError(
-            "QLIP dependencies are missing. Install `qlip.core` and `qlip.algorithms` "
-            "from TheStage's package index before running quantize steps."
-        ) from exc
+        try:
+            PostTrainingQuantization = _load_ptq_class_without_package_init()
+        except Exception as fallback_exc:
+            raise RuntimeError(
+                "QLIP dependencies are missing. Install `qlip.core` and `qlip.algorithms` "
+                "from TheStage's package index before running quantize steps."
+            ) from fallback_exc
 
     method = config["method"]
     weights_cfg = config["weights"]
@@ -96,11 +104,12 @@ def run_qlip_quantization(
 
     preflight_meta = prepare_model_for_quantization(model)
     materialize_parameters_for_qlip(model)
-    model, quantization_manager, _param_groups = PostTrainingQuantization.setup_model(
+    setup_result = PostTrainingQuantization.setup_model(
         **shared_kwargs,
         modules_types=(torch.nn.Linear,),
         except_layers=except_layers,
     )
+    model, quantization_manager = _unpack_ptq_setup_result(model, setup_result)
     PostTrainingQuantization.configure_model(model)
 
     if calibration_batches and quantization_mode != "dynamic":
@@ -111,6 +120,30 @@ def run_qlip_quantization(
 
     qlip_meta["model_preflight"] = preflight_meta
     return model, quantization_manager, qlip_meta
+
+
+def _unpack_ptq_setup_result(
+    original_model: Any,
+    setup_result: Any,
+) -> tuple[Any, Any]:
+    if not isinstance(setup_result, tuple):
+        return setup_result, None
+
+    if len(setup_result) >= 2:
+        first, second = setup_result[0], setup_result[1]
+        if _looks_like_quantization_manager(first):
+            return second, first
+        if second is not None and _looks_like_quantization_manager(second):
+            return first, second
+
+    if len(setup_result) >= 1 and _looks_like_quantization_manager(setup_result[0]):
+        return original_model, setup_result[0]
+
+    return setup_result[0], None
+
+
+def _looks_like_quantization_manager(candidate: Any) -> bool:
+    return candidate is not None and candidate.__class__.__name__ == "QuantizationManager"
 
 
 def resolve_activation_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -129,6 +162,30 @@ def is_weights_only_config(config: dict[str, Any]) -> bool:
 
 
 _resolve_activation_config = resolve_activation_config
+
+
+def _load_ptq_class_without_package_init() -> Any:
+    module_path = _resolve_site_module_path(
+        "qlip_algorithms/quantization/post_training_quantization.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_torsionquant_post_training_quantization",
+        module_path,
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load module spec for {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, module)
+    spec.loader.exec_module(module)
+    return module.PostTrainingQuantization
+
+
+def _resolve_site_module_path(relative_path: str) -> Path:
+    for entry in sys.path:
+        candidate = Path(entry) / relative_path
+        if candidate.exists():
+            return candidate
+    raise ImportError(f"Could not locate {relative_path} on sys.path")
 
 
 def save_qlip_config(

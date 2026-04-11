@@ -1,0 +1,104 @@
+run:
+  name: mlx_sparse_llama3_1_8b_spinquant_sparsegpt_1_4_w4a8
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_1_8b_bf16
+
+  - step: transform
+    name: transform_spinquant
+    use: spinquant_weight_baked_had
+
+  - step: sparsify
+    name: sparsegpt_1_4
+    use: sparsegpt_1_4
+
+  - step: quantize
+    name: ptq_w4a8
+    use: spinquant_ptq_w4a8
+
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
+
+load:
+  llama3_1_8b_bf16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Meta-Llama-3.1-8B
+    dtype: bfloat16
+    device: cuda
+
+transform:
+  spinquant_weight_baked_had:
+    method: spinquant
+    fuse_norms: true
+    residual_mode: weights
+    online_hadamard: true
+    apply_r4: true
+    rotations:
+      r1:
+        mode: hadamard
+      r2:
+        enabled: true
+        mode: hadamard
+
+sparsify:
+  sparsegpt_1_4:
+    method: sparsegpt
+    pruning_type: semi-structured
+    n: 1
+    m: 4
+    exclude_lm_head: true
+    calibration_iterations: 128
+    block_size: 128
+    damp_percent: 0.01
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 128
+      seq_len: 2048
+      sample_mode: joined_random_windows
+
+quantize:
+  spinquant_ptq_w4a8:
+    backend: spinquant
+    method: ptq
+    exclude_lm_head: true
+    weight_clip: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity: per-channel
+    activations:
+      type: int
+      n_bit: 8
+      symmetric: false
+      granularity: per-token
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true

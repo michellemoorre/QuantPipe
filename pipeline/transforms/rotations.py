@@ -71,36 +71,35 @@ def _had20() -> torch.Tensor:
 
 
 def _had28() -> torch.Tensor:
-    # 28×28 Hadamard — Paley-type
     rows = [
-        [+1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],
-        [+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1,-1,-1],
-        [+1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1,-1],
-        [+1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1,+1],
-        [+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,+1,-1],
-        [+1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1,-1],
-        [+1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1,+1],
-        [+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1,-1],
-        [+1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1,-1],
-        [+1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1,+1],
-        [+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,+1,-1],
-        [+1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1,-1],
-        [+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,+1,+1],
-        [+1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,-1,-1],
-        [+1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1,+1],
-        [+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1,-1],
-        [+1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1,-1],
-        [+1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1,-1],
-        [+1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1,+1],
-        [+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1,-1],
-        [+1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1,+1],
-        [+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1,-1],
-        [+1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1,-1],
-        [+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,+1,-1],
-        [+1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1,-1],
-        [+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1,+1],
-        [+1,+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,+1,-1],
-        [+1,+1,+1,-1,+1,-1,+1,-1,+1,-1,-1,-1,+1,-1,-1,+1,-1,+1,-1,-1,+1,-1,-1,+1,-1,-1,+1,-1],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1],
+        [1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1],
+        [1, -1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1],
+        [1, 1, -1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1],
+        [1, 1, 1, -1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1],
+        [1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1],
+        [1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, -1, -1, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1],
+        [1, -1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, -1, 1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1],
+        [1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1],
+        [1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1],
+        [1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1],
+        [1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1],
+        [1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1],
+        [-1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        [1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, -1],
+        [1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, -1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1],
+        [1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1],
+        [1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, -1],
+        [1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1],
+        [1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1],
+        [1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1],
+        [1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1],
+        [1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1],
+        [1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1, -1],
+        [1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1],
+        [1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, -1, -1, -1],
+        [1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, -1, -1],
     ]
     return torch.tensor(rows, dtype=torch.float32)
 
@@ -365,6 +364,21 @@ def rotate_head(model: nn.Module, R1: torch.Tensor) -> None:
     W.weight.data = torch.matmul(W_, R1).to(dtype=dtype)
 
 
+def ensure_detached_lm_head(model: nn.Module) -> bool:
+    if not getattr(model.config, "tie_word_embeddings", False):
+        return False
+    if not hasattr(model, "lm_head"):
+        return False
+
+    input_embeddings = model.get_input_embeddings()
+    if input_embeddings is None or getattr(input_embeddings, "weight", None) is None:
+        return False
+
+    model.lm_head.weight = nn.Parameter(input_embeddings.weight.detach().clone())
+    model.config.tie_word_embeddings = False
+    return True
+
+
 class RotationHooksManager:
     """Owns forward hooks that rotate residual-stream basis at runtime."""
 
@@ -417,7 +431,7 @@ def apply_residual_rotation(
     model: nn.Module,
     R1: torch.Tensor,
     residual_mode: ResidualRotationMode,
-) -> bool:
+) -> dict[str, bool]:
     """Apply residual-stream R1 using either rotated weights or runtime hooks.
 
     `weights` matches the original SpinQuant eval/PTQ flow, where embedding and
@@ -425,12 +439,13 @@ def apply_residual_rotation(
     train/QAT flow, where activations are rotated at runtime instead.
     """
     if residual_mode == "weights":
+        detached_lm_head = ensure_detached_lm_head(model)
         rotate_embeddings(model, R1)
         rotate_head(model, R1)
-        return False
+        return {"runtime_hooks": False, "detached_lm_head": detached_lm_head}
     if residual_mode == "runtime_hooks":
         register_residual_rotation_hooks(model, R1)
-        return True
+        return {"runtime_hooks": True, "detached_lm_head": False}
     raise ValueError(f"Unsupported residual rotation mode: {residual_mode!r}")
 
 
@@ -710,7 +725,7 @@ def apply_r1_rotation(
     num_heads = config.num_attention_heads
     head_dim = config.hidden_size // num_heads
 
-    runtime_r1_hooks = apply_residual_rotation(model, R1, residual_mode)
+    residual_rotation = apply_residual_rotation(model, R1, residual_mode)
 
     layers = list(model.model.layers)
     if apply_r2 and r2_rotations is None:
@@ -739,7 +754,8 @@ def apply_r1_rotation(
         "apply_r2": apply_r2,
         "apply_r4": apply_r4,
         "residual_mode": residual_mode,
-        "runtime_r1_hooks": runtime_r1_hooks,
+        "runtime_r1_hooks": residual_rotation["runtime_hooks"],
+        "detached_lm_head": residual_rotation["detached_lm_head"],
     }
 
 
@@ -792,3 +808,125 @@ def register_down_proj_hadamard_hooks(model: nn.Module) -> HadamardHookManager:
 def register_online_hadamard(model: nn.Module) -> HadamardHookManager:
     """Backward-compatible alias for down_proj Hadamard hooks."""
     return register_down_proj_hadamard_hooks(model)
+
+
+def materialize_spinquant(
+    model: nn.Module,
+    *,
+    rotations: dict[str, typing.Any] | None = None,
+    apply_r4: bool | None = None,
+) -> dict[str, typing.Any]:
+    """Bake active SpinQuant runtime state into plain model weights.
+
+    Supports both:
+    - inference/runtime-hook SpinQuant (`_spinquant_residual_rotation_hooks`)
+    - train-time parametrized SpinQuant (`_spinquant_trainable_r1_hooks`, `_sq_R1`, `_sq_R2_*`)
+    """
+    train_runtime_hooks = getattr(model, "_spinquant_trainable_r1_hooks", None)
+    residual_runtime_hooks = getattr(model, "_spinquant_residual_rotation_hooks", None)
+    hadamard_hooks = getattr(model, "_spinquant_down_proj_hadamard_hooks", None)
+
+    if rotations is None:
+        rotations = {}
+
+    if hasattr(model, "_sq_R1"):
+        r1 = model._sq_R1.detach().to(torch.float64)
+        r2_tensors = [
+            getattr(model, name).detach().to(torch.float64)
+            for name in _spinquant_r2_parameter_names(model)
+        ]
+    else:
+        raw_r1 = rotations.get("R1")
+        r1 = raw_r1.detach().to(torch.float64) if raw_r1 is not None else None
+        raw_r2 = rotations.get("R2") or []
+        r2_tensors = [tensor.detach().to(torch.float64) for tensor in raw_r2]
+
+    if apply_r4 is None:
+        apply_r4 = hadamard_hooks is not None
+
+    residual_baked = False
+    if r1 is not None and (train_runtime_hooks is not None or residual_runtime_hooks is not None):
+        detached_lm_head = ensure_detached_lm_head(model)
+        rotate_embeddings(model, r1)
+        rotate_head(model, r1)
+        residual_baked = True
+    else:
+        detached_lm_head = False
+
+    parametrized_modules = 0
+    for layer in model.model.layers:
+        for module in (
+            layer.self_attn.q_proj,
+            layer.self_attn.k_proj,
+            layer.self_attn.v_proj,
+            layer.self_attn.o_proj,
+            layer.mlp.gate_proj,
+            layer.mlp.up_proj,
+            layer.mlp.down_proj,
+        ):
+            if parametrize.is_parametrized(module, "weight"):
+                parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
+                parametrized_modules += 1
+
+    train_runtime_removed = _remove_spinquant_manager(model, "_spinquant_trainable_r1_hooks")
+    residual_runtime_removed = _remove_spinquant_manager(model, "_spinquant_residual_rotation_hooks")
+
+    hadamard_unbaked = False
+    if apply_r4:
+        _remove_spinquant_manager(model, "_spinquant_down_proj_hadamard_hooks")
+        for layer in model.model.layers:
+            apply_hadamard_to_linear(layer.mlp.down_proj, had_dim=-1, output=False)
+        hadamard_unbaked = True
+
+    removed_parameter_names = _drop_spinquant_parameters(model)
+
+    return {
+        "materialized": bool(
+            residual_baked
+            or parametrized_modules
+            or train_runtime_removed
+            or residual_runtime_removed
+            or hadamard_unbaked
+            or removed_parameter_names
+        ),
+        "residual_baked": residual_baked,
+        "detached_lm_head": detached_lm_head,
+        "parametrized_modules_removed": parametrized_modules,
+        "train_runtime_removed": train_runtime_removed,
+        "residual_runtime_removed": residual_runtime_removed,
+        "hadamard_unbaked": hadamard_unbaked,
+        "removed_parameter_names": removed_parameter_names,
+        "r2_count": len(r2_tensors),
+    }
+
+
+def _remove_spinquant_manager(model: nn.Module, attr_name: str) -> bool:
+    manager = getattr(model, attr_name, None)
+    if manager is None:
+        return False
+    remove = getattr(manager, "remove", None)
+    if callable(remove):
+        remove()
+    setattr(model, attr_name, None)
+    return True
+
+
+def _spinquant_r2_parameter_names(model: nn.Module) -> list[str]:
+    names = [
+        name
+        for name in model._parameters.keys()
+        if name.startswith("_sq_R2_")
+    ]
+    return sorted(names, key=lambda item: int(item.rsplit("_", 1)[1]))
+
+
+def _drop_spinquant_parameters(model: nn.Module) -> list[str]:
+    removed: list[str] = []
+    for name in ["_sq_R1", *_spinquant_r2_parameter_names(model)]:
+        if name in model._parameters:
+            del model._parameters[name]
+            removed.append(name)
+        elif hasattr(model, name):
+            delattr(model, name)
+            removed.append(name)
+    return removed
