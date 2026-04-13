@@ -1,11 +1,11 @@
-"""SparseGPT 2:4 + PTQ W4 (group=64) on Meta-Llama-3.1-8B + PIQA benchmark.
+"""SparseGPT 2:4 on Meta-Llama-3.1-8B + HellaSwag/MMLU.
 
 1. Prune model with SparseGPT 2:4 semi-structured
-2. Quantize pruned model with simple PTQ (RTN) to int4 weight-only, group size 64
-3. Evaluate on PIQA
+2. Evaluate on HellaSwag and MMLU
 """
 
 import os, sys, time, random, gc
+import json
 import torch
 import torch.nn as nn
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -24,16 +24,10 @@ SPARSE_CAL_ITERS = 256
 SPARSE_BLOCKSIZE = 64
 SPARSE_PERCDAMP = 0.1
 
-# PTQ hyperparams
-PTQ_BITS = 4
-PTQ_GROUP_SIZE = 64
-
 sys.path.insert(0, "/home/ubuntu/sparse_llm/Qlip.Algorithms")
 sys.path.insert(0, "/home/ubuntu/sparse_llm/Qlip.Pytorch")
 
 from qlip_algorithms.pruning.sparsegpt import SparseGPT
-from qlip_algorithms.quantization.post_training_quantization import PostTrainingQuantization
-from qlip.quantization import QuantScheme, QuantGranularity
 from lm_eval import tasks, evaluator
 from lm_eval.models.huggingface import HFLM
 
@@ -64,15 +58,17 @@ def get_cal_loader(tokenizer, n_samples, batch_size=4):
     return torch.utils.data.DataLoader(cal_dataset, batch_size=batch_size, shuffle=False)
 
 
-def eval_piqa(model, tokenizer, label):
-    print(f"\nEvaluating PIQA ({label})...", flush=True)
+EVAL_TASKS = ["hellaswag", "mmlu"]
+
+
+def eval_tasks(model, tokenizer, label):
+    print(f"\nEvaluating {', '.join(EVAL_TASKS)} ({label})...", flush=True)
     lm = HFLM(pretrained=model, tokenizer=tokenizer, backend="causal", device=DEVICE, dtype=DTYPE, batch_size=8)
-    result = evaluator.evaluate(lm=lm, task_dict=tasks.get_task_dict(["piqa"]))
-    acc = result["results"]["piqa"]["acc,none"]
-    acc_norm = result["results"]["piqa"].get("acc_norm,none", "N/A")
-    print(f"  [{label}] PIQA acc={acc:.4f}, acc_norm={acc_norm}", flush=True)
+    result = evaluator.evaluate(lm=lm, task_dict=tasks.get_task_dict(EVAL_TASKS))
+    metrics = {task_name: result["results"][task_name] for task_name in EVAL_TASKS}
+    print(f"  [{label}] {json.dumps(metrics, sort_keys=True)}", flush=True)
     del lm
-    return acc, acc_norm
+    return metrics
 
 
 def get_linears(model, skip_lm_head=True):
@@ -124,45 +120,16 @@ for m in get_linears(model):
     total += w.numel()
 print(f"Global sparsity: {zeros/total:.4f}", flush=True)
 
-# Eval after pruning only
-acc_sparse, acc_norm_sparse = eval_piqa(model, tokenizer, "SparseGPT 2:4 only")
-
-# ═══════════════════════════════════════════════════════════════════════
-# STEP 2: PTQ W4 quantization (group size 64) on pruned model
-# ═══════════════════════════════════════════════════════════════════════
-print(f"\n{'='*60}", flush=True)
-print(f"STEP 2: PTQ W4 quantization (group_size={PTQ_GROUP_SIZE})", flush=True)
-print(f"{'='*60}", flush=True)
-
-linears_for_quant = get_linears(model)
-print(f"Quantizing {len(linears_for_quant)} layers to int{PTQ_BITS} (group_size={PTQ_GROUP_SIZE})", flush=True)
-
-t0 = time.time()
-qm, _, _ = PostTrainingQuantization.setup_modules(
-    modules=linears_for_quant,
-    weights_scheme=QuantScheme("int", PTQ_BITS, True),
-    weights_granularity=QuantGranularity(type="block", axis=0, block_size=PTQ_GROUP_SIZE),
-    # Weight-only: use int32 passthrough for activations
-    activations_scheme=QuantScheme("int", 32, True),
-    activations_granularity="per-batch",
-    calibration_iterations=1,
-)
-quant_time = time.time() - t0
-print(f"Quantization time: {quant_time:.1f}s", flush=True)
-
-# Eval after pruning + quantization
-acc_both, acc_norm_both = eval_piqa(model, tokenizer, "SparseGPT 2:4 + PTQ W4")
+metrics_sparse = eval_tasks(model, tokenizer, "SparseGPT 2:4")
 
 # ═══════════════════════════════════════════════════════════════════════
 # RESULTS
 # ═══════════════════════════════════════════════════════════════════════
 print(f"\n{'='*60}", flush=True)
-print(f"SparseGPT 2:4 + PTQ W4 (g={PTQ_GROUP_SIZE}) — {MODEL_NAME}", flush=True)
+print(f"SparseGPT 2:4 — {MODEL_NAME}", flush=True)
 print(f"{'='*60}", flush=True)
 print(f"  Baseline (FP16):       not recomputed in this script", flush=True)
-print(f"  SparseGPT 2:4 only:    acc={acc_sparse:.4f}, acc_norm={acc_norm_sparse}", flush=True)
-print(f"  Sparse 2:4 + PTQ W4:   acc={acc_both:.4f}, acc_norm={acc_norm_both}", flush=True)
+print(f"  SparseGPT 2:4:         {json.dumps(metrics_sparse, sort_keys=True)}", flush=True)
 print(f"  Sparsity: {zeros/total:.4f}", flush=True)
 print(f"  Pruning time: {sparse_time:.1f}s", flush=True)
-print(f"  Quantization time: {quant_time:.1f}s", flush=True)
 print(f"{'='*60}", flush=True)
