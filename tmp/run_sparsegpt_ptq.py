@@ -1,4 +1,4 @@
-"""SparseGPT 2:4 + PTQ W4 (group=64) on Llama-3.1-8B-Instruct + PIQA benchmark.
+"""SparseGPT 2:4 + PTQ W4 (group=64) on Meta-Llama-3.1-8B + PIQA benchmark.
 
 1. Prune model with SparseGPT 2:4 semi-structured
 2. Quantize pruned model with simple PTQ (RTN) to int4 weight-only, group size 64
@@ -13,7 +13,7 @@ from datasets import load_dataset
 from tqdm import tqdm
 
 HF_TOKEN = os.environ["HF_TOKEN"]
-MODEL_NAME = "meta-llama/Llama-3.1-8B-Instruct"
+MODEL_NAME = "meta-llama/Meta-Llama-3.1-8B"
 HF_CACHE = os.path.expanduser("~/.cache/huggingface")
 DEVICE = torch.device("cuda")
 DTYPE = torch.bfloat16
@@ -157,9 +157,9 @@ acc_both, acc_norm_both = eval_piqa(model, tokenizer, "SparseGPT 2:4 + PTQ W4")
 # RESULTS
 # ═══════════════════════════════════════════════════════════════════════
 print(f"\n{'='*60}", flush=True)
-print(f"SparseGPT 2:4 + PTQ W4 (g={PTQ_GROUP_SIZE}) — Llama-3.1-8B-Instruct", flush=True)
+print(f"SparseGPT 2:4 + PTQ W4 (g={PTQ_GROUP_SIZE}) — {MODEL_NAME}", flush=True)
 print(f"{'='*60}", flush=True)
-print(f"  Baseline (FP16):       acc=0.8030, acc_norm=0.8134", flush=True)
+print(f"  Baseline (FP16):       not recomputed in this script", flush=True)
 print(f"  SparseGPT 2:4 only:    acc={acc_sparse:.4f}, acc_norm={acc_norm_sparse}", flush=True)
 print(f"  Sparse 2:4 + PTQ W4:   acc={acc_both:.4f}, acc_norm={acc_norm_both}", flush=True)
 print(f"  Sparsity: {zeros/total:.4f}", flush=True)
