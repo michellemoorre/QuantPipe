@@ -27,12 +27,12 @@ class _QlipBaseAutoLoader:
     _PREFIX = "qlip.base"
 
     def find_module(self, fullname: str, path: Any = None) -> Any:  # noqa: ANN401
-        if fullname == self._PREFIX or fullname.startswith(self._PREFIX + "."):
-            try:
-                # Only intercept if the real module is absent.
-                __import__(fullname)
-            except ImportError:
-                return self
+        # Claim any qlip.base.* that is not already in sys.modules.
+        # Do NOT call __import__ here — that would recurse back into this finder.
+        if fullname not in sys.modules and (
+            fullname == self._PREFIX or fullname.startswith(self._PREFIX + ".")
+        ):
+            return self
         return None
 
     def load_module(self, fullname: str) -> Any:  # noqa: ANN401
