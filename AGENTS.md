@@ -25,6 +25,8 @@ For a fresh container, assemble the environment like this:
 Use TheStage as the default and only execution path for project work.
 
 - Prefer `thestage project run` for all project execution.
+- Use `thestage connect` for inspecting container state and browsing logs under `/workspace/logs`.
+- Do not use `thestage project run` just to look at existing logs or artifacts; reserve it for full task execution and validation runs.
 - `thestage connect` is allowed for debugging an existing container or instance, but do not use direct SSH workflows as the primary operating mode.
 - Do not use `.local/sync.sh ssh`, ad hoc remote shells, or direct remote `uv run ...` as the normal workflow.
 - Keep the long-lived container state in `/workspace/logs` and `/workspace/misc`. Treat `/workspace/misc` as the source of truth for runtime state, caches, secrets, and cloned dependencies.
