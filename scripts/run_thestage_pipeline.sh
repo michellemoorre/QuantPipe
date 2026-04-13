@@ -11,8 +11,9 @@ shift
 
 REPO_ROOT="${REPO_ROOT:-}"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
-WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${WORKSPACE_ROOT}/.local/.env}"
-WORKSPACE_VENV="${WORKSPACE_VENV:-${WORKSPACE_ROOT}/.venv}"
+MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
+WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
 
 if [ -z "${REPO_ROOT}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +32,7 @@ fi
 
 export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${WORKSPACE_ROOT}/logs}"
 export WORKSPACE_VENV="${WORKSPACE_VENV}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-${WORKSPACE_ROOT}/cache/uv}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${MISC_ROOT}/cache/uv}"
 
 if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
   echo "Missing ${WORKSPACE_VENV}/bin/python"
@@ -42,10 +43,10 @@ fi
 cd "${REPO_ROOT}"
 
 mkdir -p "${TORSIONQUANT_RUNS_ROOT}"
-mkdir -p "${HF_HOME:-${WORKSPACE_ROOT}/cache/huggingface}"
-mkdir -p "${HUGGINGFACE_HUB_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/hub}"
-mkdir -p "${HF_DATASETS_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/datasets}"
-mkdir -p "${TRANSFORMERS_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/transformers}"
+mkdir -p "${HF_HOME:-${MISC_ROOT}/cache/huggingface}"
+mkdir -p "${HUGGINGFACE_HUB_CACHE:-${MISC_ROOT}/cache/huggingface/hub}"
+mkdir -p "${HF_DATASETS_CACHE:-${MISC_ROOT}/cache/huggingface/datasets}"
+mkdir -p "${TRANSFORMERS_CACHE:-${MISC_ROOT}/cache/huggingface/transformers}"
 mkdir -p "${UV_CACHE_DIR}"
 
 "${WORKSPACE_VENV}/bin/python" scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"

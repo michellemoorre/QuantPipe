@@ -4,21 +4,22 @@
 Core pipeline code lives in `pipeline/`: `runner.py` orchestrates execution, `steps/` package defines step handlers (`load.py`, `quantize.py`, `eval.py`), `activations.py` handles activation capture/dump/compare, and supporting config/context utilities sit alongside it. Entry points are in `scripts/`, especially `scripts/run_pipeline.py` and `scripts/run_stage1.sh`. YAML experiment configs live under `configs/stage1/`. Human-facing project docs live in `README.md` and `docs/`, including specs under `docs/specs/`. Agent scratch notes belong under `.agents/` and should not be committed. Runtime artifacts are written to `runs/<run_name>/` and should not be committed.
 
 ## Build, Test, and Development Commands
-Do not run project code, tests, `uv sync`, or ad hoc Python commands locally on the laptop. The execution baseline for this repository is the long-lived TheStage container with persistent state under `/workspace`. Bootstrap the container once, then reuse the existing `/workspace/.venv`, `/workspace/cache`, `/workspace/logs`, and `/workspace/qlip-algorithms` across tasks. Use local shell commands only for repository inspection and editing, not for executing the research stack.
+Do not run project code, tests, `uv sync`, or ad hoc Python commands locally on the laptop. The execution baseline for this repository is the long-lived TheStage container with persistent state under `/workspace`. Bootstrap the container once, then reuse the existing `/workspace/misc/.venv`, `/workspace/misc/cache`, `/workspace/logs`, and `/workspace/misc/qlip-algorithms` across tasks. Use local shell commands only for repository inspection and editing, not for executing the research stack.
 
 The intended TheStage flow is:
 - one-time bootstrap: `bash scripts/bootstrap_thestage_container.sh <container_id>`
 - run a pipeline config: `thestage project run -cid <container_id> -t "<title>" "bash scripts/run_thestage_pipeline.sh <config> --force"`
 - run other project commands in the container via `thestage project run`, not via local `uv run ...`
 
-`scripts/setup_thestage_container.sh` is a one-time container bootstrap. It sets up `/workspace/.local/.env`, `/root/.env`, `/root/.ssh`, `/workspace/.venv`, persistent caches, and clones `qlip-algorithms` from `develop` into `/workspace/qlip-algorithms`. Do not reintroduce per-command bootstrap wrappers or shell hacks.
+`scripts/setup_thestage_container.sh` is a one-time container bootstrap. It sets up `/workspace/misc/.local/.env`, `/root/.env`, `/root/.ssh`, `/workspace/misc/.venv`, persistent caches, and clones `qlip-algorithms` from `develop` into `/workspace/misc/qlip-algorithms`. Do not reintroduce per-command bootstrap wrappers or shell hacks.
 
 For a fresh container, assemble the environment like this:
-- mount a persistent host directory into `/workspace`
-- ensure `/workspace/.local/` exists
-- upload or copy the bootstrap inputs into `/workspace/.local/.env` and `/workspace/.local/github_id_ed25519`
+- mount a persistent host directory into `/workspace/logs`
+- mount a persistent host directory into `/workspace/misc`
+- ensure `/workspace/misc/.local/` exists
+- upload or copy the bootstrap inputs into `/workspace/misc/.local/.env` and `/workspace/misc/.local/github_id_ed25519`
 - run `bash scripts/bootstrap_thestage_container.sh <container_id>` once
-- after bootstrap, reuse the same mounted `/workspace` for all future containers so models, caches, the venv, and cloned dependencies survive container recreation
+- after bootstrap, reuse the same mounted `/workspace/logs` and `/workspace/misc` for all future containers so models, caches, the venv, and cloned dependencies survive container recreation
 
 ## Remote Workflow
 Use TheStage as the default and only execution path for project work.
@@ -26,10 +27,10 @@ Use TheStage as the default and only execution path for project work.
 - Prefer `thestage project run` for all project execution.
 - `thestage connect` is allowed for debugging an existing container or instance, but do not use direct SSH workflows as the primary operating mode.
 - Do not use `.local/sync.sh ssh`, ad hoc remote shells, or direct remote `uv run ...` as the normal workflow.
-- Keep the long-lived container state in `/workspace`. Treat `/workspace` as the source of truth for runtime state, caches, cloned dependencies, and logs.
+- Keep the long-lived container state in `/workspace/logs` and `/workspace/misc`. Treat `/workspace/misc` as the source of truth for runtime state, caches, secrets, and cloned dependencies.
 - `.local/.env` and `.local/github_id_ed25519` are bootstrap inputs for TheStage. They are uploaded into the container and normalized by the bootstrap script.
 - The bootstrap script must remain idempotent and safe to rerun, but operationally it should be treated as one-time setup for a given container.
-- The recommended persistence model is to bind-mount the entire host workspace directory into `/workspace` in the container, not just `/workspace/logs`.
+- The recommended persistence model is two mounts: host logs into `/workspace/logs` and host misc state into `/workspace/misc`.
 
 ## Coding Style & Naming Conventions
 Follow the existing Python style: 4-space indentation, type hints on public functions, `Path` for filesystem paths, and small focused helpers. Prefer `snake_case` for functions, variables, YAML keys, and step names. Keep modules flat and descriptive, matching the current layout (`context.py`, `datasets.py`, `steps.py`). There is no formatter or linter configured in `pyproject.toml`, so keep changes consistent with nearby code and avoid introducing new tooling without discussion.
@@ -44,17 +45,17 @@ Never run `git commit` manually in the local checkout for normal task flow. Use 
 Do not hardcode secrets. Use `HF_TOKEN`, `HUGGINGFACE_TOKEN`, or `HUGGING_FACE_HUB_TOKEN` for gated models. TheStage/QLIP auth is expected via `THESTAGE_AUTH_TOKEN`, sourced from `.local/.env` and installed into the container during bootstrap. Prefer updating `configs/` over embedding experiment settings in code, and document new pipeline behavior in `README.md` or `docs/` when the operator workflow changes.
 
 Do not modify container shell binaries or install shell-level hacks to auto-source env on every command. If a command needs the environment, solve it at the script or TheStage workflow level, not by patching `/bin/bash`. The persistent environment base is:
-- `/workspace/.local/.env`
-- `/workspace/.local/github_id_ed25519`
-- `/workspace/.venv`
-- `/workspace/cache`
-- `/workspace/cache/huggingface`
-- `/workspace/cache/huggingface/hub`
-- `/workspace/cache/huggingface/datasets`
-- `/workspace/cache/huggingface/transformers`
-- `/workspace/cache/uv`
+- `/workspace/misc/.local/.env`
+- `/workspace/misc/.local/github_id_ed25519`
+- `/workspace/misc/.venv`
+- `/workspace/misc/cache`
+- `/workspace/misc/cache/huggingface`
+- `/workspace/misc/cache/huggingface/hub`
+- `/workspace/misc/cache/huggingface/datasets`
+- `/workspace/misc/cache/huggingface/transformers`
+- `/workspace/misc/cache/uv`
 - `/workspace/logs`
-- `/workspace/qlip-algorithms`
+- `/workspace/misc/qlip-algorithms`
 
 ## Agent Working Files
 Keep persistent, human-reviewed documentation in `docs/`. Keep ephemeral planning, status tracking, and agent-generated scratch notes in `.agents/`. Do not create new ad hoc markdown status files in the repository root.

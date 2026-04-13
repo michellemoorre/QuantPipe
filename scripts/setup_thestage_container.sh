@@ -2,7 +2,8 @@
 set -euo pipefail
 
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
-BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-${WORKSPACE_ROOT}/.local}"
+MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
+BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-${MISC_ROOT}/.local}"
 WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${BOOTSTRAP_DIR}/.env}"
 WORKSPACE_KEY_DIR="${WORKSPACE_KEY_DIR:-${BOOTSTRAP_DIR}/github_id_ed25519}"
 WORKSPACE_KEY_PATH="${WORKSPACE_KEY_PATH:-${WORKSPACE_KEY_DIR}/github_id_ed25519}"
@@ -10,17 +11,17 @@ ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
 ROOT_SSH_DIR="${ROOT_SSH_DIR:-/root/.ssh}"
 ROOT_KEY_PATH="${ROOT_KEY_PATH:-${ROOT_SSH_DIR}/id_ed25519}"
 ROOT_SSH_CONFIG_PATH="${ROOT_SSH_CONFIG_PATH:-${ROOT_SSH_DIR}/config}"
-WORKSPACE_VENV="${WORKSPACE_VENV:-${WORKSPACE_ROOT}/.venv}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
 UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
 UV_BIN="${UV_BIN:-${UV_BIN_DIR}/uv}"
-CACHE_ROOT="${CACHE_ROOT:-${WORKSPACE_ROOT}/cache}"
+CACHE_ROOT="${CACHE_ROOT:-${MISC_ROOT}/cache}"
 DEFAULT_HF_HOME="${DEFAULT_HF_HOME:-${CACHE_ROOT}/huggingface}"
 DEFAULT_HUB_CACHE="${DEFAULT_HUB_CACHE:-${DEFAULT_HF_HOME}/hub}"
 DEFAULT_DATASETS_CACHE="${DEFAULT_DATASETS_CACHE:-${DEFAULT_HF_HOME}/datasets}"
 DEFAULT_TRANSFORMERS_CACHE="${DEFAULT_TRANSFORMERS_CACHE:-${DEFAULT_HF_HOME}/transformers}"
 DEFAULT_UV_CACHE_DIR="${DEFAULT_UV_CACHE_DIR:-${CACHE_ROOT}/uv}"
 INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
-QLIP_ALGORITHMS_DIR="${QLIP_ALGORITHMS_DIR:-${WORKSPACE_ROOT}/qlip-algorithms}"
+QLIP_ALGORITHMS_DIR="${QLIP_ALGORITHMS_DIR:-${MISC_ROOT}/qlip-algorithms}"
 QLIP_ALGORITHMS_BRANCH="${QLIP_ALGORITHMS_BRANCH:-develop}"
 QLIP_ALGORITHMS_GIT_URL="${QLIP_ALGORITHMS_GIT_URL:-ssh://git@github.com/TheStageAI/Qlip.Algorithms.git}"
 PROFILE_HOOK_PATH="${PROFILE_HOOK_PATH:-/etc/profile.d/torsionquant_workspace.sh}"
@@ -73,7 +74,9 @@ fi
 resolved_env_path="$(
   find_first_existing_path \
     "${WORKSPACE_ENV_PATH}" \
-    "${BOOTSTRAP_DIR}/.env.local" || true
+    "${BOOTSTRAP_DIR}/.env.local" \
+    "${WORKSPACE_ROOT}/.local/.env" \
+    "${WORKSPACE_ROOT}/.local/.env.local" || true
 )"
 
 resolved_key_path="$(
@@ -82,6 +85,10 @@ resolved_key_path="$(
     "${BOOTSTRAP_DIR}/github_id_ed25519" \
     "${BOOTSTRAP_DIR}/id_ed25519" \
     "${BOOTSTRAP_DIR}/id_ed25519/id_ed25519" \
+    "${WORKSPACE_ROOT}/.local/github_id_ed25519" \
+    "${WORKSPACE_ROOT}/.local/github_id_ed25519/github_id_ed25519" \
+    "${WORKSPACE_ROOT}/.local/id_ed25519" \
+    "${WORKSPACE_ROOT}/.local/id_ed25519/id_ed25519" \
     "${WORKSPACE_ROOT}/bootstrap/github_id_ed25519" \
     "${WORKSPACE_ROOT}/github_id_ed25519/github_id_ed25519" || true
 )"
@@ -193,7 +200,7 @@ if [ -z "${REPO_ROOT}" ]; then
   REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 fi
 
-mkdir -p "${WORKSPACE_ROOT}"
+mkdir -p "${WORKSPACE_ROOT}" "${MISC_ROOT}"
 if [ -d "${QLIP_ALGORITHMS_DIR}/.git" ]; then
   git -C "${QLIP_ALGORITHMS_DIR}" fetch origin "${QLIP_ALGORITHMS_BRANCH}"
   git -C "${QLIP_ALGORITHMS_DIR}" checkout "${QLIP_ALGORITHMS_BRANCH}"
@@ -216,6 +223,7 @@ fi
 
 echo "Bootstrap complete."
 echo "workspace root: ${WORKSPACE_ROOT}"
+echo "misc root: ${MISC_ROOT}"
 echo "repo root: ${REPO_ROOT}"
 echo "env file: ${WORKSPACE_ENV_PATH}"
 echo "root env mirror: ${ROOT_ENV_PATH}"

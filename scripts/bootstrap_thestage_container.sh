@@ -25,7 +25,7 @@ if [ ! -f "${LOCAL_KEY_PATH}" ]; then
   exit 1
 fi
 
-thestage container upload "${LOCAL_ENV_PATH}" "${CONTAINER_ID}:/workspace/.local/.env"
-thestage container upload "${LOCAL_KEY_PATH}" "${CONTAINER_ID}:/workspace/.local/github_id_ed25519"
+thestage container upload "${LOCAL_ENV_PATH}" "${CONTAINER_ID}:/workspace/misc/.local/.env"
+thestage container upload "${LOCAL_KEY_PATH}" "${CONTAINER_ID}:/workspace/misc/.local/github_id_ed25519"
 
 thestage project run -cid "${CONTAINER_ID}" -t "${TITLE}" "bash scripts/setup_thestage_container.sh"

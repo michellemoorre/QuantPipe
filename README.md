@@ -217,15 +217,15 @@ The clean-container flow is:
 3. launch configs with plain `thestage project run`
 
 Persistent caches are kept under:
-- `/workspace/cache/huggingface`
-- `/workspace/cache/uv`
+- `/workspace/misc/cache/huggingface`
+- `/workspace/misc/cache/uv`
 
 Run logs and artifacts are kept under:
 - `/workspace/logs`
 
 Bootstrap files live under:
-- `/workspace/.local/.env`
-- `/workspace/.local/github_id_ed25519/`
+- `/workspace/misc/.local/.env`
+- `/workspace/misc/.local/github_id_ed25519/`
 
 Bootstrap command:
 
@@ -243,26 +243,26 @@ thestage project run \
 ```
 
 The bootstrap script:
-- normalizes `.env` and GitHub SSH key into `/workspace/.local`
+- normalizes `.env` and GitHub SSH key into `/workspace/misc/.local`
 - mirrors the env file into `/root/.env` and configures `/root/.ssh`
 - installs `uv` if missing
-- creates `/workspace/.venv`
-- runs `uv sync` once against the project checkout, targeting `/workspace/.venv`
-- clones or updates `qlip-algorithms` from `develop` into `/workspace/qlip-algorithms`
+- creates `/workspace/misc/.venv`
+- runs `uv sync` once against the project checkout, targeting `/workspace/misc/.venv`
+- clones or updates `qlip-algorithms` from `develop` into `/workspace/misc/qlip-algorithms`
 - creates `/workspace/logs`
-- configures persistent cache directories under `/workspace/cache`
+- configures persistent cache directories under `/workspace/misc/cache`
 
-The pipeline runner assumes bootstrap has already been done. If `/workspace/.venv`
+The pipeline runner assumes bootstrap has already been done. If `/workspace/misc/.venv`
 is missing, it exits and tells you to run bootstrap first instead of reinstalling
 dependencies on every task.
 
 ### Persistent Cache Defaults
 
 If not already defined, bootstrap sets:
-- `HF_HOME=/workspace/cache/huggingface`
-- `HUGGINGFACE_HUB_CACHE=/workspace/cache/huggingface/hub`
-- `HF_DATASETS_CACHE=/workspace/cache/huggingface/datasets`
-- `TRANSFORMERS_CACHE=/workspace/cache/huggingface/transformers`
+- `HF_HOME=/workspace/misc/cache/huggingface`
+- `HUGGINGFACE_HUB_CACHE=/workspace/misc/cache/huggingface/hub`
+- `HF_DATASETS_CACHE=/workspace/misc/cache/huggingface/datasets`
+- `TRANSFORMERS_CACHE=/workspace/misc/cache/huggingface/transformers`
 - `TORSIONQUANT_RUNS_ROOT=/workspace/logs`
 
 This avoids repeated model and dataset downloads across tasks.
