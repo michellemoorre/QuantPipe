@@ -1,7 +1,9 @@
 /.thestage/
+/.thestage-home/
 /.agents/
 /.local/
 /runs/
+/library/logs/
 /.cache/
 /.venv/
 /uv.lock
