@@ -54,48 +54,57 @@ class _QlipBaseAutoLoader:
         return mod
 
 
-def ensure_qlip_pruning_compat() -> None:
-    """Backfill lightweight pruning APIs expected by newer qlip_algorithms builds.
+def _ensure_stub_module(module_name: str, class_names: list[str]) -> types.ModuleType:
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    mod = types.ModuleType(module_name)
+    mod.__package__ = module_name.rsplit(".", 1)[0] if "." in module_name else module_name
+    for class_name in class_names:
+        setattr(mod, class_name, type(class_name, (), {}))
+    sys.modules[module_name] = mod
+    return mod
 
-    The latest pruning algorithms on the Qlip.Algorithms `develop` branch import
-    submodules under `qlip.base.*` (e.g. `qlip.base.algorithm`, `qlip.base.calibration`)
-    that qlip-core 0.2.2 does not expose. A meta-path auto-loader stubs them out so
-    the algorithms are importable without changing their runtime logic. A second shim
-    covers `qlip.pruning.base_algorithm` used by older builds.
-    """
+
+def ensure_qlip_pruning_compat() -> None:
+    """Backfill lightweight pruning APIs expected by qlip_algorithms@develop."""
     try:
-        import qlip  # noqa: F401
+        import qlip
     except ImportError:
         return
+
+    base_module = _ensure_stub_module("qlip.base", [])
+    setattr(qlip, "base", base_module)
+    algorithm_module = _ensure_stub_module("qlip.base.algorithm", ["BaseAlgorithm"])
+    calibration_module = _ensure_stub_module(
+        "qlip.base.calibration",
+        ["CalibrationStrategy", "ParallelCalibration", "SequentialCalibration"],
+    )
+    observers_module = _ensure_stub_module("qlip.base.observers", ["BaseObserver"])
+    setattr(base_module, "algorithm", algorithm_module)
+    setattr(base_module, "calibration", calibration_module)
+    setattr(base_module, "observers", observers_module)
 
     # Install the auto-loader once for all qlip.base.* submodules.
     if not any(isinstance(f, _QlipBaseAutoLoader) for f in sys.meta_path):
         sys.meta_path.append(_QlipBaseAutoLoader())
 
-    # Shim: qlip.pruning.base_algorithm.PruningAlgorithm (required by older builds)
-    if "qlip.pruning.base_algorithm" not in sys.modules:
-        try:
-            import qlip.pruning  # noqa: F401
-        except ImportError:
-            return
+    try:
+        import qlip.pruning as qlip_pruning
+    except ImportError:
+        return
 
-        shim = types.ModuleType("qlip.pruning.base_algorithm")
+    pruning_base_module = _ensure_stub_module("qlip.pruning.base_algorithm", ["PruningAlgorithm"])
+    setattr(qlip_pruning, "base_algorithm", pruning_base_module)
 
-        class PruningAlgorithm:
-            pass
+    try:
+        from qlip.pruning.manager import PruningManager
+    except ImportError:
+        return
 
-        shim.PruningAlgorithm = PruningAlgorithm
-        sys.modules["qlip.pruning.base_algorithm"] = shim
-
-        try:
-            from qlip.pruning.manager import PruningManager
-        except ImportError:
-            return
-
-        if not hasattr(PruningManager, "calibration_strategy"):
-            PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
-                lambda self: getattr(self, "_calibration_state", None)
-            )
+    if not hasattr(PruningManager, "calibration_strategy"):
+        PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
+            lambda self: getattr(self, "_calibration_state", None)
+        )
 
 
 def resolve_sparse_module_selection(

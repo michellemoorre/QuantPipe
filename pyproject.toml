@@ -12,7 +12,7 @@ dependencies = [
     "numpy<2",
     "protobuf>=6.33.6",
     "pyyaml>=6.0.3",
-    "qlip-core[nvidia]==0.2.2",
+    "qlip-core[nvidia]==0.2.*",
     "qlip-algorithms>=0.1.2",
     "safetensors>=0.7.0",
     "sentencepiece>=0.2.1",
