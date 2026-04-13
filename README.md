@@ -30,6 +30,7 @@ Current focus areas:
 - `pipeline/`: runner, step entrypoints, transforms, sparsity, quantization, evaluation
 - `scripts/run_pipeline.py`: generic local entrypoint
 - `scripts/setup_thestage_container.sh`: clean-container bootstrap for TheStage
+- `scripts/bootstrap_thestage_container.sh`: one-time TheStage bootstrap helper
 - `scripts/run_thestage_pipeline.sh`: short TheStage launcher
 - `scripts/legacy/`: older convenience wrappers and migration helpers
 - `docs/specs/`: design specs and historical refactor notes
@@ -213,7 +214,7 @@ uv run python scripts/run_pipeline.py \
 The clean-container flow is:
 1. upload `.env` and SSH key into the container workspace
 2. run the bootstrap script once
-3. launch configs through the short wrapper
+3. launch configs with plain `thestage project run`
 
 Persistent caches are kept under:
 - `/workspace/cache/huggingface`
@@ -222,20 +223,14 @@ Persistent caches are kept under:
 Run logs and artifacts are kept under:
 - `/workspace/logs`
 
-Bootstrap files can be mounted or copied into any of these locations:
+Bootstrap files live under:
 - `/workspace/.local/.env`
-- `/workspace/.local/github_id_ed25519`
-- `/workspace/bootstrap/.env`
-- `/workspace/bootstrap/github_id_ed25519`
-- `/workspace/github_id_ed25519/github_id_ed25519`
+- `/workspace/.local/github_id_ed25519/`
 
 Bootstrap command:
 
 ```bash
-thestage project run \
-  --container-id <container_id> \
-  --title "Container bootstrap" \
-  "bash scripts/setup_thestage_container.sh"
+bash scripts/bootstrap_thestage_container.sh <container_id>
 ```
 
 Run a config:
@@ -248,12 +243,18 @@ thestage project run \
 ```
 
 The bootstrap script:
-- provisions `/root/.env` and GitHub SSH key
+- normalizes `.env` and GitHub SSH key into `/workspace/.local`
+- mirrors the env file into `/root/.env` and configures `/root/.ssh`
 - installs `uv` if missing
 - creates `/workspace/.venv`
-- runs `uv sync`
+- runs `uv sync` once against the project checkout, targeting `/workspace/.venv`
+- clones or updates `qlip-algorithms` from `develop` into `/workspace/qlip-algorithms`
 - creates `/workspace/logs`
 - configures persistent cache directories under `/workspace/cache`
+
+The pipeline runner assumes bootstrap has already been done. If `/workspace/.venv`
+is missing, it exits and tells you to run bootstrap first instead of reinstalling
+dependencies on every task.
 
 ### Persistent Cache Defaults
 

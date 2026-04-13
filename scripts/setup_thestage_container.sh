@@ -1,23 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
+BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-${WORKSPACE_ROOT}/.local}"
+WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${BOOTSTRAP_DIR}/.env}"
+WORKSPACE_KEY_DIR="${WORKSPACE_KEY_DIR:-${BOOTSTRAP_DIR}/github_id_ed25519}"
+WORKSPACE_KEY_PATH="${WORKSPACE_KEY_PATH:-${WORKSPACE_KEY_DIR}/github_id_ed25519}"
 ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
-RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
-BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/workspace/.local}"
-BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
-BOOTSTRAP_KEY_PATH="${BOOTSTRAP_KEY_PATH:-}"
-INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
-WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
+ROOT_SSH_DIR="${ROOT_SSH_DIR:-/root/.ssh}"
+ROOT_KEY_PATH="${ROOT_KEY_PATH:-${ROOT_SSH_DIR}/id_ed25519}"
+ROOT_SSH_CONFIG_PATH="${ROOT_SSH_CONFIG_PATH:-${ROOT_SSH_DIR}/config}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${WORKSPACE_ROOT}/.venv}"
 UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
 UV_BIN="${UV_BIN:-${UV_BIN_DIR}/uv}"
-CACHE_ROOT="${CACHE_ROOT:-/workspace/cache}"
+CACHE_ROOT="${CACHE_ROOT:-${WORKSPACE_ROOT}/cache}"
 DEFAULT_HF_HOME="${DEFAULT_HF_HOME:-${CACHE_ROOT}/huggingface}"
 DEFAULT_HUB_CACHE="${DEFAULT_HUB_CACHE:-${DEFAULT_HF_HOME}/hub}"
 DEFAULT_DATASETS_CACHE="${DEFAULT_DATASETS_CACHE:-${DEFAULT_HF_HOME}/datasets}"
 DEFAULT_TRANSFORMERS_CACHE="${DEFAULT_TRANSFORMERS_CACHE:-${DEFAULT_HF_HOME}/transformers}"
 DEFAULT_UV_CACHE_DIR="${DEFAULT_UV_CACHE_DIR:-${CACHE_ROOT}/uv}"
+INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
+QLIP_ALGORITHMS_DIR="${QLIP_ALGORITHMS_DIR:-${WORKSPACE_ROOT}/qlip-algorithms}"
+QLIP_ALGORITHMS_BRANCH="${QLIP_ALGORITHMS_BRANCH:-develop}"
+QLIP_ALGORITHMS_GIT_URL="${QLIP_ALGORITHMS_GIT_URL:-ssh://git@github.com/TheStageAI/Qlip.Algorithms.git}"
+PROFILE_HOOK_PATH="${PROFILE_HOOK_PATH:-/etc/profile.d/torsionquant_workspace.sh}"
+REPO_ROOT="${REPO_ROOT:-}"
 
 find_first_existing_path() {
+  local candidate
   for candidate in "$@"; do
     if [ -n "${candidate}" ] && [ -f "${candidate}" ]; then
       printf '%s\n' "${candidate}"
@@ -28,128 +38,190 @@ find_first_existing_path() {
 }
 
 append_export_if_missing() {
-  local var_name="$1"
-  local default_value="$2"
+  local env_path="$1"
+  local var_name="$2"
+  local default_value="$3"
+
   if [ -z "${!var_name:-}" ]; then
     export "${var_name}=${default_value}"
-    if ! grep -q "^export ${var_name}=" "${ROOT_ENV_PATH}" 2>/dev/null; then
-      printf 'export %s=%q\n' "${var_name}" "${default_value}" >> "${ROOT_ENV_PATH}"
-    fi
+  fi
+
+  if ! grep -Eq "^export ${var_name}=" "${env_path}" 2>/dev/null; then
+    printf 'export %s=%q\n' "${var_name}" "${!var_name}" >> "${env_path}"
   fi
 }
 
-mkdir -p /root/.ssh
-touch /root/.ssh/known_hosts
-chmod 600 /root/.ssh/known_hosts
+ensure_source_line() {
+  local target_path="$1"
+  local source_line="$2"
+
+  touch "${target_path}"
+  if ! grep -Fqx "${source_line}" "${target_path}" 2>/dev/null; then
+    printf '%s\n' "${source_line}" >> "${target_path}"
+  fi
+}
+
+mkdir -p "${BOOTSTRAP_DIR}" "${ROOT_SSH_DIR}"
+touch "${ROOT_SSH_DIR}/known_hosts"
+chmod 700 "${ROOT_SSH_DIR}"
+chmod 600 "${ROOT_SSH_DIR}/known_hosts"
 
 if ! ssh-keygen -F github.com >/dev/null 2>&1; then
-  ssh-keyscan github.com >> /root/.ssh/known_hosts
+  ssh-keyscan github.com >> "${ROOT_SSH_DIR}/known_hosts"
 fi
 
-resolved_env_path="${BOOTSTRAP_ENV_PATH}"
+resolved_env_path="$(
+  find_first_existing_path \
+    "${WORKSPACE_ENV_PATH}" \
+    "${BOOTSTRAP_DIR}/.env.local" || true
+)"
+
+resolved_key_path="$(
+  find_first_existing_path \
+    "${WORKSPACE_KEY_PATH}" \
+    "${BOOTSTRAP_DIR}/github_id_ed25519" \
+    "${BOOTSTRAP_DIR}/id_ed25519" \
+    "${BOOTSTRAP_DIR}/id_ed25519/id_ed25519" \
+    "${WORKSPACE_ROOT}/bootstrap/github_id_ed25519" \
+    "${WORKSPACE_ROOT}/github_id_ed25519/github_id_ed25519" || true
+)"
+
 if [ -z "${resolved_env_path}" ]; then
-  resolved_env_path="$(
-    find_first_existing_path \
-      "${BOOTSTRAP_DIR}/.env" \
-      "${BOOTSTRAP_DIR}/.env.local" || true
-  )"
+  touch "${WORKSPACE_ENV_PATH}"
+  chmod 600 "${WORKSPACE_ENV_PATH}"
+  resolved_env_path="${WORKSPACE_ENV_PATH}"
+elif [ "${resolved_env_path}" != "${WORKSPACE_ENV_PATH}" ]; then
+  cp "${resolved_env_path}" "${WORKSPACE_ENV_PATH}"
+  chmod 600 "${WORKSPACE_ENV_PATH}"
+  resolved_env_path="${WORKSPACE_ENV_PATH}"
+else
+  chmod 600 "${WORKSPACE_ENV_PATH}"
 fi
 
-resolved_key_path="${BOOTSTRAP_KEY_PATH}"
-if [ -z "${resolved_key_path}" ]; then
-  resolved_key_path="$(
-    find_first_existing_path \
-      "${BOOTSTRAP_DIR}/id_ed25519" || true
-  )"
+if [ -n "${resolved_key_path}" ] && [ "${resolved_key_path}" != "${WORKSPACE_KEY_PATH}" ]; then
+  mkdir -p "$(dirname "${WORKSPACE_KEY_PATH}")"
+  cp "${resolved_key_path}" "${WORKSPACE_KEY_PATH}"
+  chmod 600 "${WORKSPACE_KEY_PATH}"
+  resolved_key_path="${WORKSPACE_KEY_PATH}"
+elif [ -n "${resolved_key_path}" ]; then
+  WORKSPACE_KEY_PATH="${resolved_key_path}"
+  chmod 600 "${WORKSPACE_KEY_PATH}"
 fi
 
-if [ -n "${resolved_env_path}" ] && [ -f "${resolved_env_path}" ]; then
-  cp "${resolved_env_path}" "${ROOT_ENV_PATH}"
-  chmod 600 "${ROOT_ENV_PATH}"
-fi
-
-if [ -n "${resolved_key_path}" ] && [ -f "${resolved_key_path}" ]; then
-  cp "${resolved_key_path}" /root/.ssh/id_ed25519
-  chmod 600 /root/.ssh/id_ed25519
-fi
-
-if [ -f /root/.ssh/id_ed25519 ]; then
-  cat > /root/.ssh/config <<'EOF'
-Host github.com
-  HostName github.com
-  User git
-  IdentityFile /root/.ssh/id_ed25519
-  IdentitiesOnly yes
-  StrictHostKeyChecking yes
-EOF
-  chmod 600 /root/.ssh/config
-  export GIT_SSH_COMMAND="ssh -F /root/.ssh/config"
-fi
-
-if [ ! -f "${ROOT_ENV_PATH}" ]; then
-  touch "${ROOT_ENV_PATH}"
-  chmod 600 "${ROOT_ENV_PATH}"
-  for var_name in \
-    HF_TOKEN \
-    HF_TOKEN_FALLBACK_1 \
-    HF_TOKEN_FALLBACK_2 \
-    HUGGINGFACE_TOKEN \
-    HUGGING_FACE_HUB_TOKEN \
-    THESTAGE_AUTH_TOKEN \
-    TORSIONQUANT_RUNS_ROOT
-  do
-    value="${!var_name:-}"
-    if [ -n "${value}" ]; then
-      printf 'export %s=%q\n' "${var_name}" "${value}" >> "${ROOT_ENV_PATH}"
-    fi
-  done
-fi
-
-if [ -f "${ROOT_ENV_PATH}" ]; then
+if [ -f "${WORKSPACE_ENV_PATH}" ]; then
   set -a
   # shellcheck disable=SC1090
-  source "${ROOT_ENV_PATH}"
+  source "${WORKSPACE_ENV_PATH}"
   set +a
 fi
 
-append_export_if_missing TORSIONQUANT_RUNS_ROOT "${RUNS_ROOT}"
-append_export_if_missing HF_HOME "${DEFAULT_HF_HOME}"
-append_export_if_missing HUGGINGFACE_HUB_CACHE "${DEFAULT_HUB_CACHE}"
-append_export_if_missing HF_DATASETS_CACHE "${DEFAULT_DATASETS_CACHE}"
-append_export_if_missing TRANSFORMERS_CACHE "${DEFAULT_TRANSFORMERS_CACHE}"
-append_export_if_missing UV_CACHE_DIR "${DEFAULT_UV_CACHE_DIR}"
+for var_name in \
+  HF_TOKEN \
+  HF_TOKEN_FALLBACK_1 \
+  HF_TOKEN_FALLBACK_2 \
+  HUGGINGFACE_TOKEN \
+  HUGGING_FACE_HUB_TOKEN \
+  THESTAGE_AUTH_TOKEN
+do
+  value="${!var_name:-}"
+  if [ -n "${value}" ] && ! grep -Eq "^${var_name}=|^export ${var_name}=" "${WORKSPACE_ENV_PATH}" 2>/dev/null; then
+    printf 'export %s=%q\n' "${var_name}" "${value}" >> "${WORKSPACE_ENV_PATH}"
+  fi
+done
 
-RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${RUNS_ROOT}}"
-mkdir -p "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${HF_DATASETS_CACHE}" "${TRANSFORMERS_CACHE}" "${UV_CACHE_DIR}"
-mkdir -p "${RUNS_ROOT}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" TORSIONQUANT_RUNS_ROOT "${WORKSPACE_ROOT}/logs"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" HF_HOME "${DEFAULT_HF_HOME}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" HUGGINGFACE_HUB_CACHE "${DEFAULT_HUB_CACHE}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" HF_DATASETS_CACHE "${DEFAULT_DATASETS_CACHE}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" TRANSFORMERS_CACHE "${DEFAULT_TRANSFORMERS_CACHE}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" UV_CACHE_DIR "${DEFAULT_UV_CACHE_DIR}"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" UV_PROJECT_ENVIRONMENT "${WORKSPACE_VENV}"
+
+cp "${WORKSPACE_ENV_PATH}" "${ROOT_ENV_PATH}"
+chmod 600 "${ROOT_ENV_PATH}"
+
+if [ -f "${WORKSPACE_KEY_PATH}" ]; then
+  cp "${WORKSPACE_KEY_PATH}" "${ROOT_KEY_PATH}"
+  chmod 600 "${ROOT_KEY_PATH}"
+fi
+
+if [ -f "${ROOT_KEY_PATH}" ]; then
+  cat > "${ROOT_SSH_CONFIG_PATH}" <<EOF
+Host github.com
+  HostName github.com
+  User git
+  IdentityFile ${ROOT_KEY_PATH}
+  IdentitiesOnly yes
+  StrictHostKeyChecking yes
+EOF
+  chmod 600 "${ROOT_SSH_CONFIG_PATH}"
+  export GIT_SSH_COMMAND="ssh -F ${ROOT_SSH_CONFIG_PATH}"
+fi
+
+cat > "${PROFILE_HOOK_PATH}" <<EOF
+if [ -f "${WORKSPACE_ENV_PATH}" ]; then
+  set -a
+  . "${WORKSPACE_ENV_PATH}"
+  set +a
+fi
+export PATH="${WORKSPACE_VENV}/bin:${UV_BIN_DIR}:\${PATH}"
+if [ -f "${ROOT_SSH_CONFIG_PATH}" ]; then
+  export GIT_SSH_COMMAND="ssh -F ${ROOT_SSH_CONFIG_PATH}"
+fi
+EOF
+chmod 644 "${PROFILE_HOOK_PATH}"
+
+ensure_source_line /root/.bashrc ". ${PROFILE_HOOK_PATH}"
+ensure_source_line /root/.bash_profile ". ${PROFILE_HOOK_PATH}"
+ensure_source_line /root/.profile ". ${PROFILE_HOOK_PATH}"
+
+mkdir -p \
+  "${TORSIONQUANT_RUNS_ROOT}" \
+  "${HF_HOME}" \
+  "${HUGGINGFACE_HUB_CACHE}" \
+  "${HF_DATASETS_CACHE}" \
+  "${TRANSFORMERS_CACHE}" \
+  "${UV_CACHE_DIR}"
+
+if [ -f "${PROFILE_HOOK_PATH}" ]; then
+  # shellcheck disable=SC1090
+  . "${PROFILE_HOOK_PATH}"
+fi
+
+if [ -z "${REPO_ROOT}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+
+mkdir -p "${WORKSPACE_ROOT}"
+if [ -d "${QLIP_ALGORITHMS_DIR}/.git" ]; then
+  git -C "${QLIP_ALGORITHMS_DIR}" fetch origin "${QLIP_ALGORITHMS_BRANCH}"
+  git -C "${QLIP_ALGORITHMS_DIR}" checkout "${QLIP_ALGORITHMS_BRANCH}"
+  git -C "${QLIP_ALGORITHMS_DIR}" pull --ff-only origin "${QLIP_ALGORITHMS_BRANCH}"
+else
+  git clone --branch "${QLIP_ALGORITHMS_BRANCH}" "${QLIP_ALGORITHMS_GIT_URL}" "${QLIP_ALGORITHMS_DIR}"
+fi
 
 if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
   export PATH="${UV_BIN_DIR}:${PATH}"
-  export UV_PROJECT_ENVIRONMENT="${WORKSPACE_VENV}"
   if [ ! -x "${UV_BIN}" ]; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
   fi
   if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
     "${UV_BIN}" venv "${WORKSPACE_VENV}"
   fi
+  cd "${REPO_ROOT}"
   "${UV_BIN}" sync
 fi
 
 echo "Bootstrap complete."
-echo "known_hosts: /root/.ssh/known_hosts"
-if [ -f /root/.ssh/id_ed25519 ]; then
-  echo "github key: /root/.ssh/id_ed25519"
-fi
-echo "env file: ${ROOT_ENV_PATH}"
-if [ -n "${resolved_env_path}" ]; then
-  echo "resolved env source: ${resolved_env_path}"
-fi
+echo "workspace root: ${WORKSPACE_ROOT}"
+echo "repo root: ${REPO_ROOT}"
+echo "env file: ${WORKSPACE_ENV_PATH}"
+echo "root env mirror: ${ROOT_ENV_PATH}"
 if [ -n "${resolved_key_path}" ]; then
-  echo "resolved ssh key source: ${resolved_key_path}"
+  echo "github key: ${WORKSPACE_KEY_PATH}"
 fi
-echo "runs root: ${RUNS_ROOT}"
-echo "install python runtime: ${INSTALL_PYTHON_RUNTIME}"
-if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
-  echo "workspace venv: ${WORKSPACE_VENV}"
-  echo "uv: ${UV_BIN}"
-fi
+echo "qlip algorithms dir: ${QLIP_ALGORITHMS_DIR}"
+echo "runs root: ${TORSIONQUANT_RUNS_ROOT}"
+echo "workspace venv: ${WORKSPACE_VENV}"

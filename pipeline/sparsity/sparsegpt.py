@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
 from typing import Any
+from pathlib import Path
 
 import torch
 
@@ -111,7 +113,18 @@ def run_sparsegpt_sparsify(
 def load_sparsegpt_backend() -> Any:
     try:
         ensure_qlip_pruning_compat()
-        from qlip_algorithms.pruning import SparseGPT
+        try:
+            from qlip_algorithms.pruning import SparseGPT
+        except ImportError:
+            import qlip_algorithms
+
+            pruning_file = Path(qlip_algorithms.__file__).resolve().parent / "pruning" / "sparsegpt.py"
+            spec = importlib.util.spec_from_file_location("_torsionquant_sparsegpt", pruning_file)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Unable to load SparseGPT from {pruning_file}.")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            SparseGPT = module.SparseGPT
     except ImportError as exc:
         raise RuntimeError(
             "SparseGPT requires qlip.core>=0.2.2 and qlip.algorithms with pruning support."

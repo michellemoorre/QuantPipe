@@ -9,29 +9,43 @@ fi
 CONFIG_PATH="$1"
 shift
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${REPO_ROOT:-}"
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
+WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${WORKSPACE_ROOT}/.local/.env}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${WORKSPACE_ROOT}/.venv}"
 
-export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
-export WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-/workspace/cache/uv}"
+if [ -z "${REPO_ROOT}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
 
-cd "${REPO_ROOT}"
-
-bash scripts/setup_thestage_container.sh
-
-if [ -f /root/.env ]; then
-  set -a
+if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
   # shellcheck disable=SC1091
-  source /root/.env
+  . /etc/profile.d/torsionquant_workspace.sh
+elif [ -f "${WORKSPACE_ENV_PATH}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${WORKSPACE_ENV_PATH}"
   set +a
 fi
 
+export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${WORKSPACE_ROOT}/logs}"
+export WORKSPACE_VENV="${WORKSPACE_VENV}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${WORKSPACE_ROOT}/cache/uv}"
+
+if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
+  echo "Missing ${WORKSPACE_VENV}/bin/python"
+  echo "Run bash scripts/setup_thestage_container.sh once on this container first."
+  exit 1
+fi
+
+cd "${REPO_ROOT}"
+
 mkdir -p "${TORSIONQUANT_RUNS_ROOT}"
-mkdir -p "${HF_HOME:-/workspace/cache/huggingface}"
-mkdir -p "${HUGGINGFACE_HUB_CACHE:-/workspace/cache/huggingface/hub}"
-mkdir -p "${HF_DATASETS_CACHE:-/workspace/cache/huggingface/datasets}"
-mkdir -p "${TRANSFORMERS_CACHE:-/workspace/cache/huggingface/transformers}"
+mkdir -p "${HF_HOME:-${WORKSPACE_ROOT}/cache/huggingface}"
+mkdir -p "${HUGGINGFACE_HUB_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/hub}"
+mkdir -p "${HF_DATASETS_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/datasets}"
+mkdir -p "${TRANSFORMERS_CACHE:-${WORKSPACE_ROOT}/cache/huggingface/transformers}"
 mkdir -p "${UV_CACHE_DIR}"
 
 "${WORKSPACE_VENV}/bin/python" scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"
