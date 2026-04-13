@@ -61,10 +61,15 @@ resolved_github_key_path="${BOOTSTRAP_GITHUB_KEY_PATH}"
 if [ -z "${resolved_github_key_path}" ]; then
   resolved_github_key_path="$(
     find_first_existing_path \
+      /workspace/.local/id_ed25519 \
       /workspace/.local/github_id_ed25519 \
+      /workspace/bootstrap/id_ed25519 \
       /workspace/bootstrap/github_id_ed25519 \
+      /workspace/id_ed25519/id_ed25519 \
       /workspace/github_id_ed25519/github_id_ed25519 \
+      /workspace/id_ed25519 \
       /workspace/github_id_ed25519 \
+      "${BOOTSTRAP_DIR}/id_ed25519" \
       "${BOOTSTRAP_DIR}/github_id_ed25519" || true
   )"
 fi
@@ -77,6 +82,19 @@ fi
 if [ -n "${resolved_github_key_path}" ] && [ -f "${resolved_github_key_path}" ]; then
   cp "${resolved_github_key_path}" /root/.ssh/id_ed25519
   chmod 600 /root/.ssh/id_ed25519
+fi
+
+if [ -f /root/.ssh/id_ed25519 ]; then
+  cat > /root/.ssh/config <<'EOF'
+Host github.com
+  HostName github.com
+  User git
+  IdentityFile /root/.ssh/id_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking yes
+EOF
+  chmod 600 /root/.ssh/config
+  export GIT_SSH_COMMAND="ssh -F /root/.ssh/config"
 fi
 
 if [ ! -f "${ROOT_ENV_PATH}" ]; then
