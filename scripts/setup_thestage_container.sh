@@ -106,10 +106,15 @@ else
 fi
 
 if [ -n "${resolved_key_path}" ] && [ "${resolved_key_path}" != "${WORKSPACE_KEY_PATH}" ]; then
-  mkdir -p "$(dirname "${WORKSPACE_KEY_PATH}")"
-  cp "${resolved_key_path}" "${WORKSPACE_KEY_PATH}"
-  chmod 600 "${WORKSPACE_KEY_PATH}"
-  resolved_key_path="${WORKSPACE_KEY_PATH}"
+  if [ "${resolved_key_path}" = "${BOOTSTRAP_DIR}/github_id_ed25519" ] || [ "${resolved_key_path}" = "${WORKSPACE_ROOT}/.local/github_id_ed25519" ]; then
+    WORKSPACE_KEY_PATH="${resolved_key_path}"
+    chmod 600 "${WORKSPACE_KEY_PATH}"
+  else
+    mkdir -p "$(dirname "${WORKSPACE_KEY_PATH}")"
+    cp "${resolved_key_path}" "${WORKSPACE_KEY_PATH}"
+    chmod 600 "${WORKSPACE_KEY_PATH}"
+    resolved_key_path="${WORKSPACE_KEY_PATH}"
+  fi
 elif [ -n "${resolved_key_path}" ]; then
   WORKSPACE_KEY_PATH="${resolved_key_path}"
   chmod 600 "${WORKSPACE_KEY_PATH}"
