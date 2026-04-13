@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.sparsity.common import mlx_sparse_pattern, pack_mlx_sparse_meta
 from pipeline.steps.sparsify import (
     _magnitude_semi_structured_mask,
     sparsify_step,
@@ -53,24 +52,7 @@ def test_magnitude_mask_keeps_expected_n_per_block() -> None:
 
     assert torch.equal(blocks.sum(dim=-1), torch.full((2, 2), 2.0))
 
-
-def test_pack_mlx_sparse_meta_matches_expected_pattern_convention() -> None:
-    mask = torch.tensor(
-        [
-            [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-            [0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0],
-        ],
-        dtype=torch.float32,
-    )
-
-    meta = pack_mlx_sparse_meta(mask, kept=1, group=4)
-
-    assert meta.dtype == torch.uint16
-    assert tuple(meta.shape) == (2, 1)
-    assert mlx_sparse_pattern(kept=1, group=4) == "3:4"
-
-
-def test_sparsify_step_materializes_magnitude_mask_and_records_artifacts(tmp_path: Path) -> None:
+def test_sparsify_step_records_magnitude_meta_without_materializing_masks(tmp_path: Path) -> None:
     model = TinySparseModel().eval()
     with torch.no_grad():
         model.body.weight.copy_(
@@ -98,23 +80,20 @@ def test_sparsify_step_materializes_magnitude_mask_and_records_artifacts(tmp_pat
     body_blocks = model.body.weight.detach().ne(0).view(4, 2, 4)
     assert torch.equal(body_blocks.sum(dim=-1), torch.full((4, 2), 2))
     assert torch.allclose(model.lm_head.weight, lm_head_before)
-    assert (artifacts.step_dir / "mask.pt").exists()
-    assert (artifacts.step_dir / "mask_meta.json").exists()
+    assert not (artifacts.step_dir / "mask.pt").exists()
+    assert not (artifacts.step_dir / "mask_meta.json").exists()
     assert (artifacts.step_dir / "meta.json").exists()
-    mask_payload = torch.load(artifacts.step_dir / "mask.pt")
-    assert mask_payload["format"] == "mlx_sparse_meta_v1"
-    assert mask_payload["modules"]["body"]["pattern"] == "2:4"
-    assert mask_payload["modules"]["body"]["mlx_sparse_pattern"] == "2:4"
-    assert mask_payload["modules"]["body"]["meta"].dtype == torch.uint8
-    assert mask_payload["modules"]["body"]["shape"] == [4, 8]
+    sparsity_meta = context.state["runtime"]["sparsity"]
+    assert sparsity_meta["materialized"] is False
+    assert sparsity_meta["modules"] == ["body"]
     assert artifacts.metrics["modules"] == 1.0
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
-    assert context.state["objects"]["sparsity"]["materialized"] is True
-    assert context.state["runtime"]["sparsity"]["materialized"] is True
+    assert context.state["objects"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["materialized"] is False
 
 
-def test_sparsify_step_runs_sparsegpt_and_records_artifacts(
+def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -181,16 +160,12 @@ def test_sparsify_step_runs_sparsegpt_and_records_artifacts(
     assert not torch.allclose(model.body.weight, body_before)
     assert torch.allclose(model.lm_head.weight, lm_head_before)
     assert torch.equal(model.body.weight.detach().ne(0).view(4, 2, 4).sum(dim=-1), torch.full((4, 2), 2))
-    assert (artifacts.step_dir / "mask.pt").exists()
-    assert (artifacts.step_dir / "mask_meta.json").exists()
+    assert not (artifacts.step_dir / "mask.pt").exists()
+    assert not (artifacts.step_dir / "mask_meta.json").exists()
     assert (artifacts.step_dir / "meta.json").exists()
     assert (artifacts.step_dir / "data_snapshot.json").exists()
-    mask_payload = torch.load(artifacts.step_dir / "mask.pt")
-    assert mask_payload["format"] == "mlx_sparse_meta_v1"
-    assert mask_payload["modules"]["body"]["pattern"] == "2:4"
-    assert mask_payload["modules"]["body"]["mlx_sparse_pattern"] == "2:4"
     assert artifacts.metrics["modules"] == 1.0
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "sparsegpt"
-    assert context.state["runtime"]["sparsity"]["materialized"] is True
+    assert context.state["runtime"]["sparsity"]["materialized"] is False

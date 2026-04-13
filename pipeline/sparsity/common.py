@@ -157,21 +157,11 @@ def finalize_sparsify_outputs(
     pruning_type: str,
     scheme_meta: dict[str, Any],
     exclude: set[str],
-    mask_state: dict[str, torch.Tensor],
     mask_meta: dict[str, dict[str, Any]],
     total_kept: int,
     total_params: int,
     extra_meta: dict[str, Any] | None = None,
 ) -> None:
-    mask_path = artifacts.step_dir / "mask.pt"
-    mask_format = resolve_mask_artifact_format(pruning_type)
-    packed = build_mask_artifact_payload(
-        mask_state=mask_state,
-        pruning_type=pruning_type,
-        scheme_meta=scheme_meta,
-    )
-    torch.save(packed, mask_path)
-
     meta = {
         "method": method,
         "step_kind": "sparsify",
@@ -179,14 +169,11 @@ def finalize_sparsify_outputs(
         "scheme": scheme_meta,
         "excluded_modules": sorted(exclude),
         "modules": mask_meta,
-        "mask_path": str(mask_path),
-        "mask_format": mask_format,
-        "materialized": True,
+        "materialized": False,
     }
     if extra_meta:
         meta.update(extra_meta)
 
-    context.write_json(artifacts.step_dir / "mask_meta.json", meta)
     context.write_json(artifacts.step_dir / "meta.json", meta)
     context.replace_runtime_namespace(
         "sparsity",
@@ -194,9 +181,7 @@ def finalize_sparsify_outputs(
             "method": method,
             "pruning_type": pruning_type,
             "scheme": scheme_meta,
-            "materialized": True,
-            "mask_path": str(mask_path),
-            "mask_format": mask_format,
+            "materialized": False,
             "modules": list(mask_meta),
             **(extra_meta or {}),
         },
@@ -209,123 +194,3 @@ def finalize_sparsify_outputs(
     if pruning_type == "semi-structured":
         artifacts.metrics["n"] = float(scheme_meta["n"])
         artifacts.metrics["m"] = float(scheme_meta["m"])
-
-
-def pack_mask_bits(mask: torch.Tensor) -> torch.Tensor:
-    flat = mask.bool().flatten().to(device="cpu", dtype=torch.uint8)
-    if hasattr(torch, "packbits"):
-        return torch.packbits(flat)
-
-    remainder = flat.numel() % 8
-    if remainder:
-        padding = torch.zeros(8 - remainder, dtype=torch.uint8)
-        flat = torch.cat([flat, padding], dim=0)
-
-    flat = flat.view(-1, 8)
-    weights = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8)
-    return (flat * weights).sum(dim=1).to(torch.uint8)
-
-
-def resolve_mask_artifact_format(pruning_type: str) -> str:
-    if pruning_type == "semi-structured":
-        return "mlx_sparse_meta_v1"
-    return "dense_bitpack_v1"
-
-
-def build_mask_artifact_payload(
-    *,
-    mask_state: dict[str, torch.Tensor],
-    pruning_type: str,
-    scheme_meta: dict[str, Any],
-) -> dict[str, Any]:
-    if pruning_type == "semi-structured":
-        kept = int(scheme_meta["n"])
-        group = int(scheme_meta["m"])
-        return {
-            "format": "mlx_sparse_meta_v1",
-            "modules": {
-                name: build_mlx_sparse_mask_entry(mask, kept=kept, group=group)
-                for name, mask in mask_state.items()
-            },
-        }
-
-    return {
-        "format": "dense_bitpack_v1",
-        "modules": {
-            name: {
-                "bits": pack_mask_bits(mask),
-                "shape": list(mask.shape),
-            }
-            for name, mask in mask_state.items()
-        },
-    }
-
-
-def build_mlx_sparse_mask_entry(
-    mask: torch.Tensor,
-    *,
-    kept: int,
-    group: int,
-) -> dict[str, Any]:
-    meta = pack_mlx_sparse_meta(mask, kept=kept, group=group)
-    return {
-        "meta": meta,
-        "shape": list(mask.shape),
-        "pattern": f"{kept}:{group}",
-        "mlx_sparse_pattern": mlx_sparse_pattern(kept=kept, group=group),
-        "kept": kept,
-        "group": group,
-        "layout": "row_major",
-        "meta_dtype": str(meta.dtype).replace("torch.", ""),
-    }
-
-
-def mlx_sparse_pattern(*, kept: int, group: int) -> str:
-    return f"{group - kept}:{group}"
-
-
-def pack_mlx_sparse_meta(
-    mask: torch.Tensor,
-    *,
-    kept: int,
-    group: int,
-) -> torch.Tensor:
-    mask_bool = mask.bool().to(device="cpu")
-    if mask_bool.ndim != 2:
-        raise ValueError(f"MLX sparse mask packing expects a rank-2 mask, got shape {tuple(mask_bool.shape)}")
-
-    rows, cols = mask_bool.shape
-    if cols % group != 0:
-        raise ValueError(f"Mask width {cols} must be divisible by group {group}.")
-    if kept <= 0 or kept > group:
-        raise ValueError(f"Invalid kept/group for MLX sparse packing: kept={kept}, group={group}")
-    if 4 % kept != 0:
-        raise ValueError(f"MLX sparse vec4-aligned packing requires 4 % kept == 0, got kept={kept}.")
-
-    num_groups = cols // group
-    batch = 4 // kept
-    if num_groups % batch != 0:
-        raise ValueError(f"Number of groups {num_groups} must be divisible by batch {batch}.")
-
-    grouped = mask_bool.view(rows, num_groups, group)
-    counts = grouped.sum(dim=-1)
-    expected = torch.full_like(counts, kept)
-    if not torch.equal(counts, expected):
-        found_min = int(counts.min().item())
-        found_max = int(counts.max().item())
-        raise ValueError(
-            f"Mask must have exactly {kept} kept values per group of {group}. "
-            f"Found min={found_min}, max={found_max}."
-        )
-
-    bit_weights = (1 << torch.arange(group, dtype=torch.int64)).view(1, 1, group)
-    meta_per_group = (grouped.to(torch.int64) * bit_weights).sum(dim=-1)
-    groups_batched = meta_per_group.view(rows, num_groups // batch, batch)
-
-    total_mask_bits = batch * group
-    meta_dtype = torch.uint8 if total_mask_bits <= 8 else torch.uint16
-    packed = torch.zeros(groups_batched.shape[:2], dtype=torch.int64)
-    for batch_index in range(batch):
-        packed |= groups_batched[:, :, batch_index] << (batch_index * group)
-
-    return packed.to(meta_dtype)

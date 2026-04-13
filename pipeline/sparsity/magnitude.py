@@ -26,7 +26,6 @@ def run_magnitude_sparsify(
 
     exclude, named_modules = resolve_sparse_module_selection(model, config, method="magnitude")
     pruning_type, scheme_meta = resolve_pruning_scheme(config, method="magnitude")
-    mask_state: dict[str, torch.Tensor] = {}
     mask_meta: dict[str, dict[str, Any]] = {}
     total_params = 0
     total_kept = 0
@@ -53,8 +52,6 @@ def run_magnitude_sparsify(
                 backend=magnitude_backend,
             )
         module.weight.data = (weight * mask).to(dtype=module.weight.dtype, device=module.weight.device)
-        mask_state[name] = mask.detach().cpu()
-
         kept = int(mask.count_nonzero().item())
         total = int(mask.numel())
         total_kept += kept
@@ -74,7 +71,6 @@ def run_magnitude_sparsify(
         pruning_type=pruning_type,
         scheme_meta=scheme_meta,
         exclude=exclude,
-        mask_state=mask_state,
         mask_meta=mask_meta,
         total_kept=total_kept,
         total_params=total_params,

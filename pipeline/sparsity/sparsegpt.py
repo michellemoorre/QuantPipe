@@ -83,7 +83,7 @@ def run_sparsegpt_sparsify(
         for batch in log.progress(calibration_batches, "sparsegpt calibration", total=len(calibration_batches)):
             model(**{key: value.to(device) for key, value in batch.items()})
 
-    mask_state, mask_meta, total_kept, total_params = collect_sparsegpt_masks(model, pruning_manager)
+    mask_meta, total_kept, total_params = collect_sparsegpt_masks(model, pruning_manager)
     pruning_manager.remove()
 
     if was_training:
@@ -96,7 +96,6 @@ def run_sparsegpt_sparsify(
         pruning_type=pruning_type,
         scheme_meta=scheme_meta,
         exclude=exclude,
-        mask_state=mask_state,
         mask_meta=mask_meta,
         total_kept=total_kept,
         total_params=total_params,
@@ -143,9 +142,8 @@ def unpack_sparsegpt_setup_result(setup_result: Any) -> Any:
 def collect_sparsegpt_masks(
     model: Any,
     pruning_manager: Any,
-) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, Any]], int, int]:
+) -> tuple[dict[str, dict[str, Any]], int, int]:
     module_name_by_id = {id(module): name for name, module in iter_named_linear_modules(model)}
-    mask_state: dict[str, torch.Tensor] = {}
     mask_meta: dict[str, dict[str, Any]] = {}
     total_kept = 0
     total_params = 0
@@ -161,7 +159,6 @@ def collect_sparsegpt_masks(
         total = int(mask.numel())
         total_kept += kept
         total_params += total
-        mask_state[module_name] = mask
         mask_meta[module_name] = {
             "shape": list(mask.shape),
             "dtype": str(mask.dtype),
@@ -170,7 +167,7 @@ def collect_sparsegpt_masks(
             "density": kept / total if total else 0.0,
         }
 
-    if not mask_state:
+    if not mask_meta:
         raise RuntimeError("SparseGPT calibration finished without producing any pruning masks.")
 
-    return mask_state, mask_meta, total_kept, total_params
+    return mask_meta, total_kept, total_params
