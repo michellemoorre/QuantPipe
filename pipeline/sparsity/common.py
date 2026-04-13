@@ -18,38 +18,54 @@ def ensure_qlip_pruning_compat() -> None:
     """Backfill lightweight pruning APIs expected by newer qlip_algorithms builds.
 
     The latest pruning algorithms on the Qlip.Algorithms `develop` branch import
-    `qlip.pruning.base_algorithm.PruningAlgorithm`, but the newest published
-    `qlip.core` build available in staging (0.2.2) does not expose that module.
-    The pruning algorithms only use it as a thin base class, so a minimal shim
-    keeps the latest algorithms importable without changing their runtime logic.
+    `qlip.pruning.base_algorithm.PruningAlgorithm` and `qlip.base.algorithm.BaseAlgorithm`,
+    but the newest published `qlip.core` build available in staging (0.2.2) does not
+    expose those modules. The pruning algorithms only use them as thin base classes,
+    so minimal shims keep the latest algorithms importable without changing runtime logic.
     """
-
-    module_name = "qlip.pruning.base_algorithm"
-    if module_name in sys.modules:
-        return
-
     try:
-        import qlip.pruning  # noqa: F401
+        import qlip  # noqa: F401
     except ImportError:
         return
 
-    shim = types.ModuleType(module_name)
+    # Shim 1: qlip.base.algorithm.BaseAlgorithm (required by qlip-algorithms >= 0.2.0)
+    if "qlip.base.algorithm" not in sys.modules:
+        qlip_base = sys.modules.get("qlip.base") or types.ModuleType("qlip.base")
+        if "qlip.base" not in sys.modules:
+            sys.modules["qlip.base"] = qlip_base
 
-    class PruningAlgorithm:
-        pass
+        shim = types.ModuleType("qlip.base.algorithm")
 
-    shim.PruningAlgorithm = PruningAlgorithm
-    sys.modules[module_name] = shim
+        class BaseAlgorithm:
+            pass
 
-    try:
-        from qlip.pruning.manager import PruningManager
-    except ImportError:
-        return
+        shim.BaseAlgorithm = BaseAlgorithm
+        sys.modules["qlip.base.algorithm"] = shim
 
-    if not hasattr(PruningManager, "calibration_strategy"):
-        PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
-            lambda self: getattr(self, "_calibration_state", None)
-        )
+    # Shim 2: qlip.pruning.base_algorithm.PruningAlgorithm (required by older builds)
+    if "qlip.pruning.base_algorithm" not in sys.modules:
+        try:
+            import qlip.pruning  # noqa: F401
+        except ImportError:
+            return
+
+        shim2 = types.ModuleType("qlip.pruning.base_algorithm")
+
+        class PruningAlgorithm:
+            pass
+
+        shim2.PruningAlgorithm = PruningAlgorithm
+        sys.modules["qlip.pruning.base_algorithm"] = shim2
+
+        try:
+            from qlip.pruning.manager import PruningManager
+        except ImportError:
+            return
+
+        if not hasattr(PruningManager, "calibration_strategy"):
+            PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
+                lambda self: getattr(self, "_calibration_state", None)
+            )
 
 
 def resolve_sparse_module_selection(
