@@ -62,7 +62,7 @@ quantize:
       symmetric: true
       granularity:
         type: block
-        axis: 1
+        axis: 0
         block_size: 64
 
 eval:

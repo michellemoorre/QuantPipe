@@ -44,14 +44,26 @@ def run_sparsegpt_sparsify(
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
     calibration_iterations = int(config.get("calibration_iterations", len(calibration_batches)))
-    if calibration_iterations != len(calibration_batches):
-        raise ValueError(
-            "sparsegpt calibration_iterations must match the number of loaded calibration batches."
-        )
 
     block_size = int(config.get("block_size", 128))
     damp_percent = float(config.get("damp_percent", 0.01))
-    calibration_mode = str(config.get("calibration", "sequential"))
+    calibration_mode = str(config.get("calibration", "parallel")).lower()
+    if calibration_mode not in {"parallel", "sequential"}:
+        raise ValueError(
+            "sparsegpt calibration must be either 'parallel' or 'sequential'."
+        )
+    required_batches = (
+        calibration_iterations * len(named_modules)
+        if calibration_mode == "sequential"
+        else calibration_iterations
+    )
+    if required_batches != len(calibration_batches):
+        raise ValueError(
+            "sparsegpt calibration data size does not match the requested calibration mode: "
+            f"mode={calibration_mode}, calibration_iterations={calibration_iterations}, "
+            f"modules={len(named_modules)}, required_batches={required_batches}, "
+            f"loaded_batches={len(calibration_batches)}."
+        )
     sparsegpt_backend = load_sparsegpt_backend()
 
     log.info(
@@ -64,16 +76,22 @@ def run_sparsegpt_sparsify(
     model.eval()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    setup_kwargs: dict[str, Any] = {
+        "pruning_type": pruning_type,
+        "n": int(scheme_meta.get("n", 2)),
+        "m": int(scheme_meta.get("m", 4)),
+        "calibration_iterations": calibration_iterations,
+        "block_size": block_size,
+        "damp_percent": damp_percent,
+    }
+    if pruning_type == "unstructured":
+        setup_kwargs["sparsity"] = float(scheme_meta["sparsity"])
+    if calibration_mode == "sequential":
+        setup_kwargs["calibration"] = calibration_mode
+
     pruning_setup = sparsegpt_backend.setup_modules(
         [module for _, module in named_modules],
-        pruning_type=pruning_type,
-        sparsity=float(scheme_meta.get("sparsity", 0.0)),
-        n=int(scheme_meta.get("n", 2)),
-        m=int(scheme_meta.get("m", 4)),
-        calibration_iterations=calibration_iterations,
-        block_size=block_size,
-        damp_percent=damp_percent,
-        calibration=calibration_mode,
+        **setup_kwargs,
     )
     pruning_manager = unpack_sparsegpt_setup_result(pruning_setup)
 

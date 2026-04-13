@@ -8,6 +8,5 @@
 /.venv/
 /uv.lock
 /.claude/
-/tmp/
 __pycache__/
 *.pyc

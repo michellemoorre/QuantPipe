@@ -59,7 +59,7 @@ quantize:
     weights:
       type: int
       n_bit: 4
-      symmetric: false
+      symmetric: true
       granularity:
         type: block
         axis: 0

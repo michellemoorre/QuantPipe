@@ -141,7 +141,7 @@ t0 = time.time()
 qm, _, _ = PostTrainingQuantization.setup_modules(
     modules=linears_for_quant,
     weights_scheme=QuantScheme("int", PTQ_BITS, True),
-    weights_granularity=QuantGranularity(type="block", axis=1, block_size=PTQ_GROUP_SIZE),
+    weights_granularity=QuantGranularity(type="block", axis=0, block_size=PTQ_GROUP_SIZE),
     # Weight-only: use int32 passthrough for activations
     activations_scheme=QuantScheme("int", 32, True),
     activations_granularity="per-batch",
