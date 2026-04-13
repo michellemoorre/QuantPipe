@@ -1,0 +1,86 @@
+run:
+  name: mlx_sparse_llama3_1_8b_sparsegpt_2_4_w4_piqa_axis1_hybrid
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_1_8b_fp16
+
+  - step: sparsify
+    name: sparsegpt_2_4
+    use: sparsegpt_2_4
+
+  - step: quantize
+    name: dense_w4
+    use: dense_w4_axis1_hybrid
+
+  - step: materialize
+    name: materialize_model
+    config: {}
+
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+  - step: eval
+    name: eval_lm
+    use: lm_eval_piqa_0shot
+
+load:
+  llama3_1_8b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Meta-Llama-3.1-8B
+    dtype: float16
+    device: cuda
+
+sparsify:
+  sparsegpt_2_4:
+    method: sparsegpt
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    calibration_iterations: 128
+    block_size: 128
+    damp_percent: 0.01
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 128
+      seq_len: 2048
+      sample_mode: joined_random_windows
+
+quantize:
+  dense_w4_axis1_hybrid:
+    backend: qlip
+    method: ptq
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: false
+      granularity:
+        type: block
+        axis: 1
+        block_size: 64
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
+
+  lm_eval_piqa_0shot:
+    method: lm_eval
+    tasks:
+      - piqa
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true

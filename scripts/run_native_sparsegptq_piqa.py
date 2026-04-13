@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-RUN_NAME = "native_sparsegptq_llama3_1_8b_piqa_axis0"
+RUN_NAME = "native_sparsegptq_llama3_1_8b_piqa_axis1"
 MODEL_NAME = "meta-llama/Meta-Llama-3.1-8B"
 SEED = 42
 DEVICE = "cuda"
@@ -25,7 +25,7 @@ SPARSEGPT_BLOCK_SIZE = 128
 DAMP_PERCENT = 0.01
 
 WEIGHTS_SCHEME = {"type": "int", "n_bit": 4, "symmetric": False}
-WEIGHTS_GRANULARITY = {"type": "block", "axis": 0, "block_size": 64}
+WEIGHTS_GRANULARITY = {"type": "block", "axis": 1, "block_size": 64}
 
 EVAL_TASKS = ["piqa"]
 EVAL_BATCH_SIZE = 64
