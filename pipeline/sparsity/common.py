@@ -14,48 +14,78 @@ from pipeline.selectors import (
 )
 
 
+class _QlipBaseAutoLoader:
+    """Meta-path finder/loader that auto-stubs any qlip.base.* submodule missing from qlip-core.
+
+    qlip-algorithms >= 0.2.0 imports several modules under qlip.base (e.g.
+    qlip.base.algorithm, qlip.base.calibration) that qlip-core 0.2.2 does not
+    expose. These are used only as thin base-class / type-annotation targets, so
+    empty stub modules with placeholder classes keep the algorithms importable
+    without affecting runtime behaviour.
+    """
+
+    _PREFIX = "qlip.base"
+
+    def find_module(self, fullname: str, path: Any = None) -> Any:  # noqa: ANN401
+        if fullname == self._PREFIX or fullname.startswith(self._PREFIX + "."):
+            try:
+                # Only intercept if the real module is absent.
+                __import__(fullname)
+            except ImportError:
+                return self
+        return None
+
+    def load_module(self, fullname: str) -> Any:  # noqa: ANN401
+        if fullname in sys.modules:
+            return sys.modules[fullname]
+        mod = types.ModuleType(fullname)
+        mod.__package__ = fullname.rsplit(".", 1)[0]
+        mod.__loader__ = self  # type: ignore[assignment]
+        mod.__spec__ = None  # type: ignore[assignment]
+
+        # Any attribute access on the stub returns a new empty class.
+        def _getattr(name: str) -> Any:  # noqa: ANN401
+            cls = type(name, (), {})
+            setattr(mod, name, cls)
+            return cls
+
+        mod.__getattr__ = _getattr  # type: ignore[attr-defined]
+        sys.modules[fullname] = mod
+        return mod
+
+
 def ensure_qlip_pruning_compat() -> None:
     """Backfill lightweight pruning APIs expected by newer qlip_algorithms builds.
 
     The latest pruning algorithms on the Qlip.Algorithms `develop` branch import
-    `qlip.pruning.base_algorithm.PruningAlgorithm` and `qlip.base.algorithm.BaseAlgorithm`,
-    but the newest published `qlip.core` build available in staging (0.2.2) does not
-    expose those modules. The pruning algorithms only use them as thin base classes,
-    so minimal shims keep the latest algorithms importable without changing runtime logic.
+    submodules under `qlip.base.*` (e.g. `qlip.base.algorithm`, `qlip.base.calibration`)
+    that qlip-core 0.2.2 does not expose. A meta-path auto-loader stubs them out so
+    the algorithms are importable without changing their runtime logic. A second shim
+    covers `qlip.pruning.base_algorithm` used by older builds.
     """
     try:
         import qlip  # noqa: F401
     except ImportError:
         return
 
-    # Shim 1: qlip.base.algorithm.BaseAlgorithm (required by qlip-algorithms >= 0.2.0)
-    if "qlip.base.algorithm" not in sys.modules:
-        qlip_base = sys.modules.get("qlip.base") or types.ModuleType("qlip.base")
-        if "qlip.base" not in sys.modules:
-            sys.modules["qlip.base"] = qlip_base
+    # Install the auto-loader once for all qlip.base.* submodules.
+    if not any(isinstance(f, _QlipBaseAutoLoader) for f in sys.meta_path):
+        sys.meta_path.append(_QlipBaseAutoLoader())
 
-        shim = types.ModuleType("qlip.base.algorithm")
-
-        class BaseAlgorithm:
-            pass
-
-        shim.BaseAlgorithm = BaseAlgorithm
-        sys.modules["qlip.base.algorithm"] = shim
-
-    # Shim 2: qlip.pruning.base_algorithm.PruningAlgorithm (required by older builds)
+    # Shim: qlip.pruning.base_algorithm.PruningAlgorithm (required by older builds)
     if "qlip.pruning.base_algorithm" not in sys.modules:
         try:
             import qlip.pruning  # noqa: F401
         except ImportError:
             return
 
-        shim2 = types.ModuleType("qlip.pruning.base_algorithm")
+        shim = types.ModuleType("qlip.pruning.base_algorithm")
 
         class PruningAlgorithm:
             pass
 
-        shim2.PruningAlgorithm = PruningAlgorithm
-        sys.modules["qlip.pruning.base_algorithm"] = shim2
+        shim.PruningAlgorithm = PruningAlgorithm
+        sys.modules["qlip.pruning.base_algorithm"] = shim
 
         try:
             from qlip.pruning.manager import PruningManager
