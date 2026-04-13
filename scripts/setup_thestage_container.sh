@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
 RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
-BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/torsionquant-bootstrap}"
+BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/workspace/.local}"
 BOOTSTRAP_ENV_PATH="${BOOTSTRAP_ENV_PATH:-}"
-BOOTSTRAP_GITHUB_KEY_PATH="${BOOTSTRAP_GITHUB_KEY_PATH:-}"
+BOOTSTRAP_KEY_PATH="${BOOTSTRAP_KEY_PATH:-}"
 INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
 WORKSPACE_VENV="${WORKSPACE_VENV:-/workspace/.venv}"
 UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
@@ -50,27 +50,16 @@ resolved_env_path="${BOOTSTRAP_ENV_PATH}"
 if [ -z "${resolved_env_path}" ]; then
   resolved_env_path="$(
     find_first_existing_path \
-      /workspace/.local/.env \
-      /workspace/.local/.env.local \
-      /workspace/bootstrap/.env \
-      "${BOOTSTRAP_DIR}/.env" || true
+      "${BOOTSTRAP_DIR}/.env" \
+      "${BOOTSTRAP_DIR}/.env.local" || true
   )"
 fi
 
-resolved_github_key_path="${BOOTSTRAP_GITHUB_KEY_PATH}"
-if [ -z "${resolved_github_key_path}" ]; then
-  resolved_github_key_path="$(
+resolved_key_path="${BOOTSTRAP_KEY_PATH}"
+if [ -z "${resolved_key_path}" ]; then
+  resolved_key_path="$(
     find_first_existing_path \
-      /workspace/.local/id_ed25519 \
-      /workspace/.local/github_id_ed25519 \
-      /workspace/bootstrap/id_ed25519 \
-      /workspace/bootstrap/github_id_ed25519 \
-      /workspace/id_ed25519/id_ed25519 \
-      /workspace/github_id_ed25519/github_id_ed25519 \
-      /workspace/id_ed25519 \
-      /workspace/github_id_ed25519 \
-      "${BOOTSTRAP_DIR}/id_ed25519" \
-      "${BOOTSTRAP_DIR}/github_id_ed25519" || true
+      "${BOOTSTRAP_DIR}/id_ed25519" || true
   )"
 fi
 
@@ -79,8 +68,8 @@ if [ -n "${resolved_env_path}" ] && [ -f "${resolved_env_path}" ]; then
   chmod 600 "${ROOT_ENV_PATH}"
 fi
 
-if [ -n "${resolved_github_key_path}" ] && [ -f "${resolved_github_key_path}" ]; then
-  cp "${resolved_github_key_path}" /root/.ssh/id_ed25519
+if [ -n "${resolved_key_path}" ] && [ -f "${resolved_key_path}" ]; then
+  cp "${resolved_key_path}" /root/.ssh/id_ed25519
   chmod 600 /root/.ssh/id_ed25519
 fi
 
@@ -155,8 +144,8 @@ echo "env file: ${ROOT_ENV_PATH}"
 if [ -n "${resolved_env_path}" ]; then
   echo "resolved env source: ${resolved_env_path}"
 fi
-if [ -n "${resolved_github_key_path}" ]; then
-  echo "resolved github key source: ${resolved_github_key_path}"
+if [ -n "${resolved_key_path}" ]; then
+  echo "resolved ssh key source: ${resolved_key_path}"
 fi
 echo "runs root: ${RUNS_ROOT}"
 echo "install python runtime: ${INSTALL_PYTHON_RUNTIME}"
