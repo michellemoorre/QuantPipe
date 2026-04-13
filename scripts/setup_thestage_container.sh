@@ -130,7 +130,7 @@ if [ "${INSTALL_PYTHON_RUNTIME}" = "1" ]; then
   # uv.lock may pin the old production-registry wheel (version mismatch after source change);
   # this ensures the container always gets the current develop commit.
   QLIP_ALGORITHMS_GIT="git+ssh://git@github.com/TheStageAI/Qlip.Algorithms.git@develop"
-  "${UV_BIN}" pip install --python "${WORKSPACE_VENV}" --force-reinstall "${QLIP_ALGORITHMS_GIT}"
+  "${UV_BIN}" pip install --python "${WORKSPACE_VENV}" --force-reinstall --no-deps "${QLIP_ALGORITHMS_GIT}"
 fi
 
 echo "Bootstrap complete."
