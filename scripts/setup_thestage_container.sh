@@ -9,7 +9,6 @@ WORKSPACE_KEY_DIR="${WORKSPACE_KEY_DIR:-${BOOTSTRAP_DIR}/github_id_ed25519}"
 WORKSPACE_KEY_PATH="${WORKSPACE_KEY_PATH:-${WORKSPACE_KEY_DIR}/github_id_ed25519}"
 ROOT_ENV_PATH="${ROOT_ENV_PATH:-/root/.env}"
 ROOT_SSH_DIR="${ROOT_SSH_DIR:-/root/.ssh}"
-ROOT_KEY_PATH="${ROOT_KEY_PATH:-${ROOT_SSH_DIR}/id_ed25519}"
 ROOT_SSH_CONFIG_PATH="${ROOT_SSH_CONFIG_PATH:-${ROOT_SSH_DIR}/config}"
 WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
 UV_BIN_DIR="${UV_BIN_DIR:-/root/.local/bin}"
@@ -148,16 +147,11 @@ cp "${WORKSPACE_ENV_PATH}" "${ROOT_ENV_PATH}"
 chmod 600 "${ROOT_ENV_PATH}"
 
 if [ -f "${WORKSPACE_KEY_PATH}" ]; then
-  cp "${WORKSPACE_KEY_PATH}" "${ROOT_KEY_PATH}"
-  chmod 600 "${ROOT_KEY_PATH}"
-fi
-
-if [ -f "${ROOT_KEY_PATH}" ]; then
   cat > "${ROOT_SSH_CONFIG_PATH}" <<EOF
 Host github.com
   HostName github.com
   User git
-  IdentityFile ${ROOT_KEY_PATH}
+  IdentityFile ${WORKSPACE_KEY_PATH}
   IdentitiesOnly yes
   StrictHostKeyChecking yes
 EOF
