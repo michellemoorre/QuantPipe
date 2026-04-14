@@ -39,10 +39,10 @@ transform:
 
 quantize:
   spinquant_native_ptq_w4a8:
-    backend: spinquant
+    backend: qlip
     method: ptq
+    quantization_mode: dynamic
     exclude_lm_head: true
-    weight_clip: true
     weights:
       type: int
       n_bit: 4

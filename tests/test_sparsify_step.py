@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import json
 
 import torch
 
+from pipeline.sparsity.sparsegpt import ModuleSecondOrderStats
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.sparsify import (
     _magnitude_semi_structured_mask,
@@ -51,6 +53,7 @@ def test_magnitude_mask_keeps_expected_n_per_block() -> None:
     blocks = mask.view(mask.shape[0], mask.shape[1] // 4, 4)
 
     assert torch.equal(blocks.sum(dim=-1), torch.full((2, 2), 2.0))
+
 
 def test_sparsify_step_records_magnitude_meta_without_materializing_masks(tmp_path: Path) -> None:
     model = TinySparseModel().eval()
@@ -153,6 +156,7 @@ def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
             "method": "sparsegpt",
             "pattern": "2:4",
             "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 8},
+            "emit_artifacts": ["mask", "dense_weight", "xtx"],
         },
         artifacts,
     )
@@ -169,3 +173,22 @@ def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "sparsegpt"
     assert context.state["runtime"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
+    manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
+    assert manifest_path.exists()
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload["artifact_kinds"] == ["dense_weight", "mask", "xtx"]
+    assert payload["producer_method"] == "sparsegpt"
+    assert [module["name"] for module in payload["modules"]] == ["body"]
+    assert "mask_tensors" not in context.state["runtime"]["sparsity"]
+    assert "dense_weights" not in context.state["runtime"]["sparsity"]
+    assert "xtx_matrices" not in context.state["runtime"]["sparsity"]
+
+
+def test_module_second_order_stats_counts_flattened_token_rows() -> None:
+    layer = torch.nn.Linear(4, 2, bias=False)
+    stats = ModuleSecondOrderStats(layer)
+
+    stats.add_batch(torch.ones(2, 3, 4))
+
+    assert stats.nsamples == 6

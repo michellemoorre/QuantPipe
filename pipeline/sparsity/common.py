@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import types
 from typing import Any
@@ -161,6 +162,7 @@ def finalize_sparsify_outputs(
     total_kept: int,
     total_params: int,
     extra_meta: dict[str, Any] | None = None,
+    runtime_extra: dict[str, Any] | None = None,
 ) -> None:
     meta = {
         "method": method,
@@ -174,17 +176,21 @@ def finalize_sparsify_outputs(
     if extra_meta:
         meta.update(extra_meta)
 
+    runtime_payload = {
+        "method": method,
+        "pruning_type": pruning_type,
+        "scheme": scheme_meta,
+        "materialized": False,
+        "modules": list(mask_meta),
+        **(extra_meta or {}),
+    }
+    if runtime_extra:
+        runtime_payload.update(runtime_extra)
+
     context.write_json(artifacts.step_dir / "meta.json", meta)
     context.replace_runtime_namespace(
         "sparsity",
-        {
-            "method": method,
-            "pruning_type": pruning_type,
-            "scheme": scheme_meta,
-            "materialized": False,
-            "modules": list(mask_meta),
-            **(extra_meta or {}),
-        },
+        runtime_payload,
         legacy_object_key="sparsity",
     )
 
@@ -194,3 +200,91 @@ def finalize_sparsify_outputs(
     if pruning_type == "semi-structured":
         artifacts.metrics["n"] = float(scheme_meta["n"])
         artifacts.metrics["m"] = float(scheme_meta["m"])
+
+
+def resolve_requested_sparse_artifacts(config: dict[str, Any]) -> set[str]:
+    requested = config.get("emit_artifacts") or []
+    resolved = {str(name) for name in requested}
+    supported = {"mask", "dense_weight", "xtx"}
+    unsupported = sorted(resolved - supported)
+    if unsupported:
+        raise ValueError(f"Unsupported sparse artifact kinds: {unsupported}")
+    return resolved
+
+
+def write_sparse_artifact_bundle(
+    *,
+    artifacts: StepArtifacts,
+    producer_method: str,
+    requested_kinds: set[str],
+    module_order: list[str],
+    dense_weights: dict[str, torch.Tensor] | None = None,
+    mask_tensors: dict[str, torch.Tensor] | None = None,
+    xtx_matrices: dict[str, torch.Tensor] | None = None,
+) -> Path | None:
+    if not requested_kinds:
+        return None
+
+    dense_weights = {} if dense_weights is None else dense_weights
+    mask_tensors = {} if mask_tensors is None else mask_tensors
+    xtx_matrices = {} if xtx_matrices is None else xtx_matrices
+
+    missing_by_kind = {
+        "dense_weight": [name for name in module_order if name not in dense_weights],
+        "mask": [name for name in module_order if name not in mask_tensors],
+        "xtx": [name for name in module_order if name not in xtx_matrices],
+    }
+    missing = {
+        kind: names
+        for kind, names in missing_by_kind.items()
+        if kind in requested_kinds and names
+    }
+    if missing:
+        raise RuntimeError(f"Missing sparse artifact tensors for requested kinds: {missing}")
+
+    bundle_dir = artifacts.step_dir / "sparse_artifacts"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    modules_dir = bundle_dir / "modules"
+    modules_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_modules: list[dict[str, Any]] = []
+    for index, module_name in enumerate(module_order):
+        module_dir = modules_dir / f"{index:04d}"
+        module_dir.mkdir(parents=True, exist_ok=True)
+        paths: dict[str, str] = {}
+
+        if "dense_weight" in requested_kinds:
+            dense_weight_path = module_dir / "dense_weight.pt"
+            torch.save(dense_weights[module_name], dense_weight_path)
+            paths["dense_weight"] = str(dense_weight_path.relative_to(bundle_dir))
+
+        if "mask" in requested_kinds:
+            mask_path = module_dir / "mask.pt"
+            torch.save(mask_tensors[module_name], mask_path)
+            paths["mask"] = str(mask_path.relative_to(bundle_dir))
+
+        if "xtx" in requested_kinds:
+            xtx_path = module_dir / "xtx.pt"
+            torch.save(xtx_matrices[module_name], xtx_path)
+            paths["xtx"] = str(xtx_path.relative_to(bundle_dir))
+
+        manifest_modules.append(
+            {
+                "index": index,
+                "name": module_name,
+                "paths": paths,
+            }
+        )
+
+    manifest_path = bundle_dir / "manifest.json"
+    payload = {
+        "producer_step": artifacts.step_name,
+        "producer_method": producer_method,
+        "artifact_kinds": sorted(requested_kinds),
+        "modules": manifest_modules,
+    }
+    with manifest_path.open("w", encoding="utf-8") as handle:
+        import json
+
+        json.dump(payload, handle, indent=2, sort_keys=True)
+    return manifest_path

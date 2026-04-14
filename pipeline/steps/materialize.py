@@ -124,6 +124,15 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     }
 
     if quantization_payload.get("backend") == "qlip":
+        quant_meta_state = quantization_payload.get("meta") or {}
+        if (
+            bool(config.get("save_full_state", False))
+            and isinstance(quant_meta_state, dict)
+            and bool(quant_meta_state.get("post_quantize_weights_materialized", False))
+        ):
+            raise RuntimeError(
+                "materialize.save_full_state is unsupported after a post-quantize weight rewrite such as OBR."
+            )
         qlip_dir = artifacts.step_dir / "qlip"
         qlip_dir.mkdir(parents=True, exist_ok=True)
         qlip_meta = materialize_quantized_model(

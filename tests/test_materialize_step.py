@@ -187,6 +187,22 @@ def test_materialize_step_can_write_optional_heavy_artifacts(tmp_path: Path, mon
     assert context.runtime_namespace("quantization")["manager"] is None
 
 
+def test_materialize_step_rejects_full_state_after_post_quantize_rewrite(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    context = _context(tmp_path)
+    context.runtime_namespace("quantization")["meta"] = {
+        "backend": "qlip",
+        "post_quantize_weights_materialized": True,
+    }
+
+    try:
+        materialize_step(context, {"save_full_state": True}, artifacts)
+    except RuntimeError as exc:
+        assert "unsupported after a post-quantize weight rewrite" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
+
+
 def test_materialize_step_bakes_trainable_spinquant_into_plain_weights(tmp_path: Path) -> None:
     artifacts = _artifacts(tmp_path)
     context = _spinquant_context(tmp_path)

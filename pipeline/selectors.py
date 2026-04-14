@@ -43,3 +43,16 @@ def filter_named_modules(
     exclude: set[str],
 ) -> list[tuple[str, Any]]:
     return [(name, module) for name, module in named_modules if not is_excluded_module_name(name, exclude)]
+
+
+def get_named_module(module: Any, name: str) -> Any:
+    if not name:
+        return module
+    get_submodule = getattr(module, "get_submodule", None)
+    if callable(get_submodule):
+        return get_submodule(name)
+
+    current = module
+    for part in name.split("."):
+        current = getattr(current, part)
+    return current

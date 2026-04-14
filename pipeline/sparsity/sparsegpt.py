@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from typing import Any
 from pathlib import Path
 
@@ -12,10 +13,12 @@ from pipeline.datasets import load_token_batches
 from pipeline.selectors import iter_named_linear_modules
 
 from .common import (
+    resolve_requested_sparse_artifacts,
     ensure_qlip_pruning_compat,
     finalize_sparsify_outputs,
     resolve_pruning_scheme,
     resolve_sparse_module_selection,
+    write_sparse_artifact_bundle,
 )
 
 
@@ -64,7 +67,13 @@ def run_sparsegpt_sparsify(
             f"modules={len(named_modules)}, required_batches={required_batches}, "
             f"loaded_batches={len(calibration_batches)}."
         )
+    requested_artifacts = resolve_requested_sparse_artifacts(config)
     sparsegpt_backend = load_sparsegpt_backend()
+    dense_weights = {
+        name: module.weight.detach().to(dtype=torch.float32).cpu().clone()
+        for name, module in named_modules
+    } if "dense_weight" in requested_artifacts else {}
+    stats_collector = ActivationXTXCollector(named_modules) if "xtx" in requested_artifacts else None
 
     log.info(
         f"method: sparsegpt  |  pruning_type: {pruning_type}  |  "
@@ -97,15 +106,36 @@ def run_sparsegpt_sparsify(
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    with torch.no_grad():
-        for batch in log.progress(calibration_batches, "sparsegpt calibration", total=len(calibration_batches)):
-            model(**{key: value.to(device) for key, value in batch.items()})
+    if stats_collector is not None:
+        stats_collector.register()
+    try:
+        with torch.no_grad():
+            for batch in log.progress(calibration_batches, "sparsegpt calibration", total=len(calibration_batches)):
+                model(**{key: value.to(device) for key, value in batch.items()})
+    finally:
+        if stats_collector is not None:
+            stats_collector.remove()
 
-    mask_meta, total_kept, total_params = collect_sparsegpt_masks(model, pruning_manager)
+    mask_meta, mask_tensors, total_kept, total_params = collect_sparsegpt_masks(
+        model,
+        pruning_manager,
+        collect_masks="mask" in requested_artifacts,
+    )
+    xtx_matrices = {} if stats_collector is None else stats_collector.snapshot()
     pruning_manager.remove()
 
     if was_training:
         model.train()
+
+    manifest_path = write_sparse_artifact_bundle(
+        artifacts=artifacts,
+        producer_method="sparsegpt",
+        requested_kinds=requested_artifacts,
+        module_order=[name for name, _module in named_modules],
+        dense_weights=dense_weights,
+        mask_tensors=mask_tensors,
+        xtx_matrices=xtx_matrices,
+    )
 
     finalize_sparsify_outputs(
         context=context,
@@ -123,6 +153,12 @@ def run_sparsegpt_sparsify(
             "damp_percent": damp_percent,
             "calibration": calibration_mode,
             "data_snapshot_path": str(artifacts.step_dir / "data_snapshot.json"),
+            "sparse_artifacts_path": (str(manifest_path) if manifest_path is not None else None),
+            "emitted_artifacts": sorted(requested_artifacts),
+        },
+        runtime_extra={
+            "sparse_artifacts_path": (str(manifest_path) if manifest_path is not None else None),
+            "emitted_artifacts": sorted(requested_artifacts),
         },
     )
 
@@ -160,9 +196,12 @@ def unpack_sparsegpt_setup_result(setup_result: Any) -> Any:
 def collect_sparsegpt_masks(
     model: Any,
     pruning_manager: Any,
-) -> tuple[dict[str, dict[str, Any]], int, int]:
+    *,
+    collect_masks: bool,
+) -> tuple[dict[str, dict[str, Any]], dict[str, torch.Tensor], int, int]:
     module_name_by_id = {id(module): name for name, module in iter_named_linear_modules(model)}
     mask_meta: dict[str, dict[str, Any]] = {}
+    mask_tensors: dict[str, torch.Tensor] = {}
     total_kept = 0
     total_params = 0
 
@@ -177,6 +216,8 @@ def collect_sparsegpt_masks(
         total = int(mask.numel())
         total_kept += kept
         total_params += total
+        if collect_masks:
+            mask_tensors[module_name] = mask.to(dtype=torch.bool)
         mask_meta[module_name] = {
             "shape": list(mask.shape),
             "dtype": str(mask.dtype),
@@ -188,4 +229,68 @@ def collect_sparsegpt_masks(
     if not mask_meta:
         raise RuntimeError("SparseGPT calibration finished without producing any pruning masks.")
 
-    return mask_meta, total_kept, total_params
+    return mask_meta, mask_tensors, total_kept, total_params
+
+
+class ActivationXTXCollector:
+    def __init__(self, named_modules: list[tuple[str, Any]]) -> None:
+        self._stats = {
+            name: ModuleSecondOrderStats(module)
+            for name, module in named_modules
+        }
+        self._handles: list[Any] = []
+
+    def register(self) -> None:
+        if self._handles:
+            return
+        for name, module in self._stats.items():
+            self._handles.append(module.layer.register_forward_hook(self._make_hook(name)))
+
+    def remove(self) -> None:
+        while self._handles:
+            self._handles.pop().remove()
+
+    def snapshot(self) -> dict[str, torch.Tensor]:
+        return {
+            name: module.xtx.detach().to(dtype=torch.float32).cpu().clone()
+            for name, module in self._stats.items()
+        }
+
+    def _make_hook(self, name: str) -> Any:
+        def _hook(_module: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+            if not inputs:
+                return
+            inp = inputs[0]
+            if not isinstance(inp, torch.Tensor):
+                return
+            self._stats[name].add_batch(inp.detach())
+
+        return _hook
+
+
+class ModuleSecondOrderStats:
+    def __init__(self, layer: Any) -> None:
+        self.layer = layer
+        self.device = layer.weight.device
+        columns = int(layer.weight.shape[1])
+        self.xtx = torch.zeros((columns, columns), device=self.device, dtype=torch.float32)
+        self.nsamples = 0
+
+    def add_batch(self, inp: torch.Tensor) -> None:
+        if inp.ndim == 2:
+            inp = inp.unsqueeze(0)
+
+        if inp.ndim == 3:
+            inp = inp.reshape((-1, inp.shape[-1]))
+        else:
+            inp = inp.reshape(-1, inp.shape[-1])
+
+        sample_count = int(inp.shape[0])
+        inp = inp.t().to(dtype=torch.float32, device=self.device)
+        if sample_count <= 0:
+            return
+
+        self.xtx *= self.nsamples / (self.nsamples + sample_count)
+        self.nsamples += sample_count
+        inp = math.sqrt(2.0 / self.nsamples) * inp
+        self.xtx += inp.matmul(inp.t())

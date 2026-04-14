@@ -19,6 +19,10 @@ pipeline:
     name: ptq_w4
     use: spinquant_ptq_w4
 
+  - step: transform
+    name: obr_restore
+    use: obr_restore
+
   - step: materialize
     name: materialize_model
     config: {}
@@ -52,6 +56,13 @@ transform:
         enabled: true
         mode: hadamard
 
+  obr_restore:
+    method: obr
+    artifacts_from: sparsegpt_1_4
+    obr_alpha: 0.5
+    blocksize: 128
+    percdamp: 0.01
+
 sparsify:
   sparsegpt_1_4:
     method: sparsegpt
@@ -62,6 +73,10 @@ sparsify:
     calibration_iterations: 128
     block_size: 128
     damp_percent: 0.01
+    emit_artifacts:
+      - mask
+      - dense_weight
+      - xtx
     data:
       dataset: wikitext2-raw
       split: train
@@ -71,10 +86,9 @@ sparsify:
 
 quantize:
   spinquant_ptq_w4:
-    backend: spinquant
+    backend: qlip
     method: ptq
     exclude_lm_head: true
-    weight_clip: true
     weights:
       type: int
       n_bit: 4
