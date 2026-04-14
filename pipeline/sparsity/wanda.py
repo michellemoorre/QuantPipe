@@ -94,10 +94,11 @@ def run_wanda_sparsify(
     if calibration_mode == "sequential":
         setup_kwargs["calibration"] = calibration_mode
 
-    pruning_manager = wanda_backend.setup_modules(
+    pruning_setup = wanda_backend.setup_modules(
         [module for _, module in named_modules],
         **setup_kwargs,
     )
+    pruning_manager = unpack_wanda_setup_result(pruning_setup)
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -174,3 +175,11 @@ def load_wanda_backend() -> Any:
             "Wanda requires qlip.core>=0.2.2 and qlip.algorithms with wanda pruning support."
         ) from exc
     return Wanda
+
+
+def unpack_wanda_setup_result(setup_result: Any) -> Any:
+    if isinstance(setup_result, tuple):
+        if not setup_result:
+            raise RuntimeError("Wanda.setup_modules returned an empty tuple.")
+        return setup_result[0]
+    return setup_result
