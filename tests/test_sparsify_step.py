@@ -185,6 +185,95 @@ def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
     assert "xtx_matrices" not in context.state["runtime"]["sparsity"]
 
 
+def test_sparsify_step_runs_wanda_without_materializing_masks(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    model = TinySparseModel().eval()
+    with torch.no_grad():
+        body_before = model.body.weight.detach().clone()
+        lm_head_before = model.lm_head.weight.detach().clone()
+
+    class FakePruner:
+        def __init__(self, mask: torch.Tensor) -> None:
+            self.mask = mask
+
+    class FakeManager:
+        def __init__(self, modules: list[torch.nn.Linear]) -> None:
+            self._pruners: dict[tuple[torch.nn.Module, str], FakePruner] = {}
+            for module in modules:
+                mask = torch.tensor(
+                    [
+                        [1, 0, 1, 0, 1, 0, 1, 0],
+                        [1, 0, 1, 0, 1, 0, 1, 0],
+                        [1, 0, 1, 0, 1, 0, 1, 0],
+                        [1, 0, 1, 0, 1, 0, 1, 0],
+                    ],
+                    dtype=module.weight.dtype,
+                )
+                module.weight.data = module.weight.data * mask
+                self._pruners[(module, "weight")] = FakePruner(mask)
+
+        def get_pruners(self) -> dict[tuple[torch.nn.Module, str], FakePruner]:
+            return self._pruners
+
+        def remove(self) -> None:
+            return None
+
+    class FakeWanda:
+        @staticmethod
+        def setup_modules(modules: list[torch.nn.Linear], **kwargs) -> FakeManager:
+            assert kwargs["pruning_type"] == "semi-structured"
+            assert kwargs["n"] == 2
+            assert kwargs["m"] == 4
+            assert kwargs["calibration_iterations"] == 2
+            return FakeManager(modules)
+
+    monkeypatch.setattr(
+        "pipeline.sparsity.wanda.load_token_batches",
+        lambda **_: (
+            [{"x": torch.ones(1, 8)}, {"x": torch.full((1, 8), 2.0)}],
+            {"dataset": "toy", "split": "train"},
+        ),
+    )
+    monkeypatch.setattr("pipeline.sparsity.wanda.load_wanda_backend", lambda: FakeWanda)
+
+    context, artifacts = _context(tmp_path, model)
+    sparsify_step(
+        context,
+        {
+            "method": "wanda",
+            "pattern": "2:4",
+            "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 8},
+            "emit_artifacts": ["mask", "dense_weight", "xtx"],
+        },
+        artifacts,
+    )
+
+    assert not torch.allclose(model.body.weight, body_before)
+    assert torch.allclose(model.lm_head.weight, lm_head_before)
+    assert torch.equal(model.body.weight.detach().ne(0).view(4, 2, 4).sum(dim=-1), torch.full((4, 2), 2))
+    assert not (artifacts.step_dir / "mask.pt").exists()
+    assert not (artifacts.step_dir / "mask_meta.json").exists()
+    assert (artifacts.step_dir / "meta.json").exists()
+    assert (artifacts.step_dir / "data_snapshot.json").exists()
+    assert artifacts.metrics["modules"] == 1.0
+    assert artifacts.metrics["n"] == 2
+    assert artifacts.metrics["m"] == 4
+    assert context.state["runtime"]["sparsity"]["method"] == "wanda"
+    assert context.state["runtime"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
+    manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
+    assert manifest_path.exists()
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload["artifact_kinds"] == ["dense_weight", "mask", "xtx"]
+    assert payload["producer_method"] == "wanda"
+    assert [module["name"] for module in payload["modules"]] == ["body"]
+    assert "mask_tensors" not in context.state["runtime"]["sparsity"]
+    assert "dense_weights" not in context.state["runtime"]["sparsity"]
+    assert "xtx_matrices" not in context.state["runtime"]["sparsity"]
+
+
 def test_module_second_order_stats_counts_flattened_token_rows() -> None:
     layer = torch.nn.Linear(4, 2, bias=False)
     stats = ModuleSecondOrderStats(layer)

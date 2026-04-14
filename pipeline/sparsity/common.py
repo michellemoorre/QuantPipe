@@ -212,6 +212,45 @@ def resolve_requested_sparse_artifacts(config: dict[str, Any]) -> set[str]:
     return resolved
 
 
+def collect_pruning_manager_masks(
+    model: Any,
+    pruning_manager: Any,
+    *,
+    collect_masks: bool,
+) -> tuple[dict[str, dict[str, Any]], dict[str, torch.Tensor], int, int]:
+    module_name_by_id = {id(module): name for name, module in iter_named_linear_modules(model)}
+    mask_meta: dict[str, dict[str, Any]] = {}
+    mask_tensors: dict[str, torch.Tensor] = {}
+    total_kept = 0
+    total_params = 0
+
+    for (module, parameter_name), pruner in pruning_manager.get_pruners().items():
+        if parameter_name != "weight":
+            continue
+        module_name = module_name_by_id.get(id(module))
+        if module_name is None:
+            raise RuntimeError("Pruning manager returned a pruned module that is not reachable from model.")
+        mask = pruner.mask.detach().to(dtype=torch.float32).cpu()
+        kept = int(mask.count_nonzero().item())
+        total = int(mask.numel())
+        total_kept += kept
+        total_params += total
+        if collect_masks:
+            mask_tensors[module_name] = mask.to(dtype=torch.bool)
+        mask_meta[module_name] = {
+            "shape": list(mask.shape),
+            "dtype": str(mask.dtype),
+            "kept": kept,
+            "pruned": total - kept,
+            "density": kept / total if total else 0.0,
+        }
+
+    if not mask_meta:
+        raise RuntimeError("Pruning calibration finished without producing any pruning masks.")
+
+    return mask_meta, mask_tensors, total_kept, total_params
+
+
 def write_sparse_artifact_bundle(
     *,
     artifacts: StepArtifacts,
