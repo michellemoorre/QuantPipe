@@ -420,7 +420,7 @@ def resolve_weight_range(weight: torch.Tensor, granularity: Any) -> tuple[torch.
                     f"shape={tuple(weight.shape)} axis={axis} block_size={block_size}"
                 )
             grouped = moved.reshape(moved.shape[0] // block_size, block_size, *moved.shape[1:])
-            reduce_dims = tuple(range(1, grouped.ndim))
+            reduce_dims = (1,)
             xmin = grouped.amin(dim=reduce_dims, keepdim=True)
             xmax = grouped.amax(dim=reduce_dims, keepdim=True)
             repeats = [1, block_size, *([1] * (grouped.ndim - 2))]
