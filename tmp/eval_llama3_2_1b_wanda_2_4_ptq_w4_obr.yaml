@@ -1,0 +1,83 @@
+run:
+  name: eval_llama3_2_1b_wanda_2_4_ptq_w4_obr
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_1b_fp16
+  - step: sparsify
+    name: wanda_2_4
+    use: wanda_2_4
+  - step: quantize
+    name: ptq_w4
+    use: ptq_w4
+  - step: transform
+    name: obr_restore
+    use: obr_restore
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+load:
+  llama3_2_1b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-1B
+    dtype: float16
+    device: cuda
+
+sparsify:
+  wanda_2_4:
+    method: wanda
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    calibration: parallel
+    calibration_iterations: 128
+    emit_artifacts:
+      - mask
+      - dense_weight
+      - xtx
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 128
+      seq_len: 2048
+      sample_mode: joined_random_windows
+
+quantize:
+  ptq_w4:
+    backend: qlip
+    method: ptq
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+
+transform:
+  obr_restore:
+    method: obr
+    artifacts_from: wanda_2_4
+    obr_alpha: 0.5
+    blocksize: 128
+    percdamp: 0.01
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
