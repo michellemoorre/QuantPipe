@@ -1,0 +1,87 @@
+run:
+  name: eval_llama3_1_8b_spinquant_sparsegpt_ptq_w4_match_colleague
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_1_8b_bf16
+  - step: transform
+    name: transform_spinquant
+    use: spinquant_weight_baked_had
+  - step: sparsify
+    name: sparsegpt_2_4
+    use: sparsegpt_2_4_match_colleague
+  - step: quantize
+    name: ptq_w4
+    use: ptq_w4
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+load:
+  llama3_1_8b_bf16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Meta-Llama-3.1-8B
+    dtype: bfloat16
+    device: cuda
+
+transform:
+  spinquant_weight_baked_had:
+    method: spinquant
+    fuse_norms: true
+    residual_mode: weights
+    online_hadamard: true
+    apply_r4: true
+    rotations:
+      r1:
+        mode: hadamard
+      r2:
+        enabled: true
+        mode: hadamard
+
+sparsify:
+  sparsegpt_2_4_match_colleague:
+    method: sparsegpt
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    calibration: parallel
+    calibration_iterations: 256
+    block_size: 64
+    damp_percent: 0.1
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 256
+      seq_len: 1024
+      sample_mode: joined_random_windows
+
+quantize:
+  ptq_w4:
+    backend: qlip
+    method: ptq
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 1024
+    metrics:
+      perplexity: {}
