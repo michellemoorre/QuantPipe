@@ -1,0 +1,96 @@
+run:
+  name: smoke_llama3_2_1b_spinquant_w4a8_materialize_diag
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_1b_fp16
+  - step: transform
+    name: init_rotate
+    use: spinquant_trainable
+  - step: quantize
+    name: ptq_w4a8
+    use: ptq_w4a8_smoke
+  - step: optimize
+    name: optimize_rotate
+    use: spinquant_optimize_smoke
+  - step: eval
+    name: eval_ppl_runtime
+    use: wiki_ppl_smoke
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl_materialized
+    use: wiki_ppl_smoke
+
+load:
+  llama3_2_1b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-1B
+    dtype: float16
+    device: cuda
+
+transform:
+  spinquant_trainable:
+    method: rotate
+    fuse_norms: true
+    trainable: true
+    apply_r4: true
+    rotations:
+      r1:
+        mode: hadamard
+      r2:
+        enabled: true
+        mode: hadamard
+
+quantize:
+  ptq_w4a8_smoke:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 16
+      seq_len: 512
+      sample_mode: joined_random_windows
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity: per-channel
+    activations:
+      type: int
+      n_bit: 8
+      symmetric: true
+      granularity: per-token
+
+optimize:
+  spinquant_optimize_smoke:
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 16
+      seq_len: 512
+      sample_mode: joined_random_windows
+    optimizer:
+      name: cayley_sgd
+      lr: 1.5e-3
+      momentum: 0.9
+    epochs: 1
+    max_steps: 8
+    grad_clip_norm: 1.0
+
+eval:
+  wiki_ppl_smoke:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
