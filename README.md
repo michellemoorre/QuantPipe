@@ -195,8 +195,8 @@ TensorBoard logs only numeric metrics. Descriptive configuration values stay in 
 Do not run the research stack locally on the laptop. The supported execution path is the
 long-lived TheStage container described below.
 
-Use `configs/canonical/...` for the main comparison surface and `configs/MLX.Sparse/...` for
-the current sparse/OBR recipes.
+Use `configs/canonical/...` for the main comparison surface, `configs/smoke/...` for quick
+post-refactor regression checks, and `configs/MLX.Sparse/...` for the current sparse/OBR recipes.
 
 ## TheStage Usage
 
