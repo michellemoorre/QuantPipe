@@ -513,7 +513,7 @@ def test_optimize_step_runs_with_runtime_sparsity_and_quantization_groups(
         },
         _sparsify_artifacts(tmp_path),
     )
-    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _spin_batches())
     artifacts = _artifacts(tmp_path)
 
     optimize_step(
