@@ -110,6 +110,7 @@ def finalize_sparsify_outputs(
     context: RunContext,
     artifacts: StepArtifacts,
     method: str,
+    mode: str,
     pruning_type: str,
     scheme_meta: dict[str, Any],
     exclude: set[str],
@@ -123,6 +124,7 @@ def finalize_sparsify_outputs(
     meta = {
         "method": method,
         "step_kind": "sparsify",
+        "mode": mode,
         "pruning_type": pruning_type,
         "scheme": scheme_meta,
         "excluded_modules": sorted(exclude),
@@ -134,6 +136,7 @@ def finalize_sparsify_outputs(
 
     runtime_payload = {
         "method": method,
+        "mode": mode,
         "pruning_type": pruning_type,
         "scheme": scheme_meta,
         "materialized": materialized,

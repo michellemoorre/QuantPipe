@@ -4,8 +4,9 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.sparsity.magnitude import materialize_runtime_magnitude
 from pipeline.quantization.materialize import materialize_quantized_model
-from pipeline.transforms.rotations import materialize_spinquant
+from pipeline.transforms.rotations import materialize_rotate_runtime
 
 
 def materialize_step(context: RunContext, config: dict[str, object], artifacts: StepArtifacts) -> None:
@@ -19,46 +20,31 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
 
     rotate_meta: dict[str, Any]
     if isinstance(rotate_runtime, dict) and _rotate_requires_materialization(rotate_runtime):
-        rotate_dir = artifacts.step_dir / "rotate"
-        rotate_dir.mkdir(parents=True, exist_ok=True)
-        rotate_rotation_path = rotate_dir / "rotation.pt"
-        rotations_payload = _extract_rotate_payload(model, rotate_runtime)
-
-        if rotations_payload["R1"] is not None:
-            import torch
-
-            torch.save(rotations_payload, rotate_rotation_path)
-            materialized_paths.append(str(rotate_rotation_path))
-
-        rotate_meta = materialize_spinquant(
+        rotate_result = materialize_rotate_runtime(
             model,
-            rotations=rotate_runtime,
-            apply_r4=(
-                bool(rotate_runtime.get("apply_r4"))
-                if rotate_runtime.get("apply_r4") is not None
-                else None
-            ),
+            rotate_runtime,
+            artifacts.step_dir / "rotate",
         )
+        rotate_meta = rotate_result["meta"]
+        materialized_paths.extend(rotate_result["materialized_paths"])
         context.record_runtime_value(
             "transforms",
             "rotate",
-            {
-                **rotate_runtime,
-                **rotate_meta,
-                "materialized": bool(rotate_meta.get("materialized")),
-                "path": (
-                    rotate_rotation_path
-                    if rotations_payload["R1"] is not None
-                    else rotate_runtime.get("path")
-                ),
-                "R1": rotations_payload["R1"],
-                "R2": list(rotations_payload["R2"]),
-                "down_proj_hadamard_hooks": None,
-                "hooks_active": False,
-            },
+            rotate_result["runtime_update"],
         )
     else:
         rotate_meta = {"materialized": False}
+
+    sparsity_namespace = context.runtime_namespace("sparsity")
+    sparsity_payload = (
+        {}
+        if not isinstance(sparsity_namespace, dict)
+        else dict(sparsity_namespace)
+    )
+    pending_runtime_sparsity = (
+        sparsity_payload.get("mode") == "runtime"
+        and not bool(sparsity_payload.get("materialized", False))
+    )
 
     quantization_namespace = context.runtime_namespace("quantization")
     quantization_payload = (
@@ -66,6 +52,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         if not isinstance(quantization_namespace, dict)
         else dict(quantization_namespace)
     )
+    qlip_dir: Path | None = None
 
     if quantization_payload.get("backend") == "qlip":
         if (
@@ -75,6 +62,11 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
             raise RuntimeError(
                 "materialize.save_full_state is unsupported after a post-quantize weight rewrite such as OBR."
             )
+        if bool(config.get("save_full_state", False)) and pending_runtime_sparsity:
+            raise RuntimeError(
+                "materialize.save_full_state is unsupported while runtime sparsity still needs to be baked into weights."
+            )
+
         qlip_dir = artifacts.step_dir / "qlip"
         qlip_dir.mkdir(parents=True, exist_ok=True)
         qlip_meta = materialize_quantized_model(
@@ -82,7 +74,10 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
             quantization_payload,
             qlip_dir,
             save_full_state=bool(config.get("save_full_state", False)),
-            save_model_state=bool(config.get("save_model_state", False)),
+            save_model_state=(
+                bool(config.get("save_model_state", False))
+                and not pending_runtime_sparsity
+            ),
         )
         serialized_paths = {
             key: (str(path) if path is not None else None)
@@ -115,12 +110,41 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     else:
         qlip_meta = {"quantization_manager_removed": False}
 
+    if pending_runtime_sparsity:
+        sparsity_result = materialize_runtime_magnitude(sparsity_payload)
+        sparsity_meta = sparsity_result["meta"]
+        context.replace_runtime_namespace(
+            "sparsity",
+            sparsity_result["runtime_update"],
+        )
+    else:
+        sparsity_meta = {"materialized": bool(sparsity_payload.get("materialized", False))}
+
+    if bool(config.get("save_model_state", False)) and pending_runtime_sparsity:
+        import torch
+
+        model_state_path = (
+            (qlip_dir / "model_state_dict.pt")
+            if qlip_dir is not None
+            else (artifacts.step_dir / "model_state_dict.pt")
+        )
+        torch.save(model.state_dict(), model_state_path)
+        materialized_paths.append(str(model_state_path))
+        if qlip_dir is not None:
+            qlip_meta["model_state_path"] = str(model_state_path)
+            context.record_runtime_value(
+                "quantization",
+                "model_state_path",
+                str(model_state_path),
+            )
+
     meta = {
         "step_kind": "materialize",
         "materialized_paths": materialized_paths,
         "transforms": {
             "rotate": rotate_meta,
         },
+        "sparsity": sparsity_meta,
         "quantization": qlip_meta,
         "config": dict(config),
     }
@@ -133,6 +157,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     artifacts.metrics["quantization_manager_removed"] = float(
         bool(qlip_meta.get("quantization_manager_removed"))
     )
+    artifacts.metrics["sparsity_materialized"] = float(bool(sparsity_meta.get("materialized")))
 
 
 def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
@@ -144,34 +169,3 @@ def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
         or rotate_runtime.get("R1") is not None
         or rotate_runtime.get("path") is not None
     )
-
-
-def _extract_rotate_payload(
-    model: Any,
-    rotate_runtime: dict[str, Any],
-) -> dict[str, Any]:
-    rotations_payload = {
-        "R1": None,
-        "R2": [],
-    }
-    if hasattr(model, "_sq_R1"):
-        rotations_payload["R1"] = model._sq_R1.detach().cpu()
-        r2_names = sorted(
-            [
-                name
-                for name in model._parameters.keys()
-                if name.startswith("_sq_R2_")
-            ],
-            key=lambda item: int(item.rsplit("_", 1)[1]),
-        )
-        rotations_payload["R2"] = [getattr(model, name).detach().cpu() for name in r2_names]
-        return rotations_payload
-
-    raw_r1 = rotate_runtime.get("R1")
-    if raw_r1 is not None:
-        rotations_payload["R1"] = raw_r1.detach().cpu()
-    rotations_payload["R2"] = [
-        tensor.detach().cpu()
-        for tensor in (rotate_runtime.get("R2") or [])
-    ]
-    return rotations_payload

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.optimize import (
     CayleySGD,
     _build_optimizer,
@@ -139,6 +140,12 @@ def _artifacts(tmp_path: Path) -> StepArtifacts:
     step_dir = tmp_path / "run" / "steps" / "optimize"
     step_dir.mkdir(parents=True, exist_ok=True)
     return StepArtifacts(step_name="optimize", step_dir=step_dir)
+
+
+def _sparsify_artifacts(tmp_path: Path) -> StepArtifacts:
+    step_dir = tmp_path / "run" / "steps" / "sparsify"
+    step_dir.mkdir(parents=True, exist_ok=True)
+    return StepArtifacts(step_name="sparsify", step_dir=step_dir)
 
 
 def _context(tmp_path: Path, model: torch.nn.Module) -> RunContext:
@@ -417,3 +424,102 @@ def test_trainable_r2_parametrization_uses_live_model_parameter() -> None:
     after = model.model.layers[0].self_attn.v_proj.weight.detach().clone()
 
     assert not torch.allclose(before, after)
+
+
+def test_optimize_step_runs_with_runtime_magnitude_sparsity(tmp_path: Path, monkeypatch) -> None:
+    torch.manual_seed(0)
+    model = TinySpinLM()
+    fuse_layer_norms(model)
+    for param in model.parameters():
+        param.data = param.data.clone()
+
+    context = _context(tmp_path, model)
+    transform_artifacts = _artifacts(tmp_path)
+    _setup_trainable_r1(
+        model,
+        context,
+        {"method": "rotate", "fuse_norms": True, "apply_r4": True},
+        {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
+        transform_artifacts,
+    )
+    r1_before = model._sq_R1.detach().clone()
+    sparsify_step(
+        context,
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "pattern": "2:4",
+        },
+        _sparsify_artifacts(tmp_path),
+    )
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+
+    optimize_step(
+        context,
+        {
+            "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 4},
+            "optimizer": {"name": "adamw", "lr": 5e-2},
+            "epochs": 1,
+            "max_steps": 1,
+        },
+        _artifacts(tmp_path),
+    )
+
+    assert not torch.allclose(model._sq_R1, r1_before)
+    assert context.runtime_namespace("sparsity")["mode"] == "runtime"
+    assert context.runtime_namespace("sparsity")["hooks_active"] is True
+    assert context.runtime_namespace("sparsity")["materialized"] is False
+
+
+def test_optimize_step_runs_with_runtime_sparsity_and_quantization_groups(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    torch.manual_seed(0)
+    model = TinySpinLM()
+    fuse_layer_norms(model)
+    for param in model.parameters():
+        param.data = param.data.clone()
+
+    context = _context(tmp_path, model)
+    transform_artifacts = _artifacts(tmp_path)
+    _setup_trainable_r1(
+        model,
+        context,
+        {"method": "rotate", "fuse_norms": True, "apply_r4": True},
+        {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
+        transform_artifacts,
+    )
+    model.lm_head.weight.requires_grad_(True)
+    context.runtime_namespace("quantization").update(
+        {
+            "backend": "qlip",
+            "param_groups": [{"params": [model.lm_head.weight], "lr": 1e-3}],
+        }
+    )
+    sparsify_step(
+        context,
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "pattern": "2:4",
+        },
+        _sparsify_artifacts(tmp_path),
+    )
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    artifacts = _artifacts(tmp_path)
+
+    optimize_step(
+        context,
+        {
+            "data": {"dataset": "toy", "split": "train", "n_samples": 2, "seq_len": 4},
+            "optimizer": {"name": "adamw", "lr": 5e-2},
+            "epochs": 1,
+            "max_steps": 1,
+            "manager_param_groups": ["quantization"],
+        },
+        artifacts,
+    )
+
+    assert artifacts.metrics["manager_param_groups"] == 1.0
+    assert context.runtime_namespace("sparsity")["hooks_active"] is True

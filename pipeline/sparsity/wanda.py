@@ -137,6 +137,7 @@ def run_wanda_sparsify(
         context=context,
         artifacts=artifacts,
         method="wanda",
+        mode="immediate",
         pruning_type=pruning_type,
         scheme_meta=scheme_meta,
         exclude=exclude,

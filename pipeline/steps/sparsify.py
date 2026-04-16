@@ -8,6 +8,11 @@ from pipeline.sparsity.wanda import run_wanda_sparsify
 
 def sparsify_step(context: RunContext, config: dict[str, object], artifacts: StepArtifacts) -> None:
     method = str(config.get("method", "")).lower()
+    mode = str(config.get("mode", "immediate")).lower()
+    if mode not in {"immediate", "runtime"}:
+        raise ValueError("sparsify.mode must be either 'immediate' or 'runtime'.")
+    if mode != "immediate" and method != "magnitude":
+        raise ValueError("sparsify mode=runtime is currently supported only for method=magnitude.")
     if method == "magnitude":
         run_magnitude_sparsify(context, config, artifacts)
         return

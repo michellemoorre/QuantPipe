@@ -127,6 +127,7 @@ def test_sparsify_step_records_magnitude_meta_with_materialized_weights(tmp_path
     assert not (artifacts.step_dir / "mask_meta.json").exists()
     assert (artifacts.step_dir / "meta.json").exists()
     sparsity_meta = context.state["runtime"]["sparsity"]
+    assert sparsity_meta["mode"] == "immediate"
     assert sparsity_meta["materialized"] is True
     assert sparsity_meta["modules"] == ["body"]
     assert artifacts.metrics["modules"] == 1.0
@@ -211,6 +212,7 @@ def test_sparsify_step_runs_sparsegpt_with_materialized_weights(
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "sparsegpt"
+    assert context.state["runtime"]["sparsity"]["mode"] == "immediate"
     assert context.state["runtime"]["sparsity"]["materialized"] is True
     assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
@@ -300,6 +302,7 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "wanda"
+    assert context.state["runtime"]["sparsity"]["mode"] == "immediate"
     assert context.state["runtime"]["sparsity"]["materialized"] is True
     assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
@@ -320,3 +323,76 @@ def test_module_second_order_stats_counts_flattened_token_rows() -> None:
     stats.add_batch(torch.ones(2, 3, 4))
 
     assert stats.nsamples == 6
+
+
+def test_sparsify_step_runtime_magnitude_preserves_weights_and_masks_forward(
+    tmp_path: Path,
+) -> None:
+    model = TinySparseModel().eval()
+    inputs = torch.ones(2, 8)
+    dense_output = model(inputs).logits.detach().clone()
+    body_before = model.body.weight.detach().clone()
+
+    context, artifacts = _context(tmp_path, model)
+    sparsify_step(
+        context,
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "pattern": "2:4",
+        },
+        artifacts,
+    )
+
+    runtime_state = context.state["runtime"]["sparsity"]
+    sparse_output = model(inputs).logits.detach().clone()
+
+    assert runtime_state["method"] == "magnitude"
+    assert runtime_state["mode"] == "runtime"
+    assert runtime_state["materialized"] is False
+    assert runtime_state["hooks_active"] is True
+    assert runtime_state["modules"] == ["body"]
+    assert runtime_state["param_groups"] == []
+    assert torch.allclose(model.body.weight, body_before)
+    assert not torch.allclose(dense_output, sparse_output)
+
+
+def test_sparsify_step_runtime_magnitude_rejects_unstructured(tmp_path: Path) -> None:
+    model = TinySparseModel().eval()
+    context, artifacts = _context(tmp_path, model)
+
+    try:
+        sparsify_step(
+            context,
+            {
+                "method": "magnitude",
+                "mode": "runtime",
+                "pruning_type": "unstructured",
+                "sparsity": 0.5,
+            },
+            artifacts,
+        )
+    except ValueError as exc:
+        assert "only semi-structured n:m" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError")
+
+
+def test_sparsify_step_rejects_runtime_mode_for_non_magnitude(tmp_path: Path) -> None:
+    model = TinySparseModel().eval()
+    context, artifacts = _context(tmp_path, model)
+
+    try:
+        sparsify_step(
+            context,
+            {
+                "method": "wanda",
+                "mode": "runtime",
+                "pattern": "2:4",
+            },
+            artifacts,
+        )
+    except ValueError as exc:
+        assert "supported only for method=magnitude" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError")

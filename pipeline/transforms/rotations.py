@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typing
 import weakref
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -900,6 +901,46 @@ def materialize_spinquant(
     }
 
 
+def materialize_rotate_runtime(
+    model: nn.Module,
+    rotate_runtime: dict[str, typing.Any],
+    output_dir: Path,
+) -> dict[str, typing.Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rotation_path = output_dir / "rotation.pt"
+    rotations_payload = _extract_rotate_payload(model, rotate_runtime)
+    materialized_paths: list[str] = []
+
+    if rotations_payload["R1"] is not None:
+        torch.save(rotations_payload, rotation_path)
+        materialized_paths.append(str(rotation_path))
+
+    rotate_meta = materialize_spinquant(
+        model,
+        rotations=rotate_runtime,
+        apply_r4=(
+            bool(rotate_runtime.get("apply_r4"))
+            if rotate_runtime.get("apply_r4") is not None
+            else None
+        ),
+    )
+    runtime_update = {
+        **rotate_runtime,
+        **rotate_meta,
+        "materialized": bool(rotate_meta.get("materialized")),
+        "path": rotation_path if rotations_payload["R1"] is not None else rotate_runtime.get("path"),
+        "R1": rotations_payload["R1"],
+        "R2": list(rotations_payload["R2"]),
+        "down_proj_hadamard_hooks": None,
+        "hooks_active": False,
+    }
+    return {
+        "meta": rotate_meta,
+        "runtime_update": runtime_update,
+        "materialized_paths": materialized_paths,
+    }
+
+
 def _remove_spinquant_manager(model: nn.Module, attr_name: str) -> bool:
     manager = getattr(model, attr_name, None)
     if manager is None:
@@ -930,3 +971,27 @@ def _drop_spinquant_parameters(model: nn.Module) -> list[str]:
             delattr(model, name)
             removed.append(name)
     return removed
+
+
+def _extract_rotate_payload(
+    model: nn.Module,
+    rotate_runtime: dict[str, typing.Any],
+) -> dict[str, typing.Any]:
+    rotations_payload = {
+        "R1": None,
+        "R2": [],
+    }
+    if hasattr(model, "_sq_R1"):
+        rotations_payload["R1"] = model._sq_R1.detach().cpu()
+        r2_names = _spinquant_r2_parameter_names(model)
+        rotations_payload["R2"] = [getattr(model, name).detach().cpu() for name in r2_names]
+        return rotations_payload
+
+    raw_r1 = rotate_runtime.get("R1")
+    if raw_r1 is not None:
+        rotations_payload["R1"] = raw_r1.detach().cpu()
+    rotations_payload["R2"] = [
+        tensor.detach().cpu()
+        for tensor in (rotate_runtime.get("R2") or [])
+    ]
+    return rotations_payload

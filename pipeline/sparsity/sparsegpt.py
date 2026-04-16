@@ -141,6 +141,7 @@ def run_sparsegpt_sparsify(
         context=context,
         artifacts=artifacts,
         method="sparsegpt",
+        mode="immediate",
         pruning_type=pruning_type,
         scheme_meta=scheme_meta,
         exclude=exclude,

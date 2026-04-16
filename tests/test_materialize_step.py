@@ -5,6 +5,7 @@ from pathlib import Path
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.materialize import materialize_step
 from pipeline.steps.transform import _setup_trainable_r1
 from pipeline.transforms.rotations import fuse_layer_norms
@@ -232,3 +233,102 @@ def test_materialize_step_bakes_trainable_rotate_into_plain_weights(tmp_path: Pa
     assert artifacts.metrics["rotate_materialized"] == 1.0
     assert artifacts.metrics["rotate_parametrized_modules_removed"] == 7.0
     assert (artifacts.step_dir / "rotate" / "rotation.pt").exists()
+
+
+def test_materialize_step_bakes_runtime_magnitude_sparsity(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    context = _rotate_context(tmp_path)
+    model = context.state["model"]
+
+    with torch.no_grad():
+        model.model.layers[0].self_attn.q_proj.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 4.0, 2.0, 3.0],
+                    [8.0, 7.0, 6.0, 5.0],
+                    [0.0, 1.0, 0.0, 2.0],
+                    [1.0, 1.5, 2.0, 2.5],
+                ]
+            )
+        )
+
+    q_proj_before = model.model.layers[0].self_attn.q_proj.weight.detach().clone()
+    sparsify_step(
+        context,
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "pattern": "2:4",
+        },
+        artifacts,
+    )
+
+    assert torch.allclose(model.model.layers[0].self_attn.q_proj.weight, q_proj_before)
+    assert context.runtime_namespace("sparsity")["materialized"] is False
+    assert context.runtime_namespace("sparsity")["hooks_active"] is True
+
+    materialize_step(context, {}, artifacts)
+
+    q_proj_blocks = model.model.layers[0].self_attn.q_proj.weight.detach().ne(0).view(4, 1, 4)
+    assert torch.equal(q_proj_blocks.sum(dim=-1), torch.full((4, 1), 2))
+    assert context.runtime_namespace("sparsity")["materialized"] is True
+    assert context.runtime_namespace("sparsity")["hooks_active"] is False
+    assert artifacts.metrics["sparsity_materialized"] == 1.0
+
+
+def test_materialize_step_handles_rotate_plus_runtime_sparsity(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    context = _rotate_context(tmp_path)
+    model = context.state["model"]
+    q_proj = model.model.layers[0].self_attn.q_proj
+
+    _setup_trainable_r1(
+        model,
+        context,
+        {"method": "rotate", "fuse_norms": True, "apply_r4": True},
+        {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
+        artifacts,
+    )
+    activate_optimization_runtime(context)
+    sparsify_step(
+        context,
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "pattern": "2:4",
+        },
+        artifacts,
+    )
+
+    assert torch.nn.utils.parametrize.is_parametrized(q_proj, "weight")
+    assert context.runtime_namespace("sparsity")["hooks_active"] is True
+
+    materialize_step(context, {}, artifacts)
+
+    assert not torch.nn.utils.parametrize.is_parametrized(q_proj, "weight")
+    q_proj_blocks = q_proj.weight.detach().ne(0).view(4, 1, 4)
+    assert torch.equal(q_proj_blocks.sum(dim=-1), torch.full((4, 1), 2))
+    assert context.runtime_namespace("transforms")["rotate"]["materialized"] is True
+    assert context.runtime_namespace("sparsity")["materialized"] is True
+    assert context.runtime_namespace("sparsity")["hooks_active"] is False
+
+
+def test_materialize_step_rejects_full_state_when_runtime_sparsity_is_pending(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    context = _context(tmp_path)
+    context.runtime_namespace("sparsity").update(
+        {
+            "method": "magnitude",
+            "mode": "runtime",
+            "materialized": False,
+            "runtime": object(),
+            "hooks_active": True,
+        }
+    )
+
+    try:
+        materialize_step(context, {"save_full_state": True}, artifacts)
+    except RuntimeError as exc:
+        assert "runtime sparsity still needs to be baked" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
