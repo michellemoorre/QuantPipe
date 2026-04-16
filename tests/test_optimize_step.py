@@ -317,7 +317,7 @@ def test_optimize_step_activates_generic_runtime(tmp_path: Path, monkeypatch) ->
         def activate(self, context: RunContext) -> None:
             self.calls += 1
 
-    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _spin_batches())
 
     model = TinyAdapterLM()
     context = _context(tmp_path, model)
@@ -459,7 +459,7 @@ def test_optimize_step_runs_with_runtime_magnitude_sparsity(tmp_path: Path, monk
         },
         _sparsify_artifacts(tmp_path),
     )
-    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _spin_batches())
 
     optimize_step(
         context,
