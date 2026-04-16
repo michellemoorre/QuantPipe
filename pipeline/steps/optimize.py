@@ -17,6 +17,24 @@ from pipeline.transforms.spinquant_runtime import (
 )
 
 
+def _ensure_torch_pytree_compat() -> None:
+    """Bridge older torch builds with newer transformers expectations.
+
+    Some container images expose `torch.utils._pytree._register_pytree_node`
+    but not the public `register_pytree_node` name expected by newer
+    `transformers` imports that are pulled in during optimizer construction.
+    """
+
+    pytree = getattr(torch.utils, "_pytree", None)
+    if pytree is None:
+        return
+    if hasattr(pytree, "register_pytree_node"):
+        return
+    fallback = getattr(pytree, "_register_pytree_node", None)
+    if fallback is not None:
+        setattr(pytree, "register_pytree_node", fallback)
+
+
 def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
     model = context.state.get("model")
     tokenizer = context.state.get("tokenizer")
@@ -378,6 +396,7 @@ def _build_optimizer(
     *,
     extra_param_groups: list[dict[str, Any]] | None = None,
 ) -> torch.optim.Optimizer | None:
+    _ensure_torch_pytree_compat()
     extra_param_groups = list(extra_param_groups or [])
     if not named_params and not extra_param_groups:
         return None

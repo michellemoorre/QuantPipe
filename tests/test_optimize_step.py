@@ -183,16 +183,50 @@ def test_build_optimizer_creates_cayley_and_euclidean_groups() -> None:
         ("adapter_projector", model.adapter_projector),
         ("adapter_B", model.adapter_B),
     ]
+    captured: dict[str, object] = {}
 
-    optimizer = _build_optimizer(
-        named_params,
-        {"name": "cayley_sgd", "lr": 1e-2, "momentum": 0.1},
-        {"adapter_projector"},
-    )
+    class FakeCayleyOptimizer:
+        def __init__(
+            self,
+            groups,
+            *,
+            lr: float,
+            momentum: float,
+            dampening: float,
+            weight_decay: float,
+            nesterov: bool,
+        ) -> None:
+            captured["groups"] = list(groups)
+            captured["kwargs"] = {
+                "lr": lr,
+                "momentum": momentum,
+                "dampening": dampening,
+                "weight_decay": weight_decay,
+                "nesterov": nesterov,
+            }
+            self.param_groups = list(groups)
 
-    assert isinstance(optimizer, CayleySGD)
+    original_cls = _build_optimizer.__globals__["CayleySGD"]
+    _build_optimizer.__globals__["CayleySGD"] = FakeCayleyOptimizer
+    try:
+        optimizer = _build_optimizer(
+            named_params,
+            {"name": "cayley_sgd", "lr": 1e-2, "momentum": 0.1},
+            {"adapter_projector"},
+        )
+    finally:
+        _build_optimizer.__globals__["CayleySGD"] = original_cls
+
+    assert isinstance(optimizer, FakeCayleyOptimizer)
     assert len(optimizer.param_groups) == 2
     assert {group["stiefel"] for group in optimizer.param_groups} == {True, False}
+    assert captured["kwargs"] == {
+        "lr": 1e-2,
+        "momentum": 0.1,
+        "dampening": 0.0,
+        "weight_decay": 0.0,
+        "nesterov": False,
+    }
 
 
 def test_optimize_step_updates_only_selected_adapter_params(tmp_path: Path, monkeypatch) -> None:

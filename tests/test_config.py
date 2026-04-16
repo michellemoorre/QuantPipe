@@ -97,6 +97,13 @@ pipeline:
         load_config(config_path)
 
 
+def test_legacy_stage_config_directories_are_removed() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+
+    assert not repo_root.joinpath("configs", "stage1").exists()
+    assert not repo_root.joinpath("configs", "stage2").exists()
+
+
 def test_stage_configs_do_not_use_legacy_prepare_entries() -> None:
     repo_root = Path(__file__).resolve().parents[1]
 

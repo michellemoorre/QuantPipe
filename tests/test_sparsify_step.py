@@ -26,6 +26,38 @@ class TinySparseModel(torch.nn.Module):
         return SimpleNamespace(logits=logits)
 
 
+def _fake_magnitude_backend() -> dict[str, object]:
+    def scheme_cls(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    def magnitude_unstructured(weight: torch.Tensor, scheme: SimpleNamespace) -> torch.Tensor:
+        keep = int(round(weight.numel() * (1.0 - float(scheme.sparsity))))
+        if keep <= 0:
+            return torch.zeros_like(weight)
+        flat = weight.abs().reshape(-1)
+        threshold = flat.topk(keep).values.min()
+        return (weight.abs() >= threshold).to(dtype=weight.dtype)
+
+    def magnitude_semi_structured(weight: torch.Tensor, scheme: SimpleNamespace) -> torch.Tensor:
+        n = int(scheme.n)
+        m = int(scheme.m)
+        if weight.ndim != 2 or weight.shape[1] % m != 0:
+            raise ValueError("fake semi-structured backend expects 2D weights divisible by block width.")
+        mask = torch.zeros_like(weight, dtype=torch.bool)
+        for row in range(weight.shape[0]):
+            for start in range(0, weight.shape[1], m):
+                block = weight[row, start : start + m].abs()
+                keep_idx = torch.topk(block, k=n).indices
+                mask[row, start : start + m][keep_idx] = True
+        return mask.to(dtype=weight.dtype)
+
+    return {
+        "scheme_cls": scheme_cls,
+        "unstructured": magnitude_unstructured,
+        "semi_structured": magnitude_semi_structured,
+    }
+
+
 def _context(tmp_path: Path, model: torch.nn.Module) -> tuple[RunContext, StepArtifacts]:
     context = RunContext(
         run_name="sparse-test",
@@ -41,12 +73,16 @@ def _context(tmp_path: Path, model: torch.nn.Module) -> tuple[RunContext, StepAr
     return context, artifacts
 
 
-def test_magnitude_mask_keeps_expected_n_per_block() -> None:
+def test_magnitude_mask_keeps_expected_n_per_block(monkeypatch) -> None:
     weight = torch.tensor(
         [
             [1.0, 4.0, 2.0, 3.0, 0.5, 0.4, 0.3, 0.2],
             [8.0, 7.0, 6.0, 5.0, 1.0, 2.0, 3.0, 4.0],
         ]
+    )
+    monkeypatch.setattr(
+        "pipeline.sparsity.magnitude.load_magnitude_backend",
+        _fake_magnitude_backend,
     )
 
     mask = _magnitude_semi_structured_mask(weight, n=2, m=4)
@@ -55,7 +91,7 @@ def test_magnitude_mask_keeps_expected_n_per_block() -> None:
     assert torch.equal(blocks.sum(dim=-1), torch.full((2, 2), 2.0))
 
 
-def test_sparsify_step_records_magnitude_meta_with_materialized_weights(tmp_path: Path) -> None:
+def test_sparsify_step_records_magnitude_meta_with_materialized_weights(tmp_path: Path, monkeypatch) -> None:
     model = TinySparseModel().eval()
     with torch.no_grad():
         model.body.weight.copy_(
@@ -69,6 +105,10 @@ def test_sparsify_step_records_magnitude_meta_with_materialized_weights(tmp_path
             )
         )
         lm_head_before = model.lm_head.weight.detach().clone()
+    monkeypatch.setattr(
+        "pipeline.sparsity.magnitude.load_magnitude_backend",
+        _fake_magnitude_backend,
+    )
 
     context, artifacts = _context(tmp_path, model)
     sparsify_step(

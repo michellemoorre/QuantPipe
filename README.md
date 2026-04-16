@@ -4,7 +4,7 @@ YAML-driven research pipeline for model transforms, sparsity, quantization, and 
 
 The intended operator flow is:
 - write a config
-- run it locally with `uv` or remotely on TheStage
+- run it on TheStage
 - inspect resolved configs and artifacts under the run directory
 
 ## Main Concepts
@@ -12,14 +12,15 @@ The intended operator flow is:
 Public pipeline steps:
 - `load`
 - `transform`
-- `train`
-- `sparsify`
 - `quantize`
+- `sparsify`
+- `optimize`
+- `obr`
 - `materialize`
 - `eval`
 
 Current focus areas:
-- SpinQuant-style transform and training paths
+- rotate/SpinQuant-style transform and optimization paths
 - magnitude pruning and SparseGPT
 - QLIP-backed PTQ
 - `lm_eval` benchmarks and debug/research perplexity
@@ -131,11 +132,14 @@ Current responsibilities:
 - optionally persist full quantization state via `QlipConfig`
 - optionally save the resulting plain model state dict
 
-Recommended pattern before benchmarking:
+Recommended primitive pattern before benchmarking:
 
 ```yaml
-load -> transform -> train -> sparsify -> quantize -> materialize -> eval
+load -> transform -> optional sparsify -> optional quantize -> optional optimize -> materialize -> eval
 ```
+
+Recipe-style methods that do not fit the primitive path cleanly should use dedicated top-level
+steps such as `obr`.
 
 ## Evaluation
 
