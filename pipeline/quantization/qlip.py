@@ -2,13 +2,89 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
 import pipeline.logging as log
+from pipeline.quantization.spinquant_ptq import ActQuantizer
 from pipeline.selectors import (
     filter_named_modules,
     is_excluded_module_name,
     iter_named_linear_modules,
     resolve_excluded_module_names,
 )
+
+try:
+    from qlip.adapters import BaseAdapter
+except ImportError:  # pragma: no cover - local unit tests may not have qlip installed
+    class BaseAdapter(torch.nn.Module):
+        def __init__(self, detach_input: bool = False) -> None:
+            super().__init__()
+            self.detach_input = detach_input
+            self.enabled = True
+
+        def enable(self, value: bool) -> None:
+            self.enabled = value
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if not self.enabled:
+                return x.detach() if self.detach_input else x
+            if self.detach_input:
+                x = x.detach()
+            return self.apply_adapter(x)
+
+        def apply_adapter(self, x: torch.Tensor) -> torch.Tensor:
+            raise NotImplementedError
+
+
+class SpinQuantActivationAdapter(BaseAdapter):
+    """Dynamic groupwise activation quantization matching SpinQuant semantics."""
+
+    def __init__(self, bits: int, groupsize: int = -1, sym: bool = True) -> None:
+        super().__init__(detach_input=False)
+        self.bits = int(bits)
+        self.groupsize = int(groupsize)
+        self.sym = bool(sym)
+        self.register_buffer("_sq_bits", torch.tensor(self.bits, dtype=torch.int32))
+        self.register_buffer("_sq_groupsize", torch.tensor(self.groupsize, dtype=torch.int32))
+        self.register_buffer("_sq_sym", torch.tensor(int(self.sym), dtype=torch.int32))
+        self.quantizer = ActQuantizer()
+        self.quantizer.configure(bits=self.bits, groupsize=self.groupsize, sym=self.sym)
+
+    def apply_adapter(self, x: torch.Tensor) -> torch.Tensor:
+        return self.quantizer(x)
+
+
+class CompositeQuantizationManager:
+    """Keep QLIP quantization manager and auxiliary adapter managers in one runtime handle."""
+
+    def __init__(
+        self,
+        primary_manager: Any,
+        *,
+        persistent_aux_managers: list[Any] | None = None,
+        removable_aux_managers: list[Any] | None = None,
+    ) -> None:
+        self.primary_manager = primary_manager
+        self.persistent_aux_managers = list(persistent_aux_managers or [])
+        self.removable_aux_managers = list(removable_aux_managers or [])
+
+    def make_param_groups(self, model: Any) -> Any:
+        make_param_groups = getattr(self.primary_manager, "make_param_groups", None)
+        if not callable(make_param_groups):
+            return []
+        return make_param_groups(model)
+
+    def remove(self, leave_parametrized: bool = False) -> None:
+        remove = getattr(self.primary_manager, "remove", None)
+        if callable(remove):
+            remove(leave_parametrized=leave_parametrized)
+
+        aux_managers = [] if leave_parametrized else self.persistent_aux_managers
+        aux_managers = [*aux_managers, *self.removable_aux_managers]
+        for manager in aux_managers:
+            aux_remove = getattr(manager, "remove", None)
+            if callable(aux_remove):
+                aux_remove(leave_parametrized=leave_parametrized)
 
 
 def describe_qlip_quantization(config: dict[str, Any]) -> str:
@@ -28,8 +104,33 @@ def requires_qlip_calibration(model: Any, config: dict[str, Any]) -> bool:
     if quantization_mode != "dynamic":
         return True
 
-    rotate_meta = getattr(model, "_rotate_meta", None) or {}
-    return bool(rotate_meta) and not rotate_meta.get("baseline_only")
+    weights_cfg = config["weights"]
+    activations_cfg = resolve_activation_config(config)
+    except_layers = resolve_excluded_linear_layer_names(model, config)
+    shared_kwargs = {
+        "weights_scheme": {
+            "type": weights_cfg["type"],
+            "n_bit": int(weights_cfg["n_bit"]),
+            "symmetric": bool(weights_cfg["symmetric"]),
+        },
+        "weights_granularity": weights_cfg["granularity"],
+        "activations_scheme": {
+            "type": activations_cfg["type"],
+            "n_bit": int(activations_cfg["n_bit"]),
+            "symmetric": bool(activations_cfg["symmetric"]),
+        },
+        "activations_granularity": activations_cfg["granularity"],
+        "placement": config.get("placement", "input"),
+        "quantization_mode": quantization_mode,
+        "calibration_iterations": 0,
+    }
+    module_groups = build_rotate_aware_ptq_groups(
+        model=model,
+        config=config,
+        except_layers=except_layers,
+        shared_kwargs=shared_kwargs,
+    )
+    return any(group["config"].get("quantization_mode") != "dynamic" for group in module_groups)
 
 
 def run_qlip_quantization(
@@ -118,15 +219,26 @@ def run_qlip_quantization(
     if module_groups:
         quantization_manager = PostTrainingQuantization.setup_modules_groups(module_groups)
         PostTrainingQuantization.configure_model(model)
+        activation_adapter_manager, activation_adapters_meta = _attach_rotate_aware_activation_adapters(
+            module_groups
+        )
+        if activation_adapter_manager is not None:
+            quantization_manager = CompositeQuantizationManager(
+                quantization_manager,
+                persistent_aux_managers=[activation_adapter_manager],
+            )
         param_groups = quantization_manager.make_param_groups(model)
         qlip_meta["module_groups"] = [
             {
                 "name": group["name"],
                 "count": len(group["modules"]),
                 "activations_granularity": group["config"]["activations_granularity"],
+                "runtime_activation_adapter": group.get("runtime_activation_adapter"),
             }
             for group in module_groups
         ]
+        if activation_adapters_meta:
+            qlip_meta["activation_adapters"] = activation_adapters_meta
     else:
         setup_result = PostTrainingQuantization.setup_model(
             **shared_kwargs,
@@ -305,11 +417,16 @@ def build_rotate_aware_ptq_groups(
         )
 
     if o_proj_modules:
+        o_proj_group_config, o_proj_runtime_adapter = _make_o_proj_group_config(
+            base_cfg,
+            head_dim=head_dim,
+        )
         groups.append(
             {
                 "name": "o_proj",
                 "modules": o_proj_modules,
-                "config": _make_o_proj_group_config(base_cfg, head_dim=head_dim),
+                "config": o_proj_group_config,
+                "runtime_activation_adapter": o_proj_runtime_adapter,
             }
         )
 
@@ -352,14 +469,37 @@ def _make_ptq_group_config(shared_kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _make_o_proj_group_config(base_cfg: dict[str, Any], *, head_dim: int) -> dict[str, Any]:
-    group_cfg = {
-        **base_cfg,
-        "activations_granularity": {"type": "block", "block_size": head_dim},
-    }
-    if group_cfg.get("quantization_mode") == "dynamic":
-        group_cfg["quantization_mode"] = "static"
-    return group_cfg
+def _make_o_proj_group_config(
+    base_cfg: dict[str, Any],
+    *,
+    head_dim: int,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    if base_cfg.get("quantization_mode") == "dynamic":
+        activations_scheme = dict(base_cfg["activations_scheme"])
+        return (
+            {
+                **base_cfg,
+                "activations_scheme": {
+                    **activations_scheme,
+                    "n_bit": 32,
+                },
+            },
+            {
+                "kind": "spinquant_dynamic",
+                "placement": "input",
+                "bits": int(activations_scheme["n_bit"]),
+                "groupsize": int(head_dim),
+                "symmetric": bool(activations_scheme["symmetric"]),
+            },
+        )
+
+    return (
+        {
+            **base_cfg,
+            "activations_granularity": {"type": "block", "block_size": head_dim},
+        },
+        None,
+    )
 
 
 def _resolve_down_proj_activations_granularity(
@@ -388,3 +528,47 @@ def _resolve_down_proj_activations_granularity(
             f"Invalid derived down_proj activation block size for model: {block_size}"
         )
     return {"type": "block", "block_size": derived_block_size}
+
+
+def _attach_rotate_aware_activation_adapters(
+    module_groups: list[dict[str, Any]],
+) -> tuple[Any | None, list[dict[str, Any]]]:
+    runtime_groups = [
+        group
+        for group in module_groups
+        if isinstance(group.get("runtime_activation_adapter"), dict)
+    ]
+    if not runtime_groups:
+        return None, []
+
+    try:
+        from qlip.adapters import AdapterManager
+    except ImportError as exc:
+        raise RuntimeError(
+            "QLIP adapters are required for rotate-aware dynamic activation quantization."
+        ) from exc
+
+    adapter_manager = AdapterManager()
+    meta: list[dict[str, Any]] = []
+    for group in runtime_groups:
+        adapter_cfg = dict(group["runtime_activation_adapter"])
+        if adapter_cfg.get("kind") != "spinquant_dynamic":
+            continue
+        adapter_manager.setup_modules(
+            modules=group["modules"],
+            activations_adapter=SpinQuantActivationAdapter,
+            activations_adapter_kwargs={
+                "bits": int(adapter_cfg["bits"]),
+                "groupsize": int(adapter_cfg["groupsize"]),
+                "sym": bool(adapter_cfg["symmetric"]),
+            },
+            placement=adapter_cfg.get("placement", "input"),
+        )
+        meta.append(
+            {
+                "name": group["name"],
+                "count": len(group["modules"]),
+                **adapter_cfg,
+            }
+        )
+    return adapter_manager, meta

@@ -125,8 +125,15 @@ def test_build_rotate_aware_ptq_groups_adds_o_proj_special_case() -> None:
 
     assert [group["name"] for group in groups] == ["default", "o_proj", "down_proj"]
     assert len(groups[0]["modules"]) == 1
-    assert groups[1]["config"]["activations_granularity"] == {"type": "block", "block_size": 4}
-    assert groups[1]["config"]["quantization_mode"] == "static"
+    assert groups[1]["config"]["quantization_mode"] == "dynamic"
+    assert groups[1]["config"]["activations_scheme"]["n_bit"] == 32
+    assert groups[1]["runtime_activation_adapter"] == {
+        "kind": "spinquant_dynamic",
+        "placement": "input",
+        "bits": 8,
+        "groupsize": 4,
+        "symmetric": True,
+    }
     assert groups[2]["config"]["activations_granularity"] == "per-token"
 
 
@@ -141,11 +148,11 @@ def test_down_proj_block_granularity_is_derived_from_hidden_groups() -> None:
     assert granularity == {"type": "block", "block_size": 6}
 
 
-def test_requires_qlip_calibration_for_rotated_dynamic_activations() -> None:
+def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:
     model = _DummyLlama()
     model._rotate_meta = {"method": "rotate", "baseline_only": False}
 
-    assert requires_qlip_calibration(
+    assert not requires_qlip_calibration(
         model,
         {
             "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
