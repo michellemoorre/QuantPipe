@@ -32,7 +32,10 @@ def _ensure_torch_pytree_compat() -> None:
         return
     fallback = getattr(pytree, "_register_pytree_node", None)
     if fallback is not None:
-        setattr(pytree, "register_pytree_node", fallback)
+        def register_pytree_node(cls, flatten_fn, unflatten_fn, *args, **kwargs):
+            return fallback(cls, flatten_fn, unflatten_fn)
+
+        setattr(pytree, "register_pytree_node", register_pytree_node)
 
 
 def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
