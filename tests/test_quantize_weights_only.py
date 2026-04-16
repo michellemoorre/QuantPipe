@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import torch
 
 from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
@@ -7,7 +9,8 @@ from pipeline.quantization.qlip import requires_qlip_calibration
 from pipeline.quantization.qlip import _resolve_activation_config
 from pipeline.quantization.qlip import _resolve_down_proj_activations_granularity
 from pipeline.quantization.qlip import _unpack_ptq_setup_result
-from pipeline.steps.quantize import _make_manager_param_groups
+from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.quantize import _make_manager_param_groups, quantize_step
 
 
 def test_resolve_activation_config_uses_stub_when_activations_are_omitted() -> None:
@@ -158,3 +161,63 @@ def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:
             "quantization_mode": "dynamic",
         },
     )
+
+
+def test_quantize_step_activates_pre_quant_runtime(monkeypatch, tmp_path: Path) -> None:
+    model = _DummyLlama()
+    call_order: list[str] = []
+
+    class PreQuantRuntime:
+        activate_before_quantize = True
+
+        def activate(self, context: RunContext) -> None:
+            call_order.append("activate")
+            context.runtime_namespace("transforms")["rotate"] = {"hooks_active": True}
+
+    context = RunContext(
+        run_name="quantize-test",
+        seed=7,
+        root_dir=tmp_path / "run",
+        state={
+            "model": model,
+            "tokenizer": object(),
+            "device": "cpu",
+            "runtime": {"optimization": {"runtime": PreQuantRuntime()}},
+            "objects": {},
+        },
+    )
+    artifacts = StepArtifacts(step_name="quantize", step_dir=tmp_path / "run" / "steps" / "quantize")
+    artifacts.step_dir.mkdir(parents=True, exist_ok=True)
+
+    def fake_run_qlip_quantization(*, model, config, calibration_batches, device):
+        call_order.append("setup")
+        assert context.runtime_namespace("transforms")["rotate"]["hooks_active"] is True
+        quant_manager = type("QuantizationManager", (), {"make_param_groups": lambda self, model: []})()
+        return model, quant_manager, [], {
+            "backend": "qlip",
+            "method": "ptq",
+            "quantization_mode": "dynamic",
+            "weights_only": False,
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "activations": {"type": "int", "n_bit": 8, "symmetric": True, "granularity": "per-token"},
+            "except_layers": [],
+            "calibration_iterations": 0,
+        }
+
+    monkeypatch.setattr("pipeline.steps.quantize.run_qlip_quantization", fake_run_qlip_quantization)
+    monkeypatch.setattr("pipeline.steps.quantize.save_qlip_config", lambda model, path: None)
+
+    quantize_step(
+        context,
+        {
+            "backend": "qlip",
+            "method": "ptq",
+            "quantization_mode": "dynamic",
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "activations": {"type": "int", "n_bit": 8, "symmetric": True, "granularity": "per-token"},
+            "data": {"dataset": "wikitext2-raw", "split": "train", "n_samples": 4, "seq_len": 128},
+        },
+        artifacts,
+    )
+
+    assert call_order == ["activate", "setup"]
