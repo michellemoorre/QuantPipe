@@ -1,0 +1,68 @@
+run:
+  name: smoke_llama3_2_1b_order_wanda_2_4_quantize_then_sparsify_w4
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_1b_fp16
+  - step: quantize
+    name: qlip_w4
+    use: qlip_w4_smoke
+  - step: sparsify
+    name: wanda_2_4
+    use: wanda_2_4_smoke
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl_smoke
+
+load:
+  llama3_2_1b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-1B
+    dtype: float16
+    device: cuda
+
+quantize:
+  qlip_w4_smoke:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+
+sparsify:
+  wanda_2_4_smoke:
+    method: wanda
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    calibration_iterations: 8
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 8
+      seq_len: 512
+      sample_mode: joined_random_windows
+
+eval:
+  wiki_ppl_smoke:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
