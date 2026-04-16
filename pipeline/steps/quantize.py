@@ -62,14 +62,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 
     log.info("running quantization ...")
     if backend == "qlip":
-        quantized_model, quantization_manager, quant_meta = run_qlip_quantization(
+        quantized_model, quantization_manager, setup_param_groups, quant_meta = run_qlip_quantization(
             model=model,
             config=config,
             calibration_batches=calibration_batches,
             device=context.state["device"],
         )
         context.state["model"] = quantized_model
-        param_groups = _make_manager_param_groups(quantization_manager, quantized_model)
+        param_groups = _make_manager_param_groups(
+            quantization_manager,
+            quantized_model,
+            raw_groups=setup_param_groups,
+        )
 
         quant_dir = artifacts.step_dir / "qlip"
         quant_dir.mkdir(parents=True, exist_ok=True)
@@ -155,18 +159,21 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 _resolve_activation_config = resolve_activation_config
 
 
-def _make_manager_param_groups(manager: Any, model: Any) -> list[dict[str, Any]]:
-    if manager is None:
+def _make_manager_param_groups(
+    manager: Any,
+    model: Any,
+    *,
+    raw_groups: Any = None,
+) -> list[dict[str, Any]]:
+    if manager is None and raw_groups is None:
         return []
-    make_param_groups = getattr(manager, "make_param_groups", None)
-    if not callable(make_param_groups):
-        return []
-
-    raw_groups = make_param_groups(model)
     if raw_groups is None:
-        return []
-    if not isinstance(raw_groups, list):
-        raise TypeError("Quantization manager make_param_groups() must return a list.")
+        make_param_groups = getattr(manager, "make_param_groups", None)
+        if not callable(make_param_groups):
+            return []
+        raw_groups = make_param_groups(model)
+
+    raw_groups = _coerce_param_groups(raw_groups)
 
     normalized: list[dict[str, Any]] = []
     for raw_group in raw_groups:
@@ -182,3 +189,30 @@ def _make_manager_param_groups(manager: Any, model: Any) -> list[dict[str, Any]]
             }
         )
     return normalized
+
+
+def _coerce_param_groups(raw_groups: Any) -> list[dict[str, Any]]:
+    if raw_groups is None:
+        return []
+    if isinstance(raw_groups, list):
+        return raw_groups
+    if isinstance(raw_groups, tuple):
+        return list(raw_groups)
+    if isinstance(raw_groups, dict):
+        if "params" in raw_groups:
+            return [raw_groups]
+        coerced_groups: list[dict[str, Any]] = []
+        for group_name, group_value in raw_groups.items():
+            if isinstance(group_value, dict):
+                coerced_groups.append(
+                    {
+                        **group_value,
+                        "name": group_value.get("name", str(group_name)),
+                    }
+                )
+            else:
+                coerced_groups.append({"name": str(group_name), "params": group_value})
+        return coerced_groups
+    raise TypeError(
+        "Quantization manager make_param_groups() must return a list, tuple, or mapping."
+    )

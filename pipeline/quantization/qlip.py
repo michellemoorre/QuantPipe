@@ -25,7 +25,7 @@ def run_qlip_quantization(
     config: dict[str, Any],
     calibration_batches: list[dict[str, Any]],
     device: str,
-) -> tuple[Any, Any, dict[str, Any]]:
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     try:
         from qlip_algorithms.quantization.post_training_quantization import (
             PostTrainingQuantization,
@@ -101,7 +101,7 @@ def run_qlip_quantization(
         modules_types=(torch.nn.Linear,),
         except_layers=except_layers,
     )
-    model, quantization_manager = _unpack_ptq_setup_result(model, setup_result)
+    model, quantization_manager, param_groups = _unpack_ptq_setup_result(model, setup_result)
     PostTrainingQuantization.configure_model(model)
 
     if calibration_batches and quantization_mode != "dynamic":
@@ -111,27 +111,36 @@ def run_qlip_quantization(
                 model(**batch)
 
     qlip_meta["model_preflight"] = preflight_meta
-    return model, quantization_manager, qlip_meta
+    return model, quantization_manager, param_groups, qlip_meta
 
 
 def _unpack_ptq_setup_result(
     original_model: Any,
     setup_result: Any,
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, Any]:
     if not isinstance(setup_result, tuple):
-        return setup_result, None
+        return setup_result, None, None
+
+    if len(setup_result) >= 3:
+        first, second, third = setup_result[0], setup_result[1], setup_result[2]
+        if _looks_like_quantization_manager(first):
+            return second, first, third
+        if second is not None and _looks_like_quantization_manager(second):
+            return first, second, third
 
     if len(setup_result) >= 2:
         first, second = setup_result[0], setup_result[1]
         if _looks_like_quantization_manager(first):
-            return second, first
+            return second, first, None
         if second is not None and _looks_like_quantization_manager(second):
-            return first, second
+            return first, second, None
 
     if len(setup_result) >= 1 and _looks_like_quantization_manager(setup_result[0]):
-        return original_model, setup_result[0]
+        param_groups = setup_result[1] if len(setup_result) >= 2 else None
+        return original_model, setup_result[0], param_groups
 
-    return setup_result[0], None
+    param_groups = setup_result[2] if len(setup_result) >= 3 else None
+    return setup_result[0], None, param_groups
 
 
 def _looks_like_quantization_manager(candidate: Any) -> bool:
