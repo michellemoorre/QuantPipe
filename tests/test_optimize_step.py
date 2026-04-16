@@ -25,6 +25,7 @@ from pipeline.transforms.rotations import (
 from pipeline.transforms.spinquant_runtime import (
     SpinQuantTrainRuntime,
     TrainableParametersSpec,
+    activate_optimization_runtime,
 )
 
 
@@ -497,6 +498,7 @@ def test_optimize_step_runs_with_runtime_sparsity_and_quantization_groups(
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         transform_artifacts,
     )
+    activate_optimization_runtime(context)
     model.lm_head.weight.requires_grad_(True)
     context.runtime_namespace("quantization").update(
         {
