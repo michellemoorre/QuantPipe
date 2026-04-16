@@ -8,6 +8,7 @@ from pipeline.datasets import load_token_batches
 from pipeline.quantization.qlip import (
     describe_qlip_quantization,
     is_weights_only_config,
+    requires_qlip_calibration,
     resolve_activation_config,
     run_qlip_quantization,
     save_qlip_config,
@@ -49,7 +50,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         log.info("spinquant ptq: calibration data is not used by this backend")
     elif weights_only:
         log.info("weight-only mode: skipping activation calibration")
-    elif quantization_mode == "dynamic":
+    elif quantization_mode == "dynamic" and not requires_qlip_calibration(model, config):
         log.info("dynamic mode: skipping calibration (activation scales computed per-token at inference)")
     else:
         log.info(f"loading calibration data ... ({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})")

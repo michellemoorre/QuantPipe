@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
+from pipeline.quantization.qlip import requires_qlip_calibration
 from pipeline.quantization.qlip import _resolve_activation_config
 from pipeline.quantization.qlip import _resolve_down_proj_activations_granularity
 from pipeline.quantization.qlip import _unpack_ptq_setup_result
@@ -125,6 +126,7 @@ def test_build_rotate_aware_ptq_groups_adds_o_proj_special_case() -> None:
     assert [group["name"] for group in groups] == ["default", "o_proj", "down_proj"]
     assert len(groups[0]["modules"]) == 1
     assert groups[1]["config"]["activations_granularity"] == {"type": "block", "block_size": 4}
+    assert groups[1]["config"]["quantization_mode"] == "static"
     assert groups[2]["config"]["activations_granularity"] == "per-token"
 
 
@@ -137,3 +139,17 @@ def test_down_proj_block_granularity_is_derived_from_hidden_groups() -> None:
     )
 
     assert granularity == {"type": "block", "block_size": 6}
+
+
+def test_requires_qlip_calibration_for_rotated_dynamic_activations() -> None:
+    model = _DummyLlama()
+    model._rotate_meta = {"method": "rotate", "baseline_only": False}
+
+    assert requires_qlip_calibration(
+        model,
+        {
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "activations": {"type": "int", "n_bit": 8, "symmetric": True, "granularity": "per-token"},
+            "quantization_mode": "dynamic",
+        },
+    )

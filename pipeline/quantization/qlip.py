@@ -21,6 +21,17 @@ def describe_qlip_quantization(config: dict[str, Any]) -> str:
     )
 
 
+def requires_qlip_calibration(model: Any, config: dict[str, Any]) -> bool:
+    if is_weights_only_config(config):
+        return False
+    quantization_mode = config.get("quantization_mode", "dynamic")
+    if quantization_mode != "dynamic":
+        return True
+
+    rotate_meta = getattr(model, "_rotate_meta", None) or {}
+    return bool(rotate_meta) and not rotate_meta.get("baseline_only")
+
+
 def run_qlip_quantization(
     model: Any,
     config: dict[str, Any],
@@ -298,10 +309,7 @@ def build_rotate_aware_ptq_groups(
             {
                 "name": "o_proj",
                 "modules": o_proj_modules,
-                "config": {
-                    **base_cfg,
-                    "activations_granularity": {"type": "block", "block_size": head_dim},
-                },
+                "config": _make_o_proj_group_config(base_cfg, head_dim=head_dim),
             }
         )
 
@@ -342,6 +350,16 @@ def _make_ptq_group_config(shared_kwargs: dict[str, Any]) -> dict[str, Any]:
         for key, value in shared_kwargs.items()
         if key in group_keys
     }
+
+
+def _make_o_proj_group_config(base_cfg: dict[str, Any], *, head_dim: int) -> dict[str, Any]:
+    group_cfg = {
+        **base_cfg,
+        "activations_granularity": {"type": "block", "block_size": head_dim},
+    }
+    if group_cfg.get("quantization_mode") == "dynamic":
+        group_cfg["quantization_mode"] = "static"
+    return group_cfg
 
 
 def _resolve_down_proj_activations_granularity(
