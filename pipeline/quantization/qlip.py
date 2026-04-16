@@ -4,6 +4,7 @@ from typing import Any
 
 import pipeline.logging as log
 from pipeline.selectors import (
+    filter_named_modules,
     is_excluded_module_name,
     iter_named_linear_modules,
     resolve_excluded_module_names,
@@ -84,6 +85,7 @@ def run_qlip_quantization(
         weights_granularity=weights_cfg["granularity"],
         activations_scheme=activations_scheme,
         activations_granularity=activations_cfg["granularity"],
+        placement=config.get("placement", "input"),
         quantization_mode=quantization_mode,
         calibration_iterations=calibration_iterations,
         inplace=True,
@@ -96,13 +98,32 @@ def run_qlip_quantization(
 
     preflight_meta = prepare_model_for_quantization(model)
     materialize_parameters_for_qlip(model)
-    setup_result = PostTrainingQuantization.setup_model(
-        **shared_kwargs,
-        modules_types=(torch.nn.Linear,),
+    module_groups = build_rotate_aware_ptq_groups(
+        model=model,
+        config=config,
         except_layers=except_layers,
+        shared_kwargs=shared_kwargs,
     )
-    model, quantization_manager, param_groups = _unpack_ptq_setup_result(model, setup_result)
-    PostTrainingQuantization.configure_model(model)
+    if module_groups:
+        quantization_manager = PostTrainingQuantization.setup_modules_groups(module_groups)
+        PostTrainingQuantization.configure_model(model)
+        param_groups = quantization_manager.make_param_groups(model)
+        qlip_meta["module_groups"] = [
+            {
+                "name": group["name"],
+                "count": len(group["modules"]),
+                "activations_granularity": group["config"]["activations_granularity"],
+            }
+            for group in module_groups
+        ]
+    else:
+        setup_result = PostTrainingQuantization.setup_model(
+            **shared_kwargs,
+            modules_types=(torch.nn.Linear,),
+            except_layers=except_layers,
+        )
+        model, quantization_manager, param_groups = _unpack_ptq_setup_result(model, setup_result)
+        PostTrainingQuantization.configure_model(model)
 
     if calibration_batches and quantization_mode != "dynamic":
         with torch.no_grad():
@@ -228,3 +249,124 @@ def resolve_excluded_linear_layer_names(model: Any, config: dict[str, Any]) -> l
         for name, _module in iter_named_linear_modules(model)
         if is_excluded_module_name(name, exclude)
     ]
+
+
+def build_rotate_aware_ptq_groups(
+    *,
+    model: Any,
+    config: dict[str, Any],
+    except_layers: list[str],
+    shared_kwargs: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if is_weights_only_config(config):
+        return []
+
+    rotate_meta = getattr(model, "_rotate_meta", None) or {}
+    if not rotate_meta or rotate_meta.get("baseline_only"):
+        return []
+
+    named_linears = filter_named_modules(
+        iter_named_linear_modules(model),
+        exclude=set(except_layers),
+    )
+    if not named_linears:
+        return []
+
+    head_dim = int(model.config.hidden_size) // int(model.config.num_attention_heads)
+    base_cfg = _make_ptq_group_config(shared_kwargs)
+
+    o_proj_modules = [module for name, module in named_linears if name.endswith("self_attn.o_proj")]
+    down_proj_modules = [module for name, module in named_linears if name.endswith("mlp.down_proj")]
+    generic_modules = [
+        module
+        for name, module in named_linears
+        if not name.endswith("self_attn.o_proj") and not name.endswith("mlp.down_proj")
+    ]
+
+    groups: list[dict[str, Any]] = []
+    if generic_modules:
+        groups.append(
+            {
+                "name": "default",
+                "modules": generic_modules,
+                "config": dict(base_cfg),
+            }
+        )
+
+    if o_proj_modules:
+        groups.append(
+            {
+                "name": "o_proj",
+                "modules": o_proj_modules,
+                "config": {
+                    **base_cfg,
+                    "activations_granularity": {"type": "block", "block_size": head_dim},
+                },
+            }
+        )
+
+    down_proj_granularity = _resolve_down_proj_activations_granularity(
+        model,
+        base_cfg["activations_granularity"],
+    )
+    if down_proj_modules:
+        groups.append(
+            {
+                "name": "down_proj",
+                "modules": down_proj_modules,
+                "config": {
+                    **base_cfg,
+                    "activations_granularity": down_proj_granularity,
+                },
+            }
+        )
+
+    if len(groups) <= 1:
+        return []
+    return groups
+
+
+def _make_ptq_group_config(shared_kwargs: dict[str, Any]) -> dict[str, Any]:
+    group_keys = (
+        "weights_scheme",
+        "weights_granularity",
+        "activations_scheme",
+        "activations_granularity",
+        "placement",
+        "quantization_mode",
+        "observer_kwargs",
+        "calibration_iterations",
+    )
+    return {
+        key: value
+        for key, value in shared_kwargs.items()
+        if key in group_keys
+    }
+
+
+def _resolve_down_proj_activations_granularity(
+    model: Any,
+    granularity: Any,
+) -> Any:
+    if not isinstance(granularity, dict) or granularity.get("type") != "block":
+        return granularity
+
+    block_size = int(granularity["block_size"])
+    if block_size <= 0:
+        return granularity
+
+    hidden_size = int(model.config.hidden_size)
+    intermediate_size = int(model.config.intermediate_size)
+    if intermediate_size % block_size == 0:
+        return granularity
+
+    group_num = hidden_size // block_size
+    if group_num * block_size != hidden_size:
+        raise ValueError(f"Invalid activation block size for model hidden size: {block_size}")
+
+    derived_block_size = intermediate_size // group_num
+    if derived_block_size * group_num != intermediate_size:
+        raise ValueError(
+            f"Invalid derived down_proj activation block size for model: {block_size}"
+        )
+    return {"type": "block", "block_size": derived_block_size}
