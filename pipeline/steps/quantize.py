@@ -17,6 +17,7 @@ from pipeline.quantization.spinquant_ptq import (
     describe_spinquant_ptq,
     run_spinquant_ptq,
 )
+from pipeline.transforms.spinquant_runtime import get_optimization_runtime
 
 
 def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -33,6 +34,8 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     weights_only = is_weights_only_config(config)
     quantization_mode = config.get("quantization_mode", "dynamic" if weights_only else "static")
     data_cfg = config.get("data") or {}
+
+    _activate_pre_quant_runtime_if_needed(context)
 
     if backend == "qlip":
         log.info(
@@ -155,6 +158,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     artifacts.metrics["calibration_iterations"] = float(
         quant_meta.get("calibration_iterations", 0)
     )
+
+
+def _activate_pre_quant_runtime_if_needed(context: RunContext) -> None:
+    runtime = get_optimization_runtime(context)
+    if runtime is None or not bool(getattr(runtime, "activate_before_quantize", False)):
+        return
+    activate = getattr(runtime, "activate", None)
+    if activate is None:
+        raise TypeError(
+            "optimization.runtime requested pre-quant activation but does not define activate(context)."
+        )
+    activate(context)
 
 
 _resolve_activation_config = resolve_activation_config
