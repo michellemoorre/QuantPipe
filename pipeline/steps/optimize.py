@@ -70,13 +70,13 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     requires_quantized_training = bool(
         getattr(optimization_runtime, "requires_quantized_training", False)
     )
-    if optimization_runtime is not None:
-        activate_optimization_runtime(context)
     if requires_quantized_training and not _has_active_quantization_runtime(context):
         raise ValueError(
             "This optimization runtime requires an earlier quantize step so fake-quant "
             "or quantization parametrizations are already active on the model."
         )
+    if optimization_runtime is not None:
+        activate_optimization_runtime(context)
 
     named_params, stiefel_names = _resolve_trainable_parameters(model, context, config)
     manager_param_groups = _resolve_manager_param_groups(context, config)

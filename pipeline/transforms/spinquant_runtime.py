@@ -24,7 +24,7 @@ class SpinQuantTrainRuntime:
     apply_r2: bool
     apply_r4: bool
     activated: bool = False
-    requires_quantized_training: bool = True
+    requires_quantized_training: bool = False
 
     def activate(self, context: "RunContext") -> None:
         if self.activated:

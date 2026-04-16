@@ -170,6 +170,13 @@ def _batches() -> tuple[list[dict[str, torch.Tensor]], dict[str, object]]:
     return [batch, batch], {"dataset": "toy", "split": "train"}
 
 
+def _spin_batches() -> tuple[list[dict[str, torch.Tensor]], dict[str, object]]:
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4], [2, 3, 4, 5]], dtype=torch.long),
+    }
+    return [batch, batch], {"dataset": "toy", "split": "train"}
+
+
 def test_resolve_trainable_parameters_reads_runtime_metadata(tmp_path: Path) -> None:
     model = TinyAdapterLM()
     context = _context(tmp_path, model)
@@ -243,7 +250,7 @@ def test_optimize_step_updates_only_selected_adapter_params(tmp_path: Path, monk
     projector_before = model.adapter_projector.detach().clone()
     b_before = model.adapter_B.detach().clone()
 
-    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _spin_batches())
 
     context = _context(tmp_path, model)
     artifacts = _artifacts(tmp_path)
@@ -275,7 +282,7 @@ def test_optimize_step_accepts_manager_param_groups(tmp_path: Path, monkeypatch)
     model = TinyAdapterLM()
     original_b = model.adapter_B.detach().clone()
 
-    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _batches())
+    monkeypatch.setattr("pipeline.steps.optimize.load_token_batches", lambda **_: _spin_batches())
 
     context = _context(tmp_path, model)
     context.runtime_namespace("quantization").update(
