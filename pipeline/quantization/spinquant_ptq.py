@@ -171,11 +171,12 @@ class ActQuantizer(nn.Module):
         if self.bits >= 16:
             return x
         self.find_params(x)
+        maxq = self.maxq.to(x.device)
         if self.sym:
-            q = torch.clamp(torch.round(x / self.scale), -(self.maxq + 1), self.maxq)
+            q = torch.clamp(torch.round(x / self.scale), -(maxq + 1), maxq)
             out = self.scale * q
         else:
-            q = torch.clamp(torch.round(x / self.scale) + self.zero, 0, self.maxq)
+            q = torch.clamp(torch.round(x / self.scale) + self.zero, 0, maxq)
             out = self.scale * (q - self.zero)
         self.free()
         return out.to(x.dtype)
