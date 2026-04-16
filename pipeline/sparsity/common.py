@@ -1,8 +1,7 @@
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
-import sys
-import types
 from typing import Any
 
 import torch
@@ -14,97 +13,53 @@ from pipeline.selectors import (
     resolve_excluded_module_names,
 )
 
-
-class _QlipBaseAutoLoader:
-    """Meta-path finder/loader that auto-stubs any qlip.base.* submodule missing from qlip-core.
-
-    qlip-algorithms >= 0.2.0 imports several modules under qlip.base (e.g.
-    qlip.base.algorithm, qlip.base.calibration) that qlip-core 0.2.2 does not
-    expose. These are used only as thin base-class / type-annotation targets, so
-    empty stub modules with placeholder classes keep the algorithms importable
-    without affecting runtime behaviour.
-    """
-
-    _PREFIX = "qlip.base"
-
-    def find_module(self, fullname: str, path: Any = None) -> Any:  # noqa: ANN401
-        # Claim any qlip.base.* that is not already in sys.modules.
-        # Do NOT call __import__ here — that would recurse back into this finder.
-        if fullname not in sys.modules and (
-            fullname == self._PREFIX or fullname.startswith(self._PREFIX + ".")
-        ):
-            return self
-        return None
-
-    def load_module(self, fullname: str) -> Any:  # noqa: ANN401
-        if fullname in sys.modules:
-            return sys.modules[fullname]
-        mod = types.ModuleType(fullname)
-        mod.__package__ = fullname.rsplit(".", 1)[0]
-        mod.__loader__ = self  # type: ignore[assignment]
-        mod.__spec__ = None  # type: ignore[assignment]
-
-        # Any attribute access on the stub returns a new empty class.
-        def _getattr(name: str) -> Any:  # noqa: ANN401
-            cls = type(name, (), {})
-            setattr(mod, name, cls)
-            return cls
-
-        mod.__getattr__ = _getattr  # type: ignore[attr-defined]
-        sys.modules[fullname] = mod
-        return mod
-
-
-def _ensure_stub_module(module_name: str, class_names: list[str]) -> types.ModuleType:
-    if module_name in sys.modules:
-        return sys.modules[module_name]
-    mod = types.ModuleType(module_name)
-    mod.__package__ = module_name.rsplit(".", 1)[0] if "." in module_name else module_name
-    for class_name in class_names:
-        setattr(mod, class_name, type(class_name, (), {}))
-    sys.modules[module_name] = mod
-    return mod
+_QLIP_PRUNING_REQUIRED_MODULES = (
+    "qlip",
+    "qlip.base",
+    "qlip.base.algorithm",
+    "qlip.base.calibration",
+    "qlip.base.config",
+    "qlip.base.observers",
+    "qlip.pruning",
+    "qlip.pruning.base_algorithm",
+    "qlip.pruning.manager",
+)
 
 
 def ensure_qlip_pruning_compat() -> None:
-    """Backfill lightweight pruning APIs expected by qlip_algorithms@develop."""
-    try:
-        import qlip
-    except ImportError:
-        return
+    """Validate that the real QLIP pruning surface is importable.
 
-    base_module = _ensure_stub_module("qlip.base", [])
-    setattr(qlip, "base", base_module)
-    algorithm_module = _ensure_stub_module("qlip.base.algorithm", ["BaseAlgorithm"])
-    calibration_module = _ensure_stub_module(
-        "qlip.base.calibration",
-        ["CalibrationStrategy", "ParallelCalibration", "SequentialCalibration"],
-    )
-    observers_module = _ensure_stub_module("qlip.base.observers", ["BaseObserver"])
-    setattr(base_module, "algorithm", algorithm_module)
-    setattr(base_module, "calibration", calibration_module)
-    setattr(base_module, "observers", observers_module)
+    TheStage runs should use the genuine `qlip.core` and `qlip.algorithms`
+    packages. We intentionally no longer inject fake `qlip.base.*` modules,
+    because that can mask upstream API drift and make debugging harder.
+    """
 
-    # Install the auto-loader once for all qlip.base.* submodules.
-    if not any(isinstance(f, _QlipBaseAutoLoader) for f in sys.meta_path):
-        sys.meta_path.append(_QlipBaseAutoLoader())
+    failures: list[tuple[str, Exception]] = []
+    for module_name in _QLIP_PRUNING_REQUIRED_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except Exception as exc:  # noqa: BLE001
+            failures.append((module_name, exc))
 
-    try:
-        import qlip.pruning as qlip_pruning
-    except ImportError:
-        return
+    if failures:
+        details = "\n".join(
+            f"  - {module_name}: {type(exc).__name__}: {exc}"
+            for module_name, exc in failures
+        )
+        first_exc = failures[0][1]
+        raise RuntimeError(
+            "QLIP pruning backends require the real qlip.core/qlip.algorithms runtime. "
+            "Failed to import the following modules:\n"
+            f"{details}\n"
+            "When running on TheStage, load /workspace/misc/.local/.env before invoking Python."
+        ) from first_exc
 
-    pruning_base_module = _ensure_stub_module("qlip.pruning.base_algorithm", ["PruningAlgorithm"])
-    setattr(qlip_pruning, "base_algorithm", pruning_base_module)
-
-    try:
-        from qlip.pruning.manager import PruningManager
-    except ImportError:
-        return
+    from qlip.pruning.manager import PruningManager
 
     if not hasattr(PruningManager, "calibration_strategy"):
-        PruningManager.calibration_strategy = property(  # type: ignore[attr-defined]
-            lambda self: getattr(self, "_calibration_state", None)
+        raise RuntimeError(
+            "Installed qlip.core is missing PruningManager.calibration_strategy; "
+            "the pruning integration is incompatible with this runtime."
         )
 
 
