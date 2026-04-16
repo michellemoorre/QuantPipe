@@ -69,6 +69,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             device=context.state["device"],
         )
         context.state["model"] = quantized_model
+        param_groups = _make_manager_param_groups(quantization_manager, quantized_model)
 
         quant_dir = artifacts.step_dir / "qlip"
         quant_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +79,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         step_meta = {
             "step_kind": "quantize",
             **quant_meta,
+            "materialized": False,
             "artifacts_dir": str(quant_dir),
             "state_path": str(state_path),
         }
@@ -89,11 +91,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "method": method,
                 "weights_only": weights_only,
                 "manager": quantization_manager,
-                "meta": quant_meta,
+                "param_groups": param_groups,
+                "materialized": False,
+                "weights": quant_meta["weights"],
+                "activations": quant_meta.get("activations"),
+                "quantization_mode": quant_meta["quantization_mode"],
+                "except_layers": list(quant_meta.get("except_layers") or []),
+                "observer_kwargs": quant_meta.get("observer_kwargs"),
+                "calibration_iterations": int(quant_meta.get("calibration_iterations", 0)),
+                "model_preflight": quant_meta.get("model_preflight"),
                 "artifacts_dir": quant_dir,
                 "state_path": state_path,
             },
-            legacy_object_key="quantization",
         )
     else:
         quantized_model, quant_meta = run_spinquant_ptq(
@@ -107,6 +116,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         step_meta = {
             "step_kind": "quantize",
             **quant_meta,
+            "materialized": True,
             "artifacts_dir": str(quant_dir),
         }
         context.write_json(artifacts.step_dir / "meta.json", step_meta)
@@ -117,11 +127,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "method": method,
                 "weights_only": weights_only,
                 "manager": None,
-                "meta": quant_meta,
+                "param_groups": [],
+                "materialized": True,
+                "weights": quant_meta["weights"],
+                "activations": quant_meta.get("activations"),
+                "quantization_mode": None,
+                "except_layers": [],
+                "observer_kwargs": None,
+                "calibration_iterations": 0,
+                "model_preflight": None,
                 "artifacts_dir": quant_dir,
                 "state_path": None,
             },
-            legacy_object_key="quantization",
         )
     artifacts.metrics["weight_bits"] = float(config["weights"]["n_bit"])
     artifacts.metrics["activation_bits"] = (
@@ -136,3 +153,32 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 
 
 _resolve_activation_config = resolve_activation_config
+
+
+def _make_manager_param_groups(manager: Any, model: Any) -> list[dict[str, Any]]:
+    if manager is None:
+        return []
+    make_param_groups = getattr(manager, "make_param_groups", None)
+    if not callable(make_param_groups):
+        return []
+
+    raw_groups = make_param_groups(model)
+    if raw_groups is None:
+        return []
+    if not isinstance(raw_groups, list):
+        raise TypeError("Quantization manager make_param_groups() must return a list.")
+
+    normalized: list[dict[str, Any]] = []
+    for raw_group in raw_groups:
+        if not isinstance(raw_group, dict):
+            raise TypeError("Quantization manager param group must be a mapping.")
+        params = list(raw_group.get("params") or [])
+        if not params:
+            continue
+        normalized.append(
+            {
+                **{key: value for key, value in raw_group.items() if key != "params"},
+                "params": params,
+            }
+        )
+    return normalized

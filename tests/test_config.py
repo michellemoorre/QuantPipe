@@ -21,13 +21,79 @@ pipeline:
 
 transform:
   spinquant_base:
-    method: spinquant
+    method: rotate
     fuse_norms: true
 """.strip(),
         encoding="utf-8",
     )
 
     with pytest.raises(ValueError, match="legacy step type 'prepare'"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_legacy_train_step(tmp_path: Path) -> None:
+    config_path = tmp_path / "train_to_optimize.yaml"
+    config_path.write_text(
+        """
+run:
+  name: optimize-cutover
+
+pipeline:
+  - step: train
+    name: optimize
+    config:
+      data:
+        dataset: toy
+        split: train
+      optimizer:
+        name: adamw
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="legacy step type 'train'"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_legacy_spinquant_transform(tmp_path: Path) -> None:
+    config_path = tmp_path / "spinquant_to_rotate.yaml"
+    config_path.write_text(
+        """
+run:
+  name: rotate-cutover
+
+pipeline:
+  - step: transform
+    name: rotate
+    config:
+      method: spinquant
+      fuse_norms: true
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="legacy transform.method 'spinquant'"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_legacy_obr_transform(tmp_path: Path) -> None:
+    config_path = tmp_path / "obr_step.yaml"
+    config_path.write_text(
+        """
+run:
+  name: obr-cutover
+
+pipeline:
+  - step: transform
+    name: obr
+    config:
+      method: obr
+      artifacts_from: sparse
+""".strip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="legacy transform.method 'obr'"):
         load_config(config_path)
 
 

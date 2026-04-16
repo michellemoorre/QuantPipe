@@ -8,7 +8,7 @@ pipeline:
     use: llama3_2_3b_fp16
 
   - step: transform
-    name: transform_spinquant
+    name: transform_rotate
     use: spinquant_weight_baked_had
 
   - step: sparsify
@@ -19,7 +19,7 @@ pipeline:
     name: ptq_w4
     use: spinquant_ptq_w4
 
-  - step: transform
+  - step: obr
     name: obr_restore
     use: obr_restore
 
@@ -44,7 +44,7 @@ load:
 
 transform:
   spinquant_weight_baked_had:
-    method: spinquant
+    method: rotate
     fuse_norms: true
     residual_mode: weights
     online_hadamard: true
@@ -56,8 +56,8 @@ transform:
         enabled: true
         mode: hadamard
 
+obr:
   obr_restore:
-    method: obr
     artifacts_from: sparsegpt_1_4
     obr_alpha: 0.5
     blocksize: 128

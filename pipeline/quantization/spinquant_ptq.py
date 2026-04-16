@@ -23,6 +23,7 @@ def run_spinquant_ptq(model: nn.Module, config: dict[str, Any]) -> tuple[nn.Modu
     act_groupsize = _resolve_activation_groupsize((config.get("activations") or {}).get("granularity"))
     apply_r4 = bool(
         (getattr(model, "_spinquant_down_proj_hadamard_hooks", None) is not None)
+        or ((getattr(model, "_rotate_meta", None) or {}).get("apply_r4"))
         or ((getattr(model, "_spinquant_meta", None) or {}).get("apply_r4"))
     )
 

@@ -8,8 +8,9 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.eval import eval_step
 from pipeline.steps.load import load_step
 from pipeline.steps.materialize import materialize_step
+from pipeline.steps.obr import obr_step
+from pipeline.steps.optimize import optimize_step
 from pipeline.steps.sparsify import sparsify_step
-from pipeline.steps.train import train_step
 from pipeline.steps.transform import transform_step
 from pipeline.steps.quantize import quantize_step
 
@@ -37,9 +38,10 @@ def set_global_seed(seed: int) -> None:
 STEP_REGISTRY: dict[str, StepFn] = {
     "load": load_step,
     "transform": transform_step,
-    "train": train_step,
     "sparsify": sparsify_step,
     "quantize": quantize_step,
+    "optimize": optimize_step,
+    "obr": obr_step,
     "materialize": materialize_step,
     "eval": eval_step,
 }

@@ -10,30 +10,27 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.selectors import get_named_module
 
 
-def transform_obr(
+def run_obr(
     context: RunContext,
     config: dict[str, Any],
     artifacts: StepArtifacts,
 ) -> None:
     model = context.state.get("model")
     if model is None:
-        raise RuntimeError("OBR transform requires model in runtime state.")
+        raise RuntimeError("OBR step requires model in runtime state.")
 
     quantization_runtime = context.runtime_namespace("quantization")
     if not isinstance(quantization_runtime, dict):
-        raise RuntimeError("OBR transform requires quantization runtime state.")
+        raise RuntimeError("OBR step requires quantization runtime state.")
     if quantization_runtime.get("backend") != "qlip":
-        raise RuntimeError("OBR transform currently requires quantize.backend: qlip.")
+        raise RuntimeError("OBR step currently requires quantize.backend: qlip.")
 
-    quant_meta = quantization_runtime.get("meta") or {}
-    if not isinstance(quant_meta, dict):
-        raise RuntimeError("OBR transform requires quantization metadata from the qlip step.")
-    if not bool(quant_meta.get("weights_only", False)):
-        raise RuntimeError("OBR transform v1 supports only weight-only quantization.")
+    if not bool(quantization_runtime.get("weights_only", False)):
+        raise RuntimeError("OBR step v1 supports only weight-only quantization.")
 
     producer_step = str(config.get("artifacts_from") or "").strip()
     if not producer_step:
-        raise ValueError("OBR transform requires transform.artifacts_from to locate sparse artifacts.")
+        raise ValueError("OBR step requires obr.artifacts_from to locate sparse artifacts.")
     manifest = load_sparse_artifact_manifest(context.root_dir, producer_step)
     required_artifacts = {"dense_weight", "mask", "xtx"}
     available_artifacts = set(manifest.get("artifact_kinds") or [])
@@ -50,7 +47,7 @@ def transform_obr(
     obr_alpha = float(config.get("obr_alpha", 0.5))
     obr_rtn = bool(config.get("obr_rtn", False))
     blocksize = int(config.get("blocksize", 128))
-    quantizer = OBRWeightQuantizer.from_qlip_weights_config(quant_meta["weights"])
+    quantizer = OBRWeightQuantizer.from_qlip_weights_config(quantization_runtime["weights"])
 
     applied_modules: list[str] = []
     for module_entry in manifest.get("modules") or []:
@@ -76,24 +73,19 @@ def transform_obr(
     updated_quantization_runtime = {
         **quantization_runtime,
         "manager": None,
-    }
-    quant_meta = {
-        **quant_meta,
+        "materialized": True,
         "obr_transform_applied": True,
         "post_quantize_weights_materialized": True,
         "post_quantize_transform": "obr",
         "quantization_manager_removed": manager_removed,
     }
-    updated_quantization_runtime["meta"] = quant_meta
     context.replace_runtime_namespace(
         "quantization",
         updated_quantization_runtime,
-        legacy_object_key="quantization",
     )
 
     meta = {
-        "step_kind": "transform",
-        "method": "obr",
+        "step_kind": "obr",
         "modules": applied_modules,
         "weights_only": True,
         "obr_alpha": obr_alpha,
@@ -114,7 +106,7 @@ def load_sparse_artifact_manifest(root_dir: Path, producer_step: str) -> dict[st
     manifest_path = root_dir / "steps" / producer_step / "sparse_artifacts" / "manifest.json"
     if not manifest_path.exists():
         raise RuntimeError(
-            f"OBR transform could not find sparse artifacts manifest for step {producer_step!r}: {manifest_path}"
+            f"OBR step could not find sparse artifacts manifest for step {producer_step!r}: {manifest_path}"
         )
     with manifest_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -131,7 +123,7 @@ def load_sparse_artifact_tensors(
     missing_paths = [name for name in ("dense_weight", "mask", "xtx") if name not in paths]
     if missing_paths:
         raise RuntimeError(
-            f"OBR transform missing sparse artifact paths for module {module_entry.get('name')!r}: {missing_paths}"
+            f"OBR step missing sparse artifact paths for module {module_entry.get('name')!r}: {missing_paths}"
         )
     bundle_dir = manifest_path.parent
     dense_weight = torch.load(bundle_dir / paths["dense_weight"], map_location="cpu", weights_only=False)

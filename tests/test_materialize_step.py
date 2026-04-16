@@ -8,7 +8,7 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.materialize import materialize_step
 from pipeline.steps.transform import _setup_trainable_r1
 from pipeline.transforms.rotations import fuse_layer_norms
-from pipeline.transforms.spinquant_runtime import activate_train_runtime
+from pipeline.transforms.spinquant_runtime import activate_optimization_runtime
 
 
 class TinyRMSNorm(torch.nn.Module):
@@ -89,20 +89,20 @@ def _context(tmp_path: Path) -> RunContext:
                 "quantization": {
                     "backend": "qlip",
                     "manager": object(),
-                    "meta": {"backend": "qlip"},
+                    "materialized": False,
                 }
             },
         },
     )
 
 
-def _spinquant_context(tmp_path: Path) -> RunContext:
+def _rotate_context(tmp_path: Path) -> RunContext:
     model = TinySpinLM()
     fuse_layer_norms(model)
     for param in model.parameters():
         param.data = param.data.clone()
     return RunContext(
-        run_name="materialize-spinquant-test",
+        run_name="materialize-rotate-test",
         seed=13,
         root_dir=tmp_path / "run",
         state={"model": model, "objects": {}, "runtime": {}},
@@ -190,10 +190,7 @@ def test_materialize_step_can_write_optional_heavy_artifacts(tmp_path: Path, mon
 def test_materialize_step_rejects_full_state_after_post_quantize_rewrite(tmp_path: Path) -> None:
     artifacts = _artifacts(tmp_path)
     context = _context(tmp_path)
-    context.runtime_namespace("quantization")["meta"] = {
-        "backend": "qlip",
-        "post_quantize_weights_materialized": True,
-    }
+    context.runtime_namespace("quantization")["post_quantize_weights_materialized"] = True
 
     try:
         materialize_step(context, {"save_full_state": True}, artifacts)
@@ -203,9 +200,9 @@ def test_materialize_step_rejects_full_state_after_post_quantize_rewrite(tmp_pat
         raise AssertionError("expected RuntimeError")
 
 
-def test_materialize_step_bakes_trainable_spinquant_into_plain_weights(tmp_path: Path) -> None:
+def test_materialize_step_bakes_trainable_rotate_into_plain_weights(tmp_path: Path) -> None:
     artifacts = _artifacts(tmp_path)
-    context = _spinquant_context(tmp_path)
+    context = _rotate_context(tmp_path)
     model = context.state["model"]
     q_proj = model.model.layers[0].self_attn.q_proj
     down_proj = model.model.layers[0].mlp.down_proj
@@ -213,11 +210,11 @@ def test_materialize_step_bakes_trainable_spinquant_into_plain_weights(tmp_path:
     _setup_trainable_r1(
         model,
         context,
-        {"method": "spinquant", "fuse_norms": True, "apply_r4": True},
+        {"method": "rotate", "fuse_norms": True, "apply_r4": True},
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         artifacts,
     )
-    activate_train_runtime(context)
+    activate_optimization_runtime(context)
 
     assert torch.nn.utils.parametrize.is_parametrized(q_proj, "weight")
     assert torch.nn.utils.parametrize.is_parametrized(down_proj, "weight")
@@ -232,6 +229,6 @@ def test_materialize_step_bakes_trainable_spinquant_into_plain_weights(tmp_path:
     assert not hasattr(model, "_sq_R1")
     assert getattr(model, "_spinquant_trainable_r1_hooks", None) is None
     assert getattr(model, "_spinquant_down_proj_hadamard_hooks", None) is None
-    assert artifacts.metrics["spinquant_materialized"] == 1.0
-    assert artifacts.metrics["spinquant_parametrized_modules_removed"] == 7.0
-    assert (artifacts.step_dir / "spinquant" / "rotation.pt").exists()
+    assert artifacts.metrics["rotate_materialized"] == 1.0
+    assert artifacts.metrics["rotate_parametrized_modules_removed"] == 7.0
+    assert (artifacts.step_dir / "rotate" / "rotation.pt").exists()

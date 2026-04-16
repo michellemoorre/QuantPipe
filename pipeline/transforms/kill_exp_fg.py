@@ -249,13 +249,12 @@ def transform_kill_exp_fg(
         legacy_object_key="kill_exp_fg_hooks",
     )
     context.record_runtime_value(
-        "train",
+        "optimization",
         "trainable_parameters",
         TrainableParametersSpec(
             names=trainable_names,
             stiefel_names=[],
         ),
-        legacy_object_key="trainable_parameters",
     )
     context.record_runtime_value(
         "transforms",

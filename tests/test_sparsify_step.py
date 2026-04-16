@@ -55,7 +55,7 @@ def test_magnitude_mask_keeps_expected_n_per_block() -> None:
     assert torch.equal(blocks.sum(dim=-1), torch.full((2, 2), 2.0))
 
 
-def test_sparsify_step_records_magnitude_meta_without_materializing_masks(tmp_path: Path) -> None:
+def test_sparsify_step_records_magnitude_meta_with_materialized_weights(tmp_path: Path) -> None:
     model = TinySparseModel().eval()
     with torch.no_grad():
         model.body.weight.copy_(
@@ -87,16 +87,15 @@ def test_sparsify_step_records_magnitude_meta_without_materializing_masks(tmp_pa
     assert not (artifacts.step_dir / "mask_meta.json").exists()
     assert (artifacts.step_dir / "meta.json").exists()
     sparsity_meta = context.state["runtime"]["sparsity"]
-    assert sparsity_meta["materialized"] is False
+    assert sparsity_meta["materialized"] is True
     assert sparsity_meta["modules"] == ["body"]
     assert artifacts.metrics["modules"] == 1.0
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
-    assert context.state["objects"]["sparsity"]["materialized"] is False
-    assert context.state["runtime"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["materialized"] is True
 
 
-def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
+def test_sparsify_step_runs_sparsegpt_with_materialized_weights(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -172,7 +171,7 @@ def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "sparsegpt"
-    assert context.state["runtime"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["materialized"] is True
     assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
     assert manifest_path.exists()
@@ -185,7 +184,7 @@ def test_sparsify_step_runs_sparsegpt_without_materializing_masks(
     assert "xtx_matrices" not in context.state["runtime"]["sparsity"]
 
 
-def test_sparsify_step_runs_wanda_without_materializing_masks(
+def test_sparsify_step_runs_wanda_with_materialized_weights(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -261,7 +260,7 @@ def test_sparsify_step_runs_wanda_without_materializing_masks(
     assert artifacts.metrics["n"] == 2
     assert artifacts.metrics["m"] == 4
     assert context.state["runtime"]["sparsity"]["method"] == "wanda"
-    assert context.state["runtime"]["sparsity"]["materialized"] is False
+    assert context.state["runtime"]["sparsity"]["materialized"] is True
     assert context.state["runtime"]["sparsity"]["emitted_artifacts"] == ["dense_weight", "mask", "xtx"]
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
     assert manifest_path.exists()

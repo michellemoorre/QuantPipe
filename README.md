@@ -188,26 +188,11 @@ TensorBoard logs only numeric metrics. Descriptive configuration values stay in 
 
 ## Local Usage
 
-Install dependencies:
+Do not run the research stack locally on the laptop. The supported execution path is the
+long-lived TheStage container described below.
 
-```bash
-uv sync
-```
-
-Run a config:
-
-```bash
-uv run python scripts/run_pipeline.py --config configs/stage1/mistral7b_ptq_w4a8.yaml
-```
-
-Override the run directory:
-
-```bash
-uv run python scripts/run_pipeline.py \
-  --config configs/MLX.Sparse/llama3_1_8b/fp16.yaml \
-  --runs-root runs \
-  --force
-```
+Use `configs/canonical/...` for the main comparison surface and `configs/MLX.Sparse/...` for
+the current sparse/OBR recipes.
 
 ## TheStage Usage
 

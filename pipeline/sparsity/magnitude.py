@@ -74,6 +74,7 @@ def run_magnitude_sparsify(
         mask_meta=mask_meta,
         total_kept=total_kept,
         total_params=total_params,
+        materialized=True,
     )
 
 

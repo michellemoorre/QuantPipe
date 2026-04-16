@@ -46,29 +46,30 @@ class SpinQuantTrainRuntime:
             apply_r4=self.apply_r4,
         )
         self.activated = True
-        context.record_runtime_value(
-            "transforms",
-            "down_proj_hadamard_hooks",
-            getattr(model, "_spinquant_down_proj_hadamard_hooks", None),
-            legacy_object_key="down_proj_hadamard_hooks",
-        )
+        rotate_state = context.runtime_namespace("transforms").get("rotate")
+        if isinstance(rotate_state, dict):
+            rotate_state["hooks_active"] = True
+            rotate_state["down_proj_hadamard_hooks"] = getattr(
+                model,
+                "_spinquant_down_proj_hadamard_hooks",
+                None,
+            )
 
 
-def get_train_runtime(context: "RunContext") -> Any:
+def get_optimization_runtime(context: "RunContext") -> Any:
     return context.get_runtime_value(
-        "train",
+        "optimization",
         "runtime",
-        legacy_object_key="train_runtime",
     )
 
 
-def activate_train_runtime(context: "RunContext") -> None:
-    runtime = get_train_runtime(context)
+def activate_optimization_runtime(context: "RunContext") -> None:
+    runtime = get_optimization_runtime(context)
     if runtime is None:
         return
     activate = getattr(runtime, "activate", None)
     if activate is None:
-        raise TypeError("train_runtime object must define an activate(context) method.")
+        raise TypeError("optimization.runtime must define an activate(context) method.")
     activate(context)
 
 
@@ -78,9 +79,8 @@ def get_trainable_parameters_spec(
     fallback_stiefel_names: list[str],
 ) -> TrainableParametersSpec:
     state_entry = context.get_runtime_value(
-        "train",
+        "optimization",
         "trainable_parameters",
-        legacy_object_key="trainable_parameters",
     )
     if isinstance(state_entry, TrainableParametersSpec):
         return state_entry

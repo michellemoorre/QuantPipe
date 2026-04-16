@@ -147,6 +147,7 @@ def run_sparsegpt_sparsify(
         mask_meta=mask_meta,
         total_kept=total_kept,
         total_params=total_params,
+        materialized=True,
         extra_meta={
             "calibration_iterations": calibration_iterations,
             "block_size": block_size,

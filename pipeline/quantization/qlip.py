@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
 from typing import Any
 
 import pipeline.logging as log
@@ -30,18 +27,15 @@ def run_qlip_quantization(
     device: str,
 ) -> tuple[Any, Any, dict[str, Any]]:
     try:
-        import torch
         from qlip_algorithms.quantization.post_training_quantization import (
             PostTrainingQuantization,
         )
     except ImportError as exc:
-        try:
-            PostTrainingQuantization = _load_ptq_class_without_package_init()
-        except Exception as fallback_exc:
-            raise RuntimeError(
-                "QLIP dependencies are missing. Install `qlip.core` and `qlip.algorithms` "
-                "from TheStage's package index before running quantize steps."
-            ) from fallback_exc
+        raise RuntimeError(
+            "QLIP dependencies are missing. Install `qlip.core` and `qlip.algorithms` "
+            "from TheStage's package index before running quantize steps."
+        ) from exc
+    import torch
 
     method = config["method"]
     weights_cfg = config["weights"]
@@ -79,8 +73,6 @@ def run_qlip_quantization(
         ),
         "except_layers": except_layers,
     }
-    if weights_only:
-        qlip_meta["weights_only_compat_mode"] = "WnA32_per_batch"
     if observer_kwargs:
         qlip_meta["observer_kwargs"] = observer_kwargs
     if calibration_iterations > 0:
@@ -162,30 +154,6 @@ def is_weights_only_config(config: dict[str, Any]) -> bool:
 
 
 _resolve_activation_config = resolve_activation_config
-
-
-def _load_ptq_class_without_package_init() -> Any:
-    module_path = _resolve_site_module_path(
-        "qlip_algorithms/quantization/post_training_quantization.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "_torsionquant_post_training_quantization",
-        module_path,
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module spec for {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(spec.name, module)
-    spec.loader.exec_module(module)
-    return module.PostTrainingQuantization
-
-
-def _resolve_site_module_path(relative_path: str) -> Path:
-    for entry in sys.path:
-        candidate = Path(entry) / relative_path
-        if candidate.exists():
-            return candidate
-    raise ImportError(f"Could not locate {relative_path} on sys.path")
 
 
 def save_qlip_config(

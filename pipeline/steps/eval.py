@@ -123,12 +123,11 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         if align_basis == "residual_r1":
             rotations = context.get_runtime_value(
                 "transforms",
-                "spinquant_rotations",
-                legacy_object_key="spinquant_rotations",
+                "rotate",
             )
             if not rotations or "R1" not in rotations:
                 raise ValueError(
-                    "activations_match.align_basis=residual_r1 requires SpinQuant R1 in runtime state."
+                    "activations_match.align_basis=residual_r1 requires rotate R1 in runtime state."
                 )
             current_align_basis_r1 = rotations["R1"].detach().cpu().to(torch.float32)
         log.info("comparing activations ...")

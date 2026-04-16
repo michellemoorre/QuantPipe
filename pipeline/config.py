@@ -37,6 +37,10 @@ def load_config(path: Path) -> ResolvedConfig:
 
     if not isinstance(raw, dict):
         raise ValueError("Config root must be a mapping.")
+    if "prepare" in raw:
+        raise ValueError("Top-level legacy namespace 'prepare' is unsupported. Use 'transform' instead.")
+    if "train" in raw:
+        raise ValueError("Top-level legacy namespace 'train' is unsupported. Use 'optimize' instead.")
 
     run_cfg = dict(raw.get("run") or {})
     if "name" not in run_cfg:
@@ -70,6 +74,11 @@ def load_config(path: Path) -> ResolvedConfig:
                 f"Step '{name}' uses legacy step type 'prepare'. "
                 "Use 'transform' instead."
             )
+        if step_kind == "train":
+            raise ValueError(
+                f"Step '{name}' uses legacy step type 'train'. "
+                "Use 'optimize' instead."
+            )
 
         if use:
             namespace = raw.get(step_kind)
@@ -85,6 +94,18 @@ def load_config(path: Path) -> ResolvedConfig:
 
         if not isinstance(config, dict):
             raise ValueError(f"Config for step '{name}' must be a mapping.")
+        if step_kind == "transform":
+            transform_method = config.get("method")
+            if transform_method == "spinquant":
+                raise ValueError(
+                    f"Step '{name}' uses legacy transform.method 'spinquant'. "
+                    "Use 'rotate' instead."
+                )
+            if transform_method == "obr":
+                raise ValueError(
+                    f"Step '{name}' uses legacy transform.method 'obr'. "
+                    "Use step: obr instead."
+                )
 
         steps.append(
             StepConfig(
@@ -96,6 +117,7 @@ def load_config(path: Path) -> ResolvedConfig:
         )
 
     return ResolvedConfig(raw=raw, run=run_cfg, steps=steps)
+
 
 def dump_yaml(data: dict[str, Any], path: Path) -> None:
     yaml = _require_yaml()

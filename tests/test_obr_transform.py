@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
-from pipeline.steps.transform import transform_step
+from pipeline.steps.obr import obr_step
 
 
 class TinyObrModel(torch.nn.Module):
@@ -83,15 +83,12 @@ def _context(tmp_path: Path) -> tuple[RunContext, StepArtifacts]:
                 "quantization": {
                     "backend": "qlip",
                     "manager": manager,
-                    "meta": {
-                        "backend": "qlip",
-                        "weights_only": True,
-                        "weights": {
-                            "type": "int",
-                            "n_bit": 4,
-                            "symmetric": True,
-                            "granularity": "per-channel",
-                        },
+                    "weights_only": True,
+                    "weights": {
+                        "type": "int",
+                        "n_bit": 4,
+                        "symmetric": True,
+                        "granularity": "per-channel",
                     },
                 },
             },
@@ -105,13 +102,12 @@ def _context(tmp_path: Path) -> tuple[RunContext, StepArtifacts]:
     return context, artifacts
 
 
-def test_obr_transform_consumes_runtime_state_and_removes_quant_manager(tmp_path: Path) -> None:
+def test_obr_step_consumes_runtime_state_and_removes_quant_manager(tmp_path: Path) -> None:
     context, artifacts = _context(tmp_path)
 
-    transform_step(
+    obr_step(
         context,
         {
-            "method": "obr",
             "artifacts_from": "sparsegpt",
             "obr_rtn": True,
             "obr_alpha": 0.5,
@@ -127,7 +123,7 @@ def test_obr_transform_consumes_runtime_state_and_removes_quant_manager(tmp_path
     assert weight[1, 0].item() == 0.0
     assert weight[1, 3].item() == 0.0
     assert context.runtime_namespace("quantization")["manager"] is None
-    assert context.runtime_namespace("quantization")["meta"]["obr_transform_applied"] is True
-    assert context.runtime_namespace("quantization")["meta"]["post_quantize_weights_materialized"] is True
+    assert context.runtime_namespace("quantization")["obr_transform_applied"] is True
+    assert context.runtime_namespace("quantization")["post_quantize_weights_materialized"] is True
     assert artifacts.metrics["quantization_manager_removed"] == 1.0
     assert (artifacts.step_dir / "meta.json").exists()

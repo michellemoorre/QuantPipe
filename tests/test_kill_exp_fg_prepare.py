@@ -5,8 +5,8 @@ from pathlib import Path
 import torch
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.optimize import _resolve_trainable_parameters
 from pipeline.steps.transform import transform_step
-from pipeline.steps.train import _resolve_trainable_parameters
 from pipeline.transforms.spinquant_runtime import TrainableParametersSpec
 
 
@@ -94,11 +94,11 @@ def test_transform_step_adapts_linear_modules_and_records_metadata(tmp_path: Pat
     assert state["nonlinearity"] == "tanh"
     assert len(context.state["objects"]["kill_exp_fg_hooks"]) == 1
     assert len(context.state["runtime"]["transforms"]["kill_exp_fg_hooks"]) == 1
-    trainable_spec = context.state["objects"]["trainable_parameters"]
+    trainable_spec = context.state["runtime"]["optimization"]["trainable_parameters"]
     assert isinstance(trainable_spec, TrainableParametersSpec)
     assert trainable_spec.names == ["fc1.kill_exp_fg_weight_adapter.B"]
     assert trainable_spec.stiefel_names == []
-    assert context.state["runtime"]["train"]["trainable_parameters"].names == [
+    assert context.state["runtime"]["optimization"]["trainable_parameters"].names == [
         "fc1.kill_exp_fg_weight_adapter.B"
     ]
 
@@ -191,7 +191,7 @@ def test_transform_step_registers_trainable_projector_and_adapter_params(tmp_pat
         artifacts,
     )
 
-    spec = context.state["objects"]["trainable_parameters"]
+    spec = context.state["runtime"]["optimization"]["trainable_parameters"]
     assert isinstance(spec, TrainableParametersSpec)
     assert spec.names == [
         "fc1.kill_exp_fg_weight_adapter.B",
@@ -256,7 +256,7 @@ def test_transform_step_excludes_lm_head_by_default(tmp_path: Path) -> None:
 
     assert model.body.in_features == 6
     assert model.lm_head.in_features == 4
-    spec = context.state["objects"]["trainable_parameters"]
+    spec = context.state["runtime"]["optimization"]["trainable_parameters"]
     assert spec.names == [
         "body.kill_exp_fg_weight_adapter.B",
         "body.kill_exp_fg_projector",

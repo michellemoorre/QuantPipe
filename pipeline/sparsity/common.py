@@ -116,6 +116,7 @@ def finalize_sparsify_outputs(
     mask_meta: dict[str, dict[str, Any]],
     total_kept: int,
     total_params: int,
+    materialized: bool,
     extra_meta: dict[str, Any] | None = None,
     runtime_extra: dict[str, Any] | None = None,
 ) -> None:
@@ -126,7 +127,7 @@ def finalize_sparsify_outputs(
         "scheme": scheme_meta,
         "excluded_modules": sorted(exclude),
         "modules": mask_meta,
-        "materialized": False,
+        "materialized": materialized,
     }
     if extra_meta:
         meta.update(extra_meta)
@@ -135,7 +136,7 @@ def finalize_sparsify_outputs(
         "method": method,
         "pruning_type": pruning_type,
         "scheme": scheme_meta,
-        "materialized": False,
+        "materialized": materialized,
         "modules": list(mask_meta),
         **(extra_meta or {}),
     }
@@ -146,7 +147,6 @@ def finalize_sparsify_outputs(
     context.replace_runtime_namespace(
         "sparsity",
         runtime_payload,
-        legacy_object_key="sparsity",
     )
 
     artifacts.metrics["modules"] = float(len(mask_meta))
