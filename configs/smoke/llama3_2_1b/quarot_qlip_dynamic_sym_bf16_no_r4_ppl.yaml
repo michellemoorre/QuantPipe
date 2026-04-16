@@ -1,0 +1,72 @@
+run:
+  name: smoke_llama3_2_1b_quarot_qlip_dynamic_sym_bf16_no_r4_ppl
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama3_2_1b_bf16
+  - step: transform
+    name: rotate_basis
+    use: quarot_hadamard_no_r4
+  - step: quantize
+    name: ptq_w4a8
+    use: ptq_w4a8_dynamic_sym
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+load:
+  llama3_2_1b_bf16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-3.2-1B
+    dtype: bfloat16
+    device: cuda
+
+transform:
+  quarot_hadamard_no_r4:
+    method: rotate
+    fuse_norms: true
+    residual_mode: weights
+    online_hadamard: true
+    apply_r4: false
+    rotations:
+      r1:
+        mode: hadamard
+      r2:
+        enabled: true
+        mode: hadamard
+
+quantize:
+  ptq_w4a8_dynamic_sym:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 512
+      seq_len: 2048
+      sample_mode: joined_random_windows
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity: per-channel
+    activations:
+      type: int
+      n_bit: 8
+      symmetric: true
+      granularity: per-token
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
