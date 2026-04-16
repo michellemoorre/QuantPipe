@@ -21,7 +21,7 @@ def transform_rotate(
     except ImportError as exc:
         raise RuntimeError("torch is required for transform.") from exc
 
-    from pipeline.transforms.rotations import fuse_layer_norms
+    from pipeline.transforms.rotations import ensure_detached_lm_head, fuse_layer_norms
 
     fuse_norms = config.get("fuse_norms", True)
     rotations_cfg = config.get("rotations") or {}
@@ -31,11 +31,22 @@ def transform_rotate(
     if not fuse_norms:
         raise ValueError("SpinQuant transform requires fuse_norms: true for equivalence.")
 
+    detached_lm_head_pre_fusion = ensure_detached_lm_head(model)
+    if detached_lm_head_pre_fusion:
+        log.info("detached tied lm_head before norm fusion ...")
+
     log.info("fusing layer norms into adjacent linears ...")
     fuse_layer_norms(model)
 
     if config.get("trainable", False):
-        setup_trainable_r1(model, context, config, rotations_cfg, artifacts)
+        setup_trainable_r1(
+            model,
+            context,
+            config,
+            rotations_cfg,
+            artifacts,
+            detached_lm_head_pre_fusion=detached_lm_head_pre_fusion,
+        )
         return
 
     transform_inference_rotate(
@@ -46,6 +57,7 @@ def transform_rotate(
         rotations_cfg=rotations_cfg,
         online_hadamard=online_hadamard,
         residual_mode=residual_mode,
+        detached_lm_head_pre_fusion=detached_lm_head_pre_fusion,
     )
 
 
@@ -58,6 +70,7 @@ def transform_inference_rotate(
     rotations_cfg: dict[str, Any],
     online_hadamard: bool,
     residual_mode: str,
+    detached_lm_head_pre_fusion: bool,
 ) -> None:
     import torch
 
@@ -87,6 +100,7 @@ def transform_inference_rotate(
             "online_hadamard": False,
             "trainable": False,
             "materialized": True,
+            "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
         }
         setattr(model, "_rotate_meta", dict(meta))
         context.write_json(artifacts.step_dir / "meta.json", meta)
@@ -106,6 +120,7 @@ def transform_inference_rotate(
                 "apply_r4": False,
                 "online_hadamard": False,
                 "hooks_active": False,
+                "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
             },
         )
         artifacts.metrics["apply_r2"] = 0.0
@@ -180,6 +195,7 @@ def transform_inference_rotate(
         "seed": context.seed,
         "has_r2": apply_r2,
         "r2_layers": len(r2_rotations),
+        "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
         **rotation_meta,
     }
     setattr(model, "_rotate_meta", dict(meta))
@@ -220,6 +236,7 @@ def transform_inference_rotate(
             "online_hadamard": online_hadamard,
             "hooks_active": bool(manager or getattr(model, "_spinquant_residual_rotation_hooks", None)),
             "down_proj_hadamard_hooks": manager,
+            "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
         },
     )
     artifacts.metrics["fuse_norms"] = float(bool(config.get("fuse_norms", True)))
@@ -231,6 +248,8 @@ def setup_trainable_r1(
     config: dict[str, Any],
     rotations_cfg: dict[str, Any],
     artifacts: StepArtifacts,
+    *,
+    detached_lm_head_pre_fusion: bool,
 ) -> None:
     import torch
 
@@ -292,6 +311,7 @@ def setup_trainable_r1(
             "hooks_active": False,
             "down_proj_hadamard_hooks": getattr(model, "_spinquant_down_proj_hadamard_hooks", None),
             "r2_parameter_names": list(r2_names),
+            "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
         },
     )
     context.record_runtime_value(
@@ -318,6 +338,7 @@ def setup_trainable_r1(
         "apply_r4": apply_r4,
         "r2_count": len(r2_names),
         "materialized": False,
+        "detached_lm_head_pre_fusion": detached_lm_head_pre_fusion,
     }
     setattr(model, "_rotate_meta", dict(meta))
     context.write_json(artifacts.step_dir / "rotation_meta.json", meta)
