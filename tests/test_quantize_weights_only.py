@@ -52,11 +52,9 @@ def test_make_manager_param_groups_accepts_mapping_shape() -> None:
 
     groups = _make_manager_param_groups(DummyManager(), object())
 
-    assert len(groups) == 2
-    assert groups[0]["name"] == "params"
+    assert len(groups) == 1
     assert groups[0]["params"] == [weight]
-    assert groups[1]["name"] == "scales"
-    assert groups[1]["params"] == [scale]
+    assert groups[0]["scales"] == [scale]
 
 
 class _DummySelfAttention(torch.nn.Module):
@@ -137,7 +135,7 @@ def test_build_rotate_aware_ptq_groups_adds_o_proj_special_case() -> None:
     assert groups[2]["config"]["activations_granularity"] == "per-token"
 
 
-def test_down_proj_block_granularity_is_derived_from_hidden_groups() -> None:
+def test_down_proj_block_granularity_keeps_exact_divisor() -> None:
     model = _DummyLlama()
 
     granularity = _resolve_down_proj_activations_granularity(
@@ -145,7 +143,7 @@ def test_down_proj_block_granularity_is_derived_from_hidden_groups() -> None:
         {"type": "block", "block_size": 4},
     )
 
-    assert granularity == {"type": "block", "block_size": 6}
+    assert granularity == {"type": "block", "block_size": 4}
 
 
 def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:
