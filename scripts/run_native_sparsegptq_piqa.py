@@ -131,7 +131,8 @@ def main() -> None:
 
     torch.manual_seed(SEED)
 
-    runs_root = Path(os.environ.get("TORSIONQUANT_RUNS_ROOT", "/workspace/logs"))
+    default_runs_root = "/mount/mikhail/logs" if Path("/mount/mikhail").exists() else "/workspace/logs"
+    runs_root = Path(os.environ.get("TORSIONQUANT_RUNS_ROOT", default_runs_root))
     run_dir = runs_root / RUN_NAME
     run_dir.mkdir(parents=True, exist_ok=True)
 

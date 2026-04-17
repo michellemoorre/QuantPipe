@@ -28,10 +28,7 @@ def run_obr(
     if not bool(quantization_runtime.get("weights_only", False)):
         raise RuntimeError("OBR step v1 supports only weight-only quantization.")
 
-    producer_step = str(config.get("artifacts_from") or "").strip()
-    if not producer_step:
-        raise ValueError("OBR step requires obr.artifacts_from to locate sparse artifacts.")
-    manifest = load_sparse_artifact_manifest(context.root_dir, producer_step)
+    manifest = resolve_sparse_artifact_manifest(context, config)
     required_artifacts = {"dense_weight", "mask", "xtx"}
     available_artifacts = set(manifest.get("artifact_kinds") or [])
     missing_artifacts = sorted(required_artifacts - available_artifacts)
@@ -92,7 +89,8 @@ def run_obr(
         "obr_rtn": obr_rtn,
         "percdamp": percdamp,
         "blocksize": blocksize,
-        "artifacts_from": producer_step,
+        "artifacts_from": manifest.get("producer_step"),
+        "artifacts_manifest": manifest.get("_manifest_path"),
         "quantization_manager_removed": manager_removed,
     }
     context.write_json(artifacts.step_dir / "meta.json", meta)
@@ -102,11 +100,32 @@ def run_obr(
     artifacts.metrics["quantization_manager_removed"] = float(manager_removed)
 
 
-def load_sparse_artifact_manifest(root_dir: Path, producer_step: str) -> dict[str, Any]:
-    manifest_path = root_dir / "steps" / producer_step / "sparse_artifacts" / "manifest.json"
+def resolve_sparse_artifact_manifest(
+    context: RunContext,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    manifest_override = str(config.get("artifacts_manifest") or "").strip()
+    if manifest_override:
+        manifest_path = Path(manifest_override)
+        if not manifest_path.is_absolute():
+            manifest_path = (context.root_dir / manifest_path).resolve()
+        return load_sparse_artifact_manifest(manifest_path=manifest_path)
+
+    producer_step = str(config.get("artifacts_from") or "").strip()
+    if not producer_step:
+        raise ValueError(
+            "OBR step requires either obr.artifacts_manifest or obr.artifacts_from "
+            "to locate sparse artifacts."
+        )
+    return load_sparse_artifact_manifest(
+        manifest_path=context.root_dir / "steps" / producer_step / "sparse_artifacts" / "manifest.json",
+    )
+
+
+def load_sparse_artifact_manifest(*, manifest_path: Path) -> dict[str, Any]:
     if not manifest_path.exists():
         raise RuntimeError(
-            f"OBR step could not find sparse artifacts manifest for step {producer_step!r}: {manifest_path}"
+            f"OBR step could not find sparse artifacts manifest: {manifest_path}"
         )
     with manifest_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -119,17 +138,82 @@ def load_sparse_artifact_tensors(
     manifest_path: Path,
     module_entry: dict[str, Any],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    paths = module_entry.get("paths") or {}
-    missing_paths = [name for name in ("dense_weight", "mask", "xtx") if name not in paths]
-    if missing_paths:
+    artifact_entries = module_entry.get("artifacts") or {}
+    missing_artifacts = [name for name in ("dense_weight", "mask", "xtx") if name not in artifact_entries]
+    if missing_artifacts:
         raise RuntimeError(
-            f"OBR step missing sparse artifact paths for module {module_entry.get('name')!r}: {missing_paths}"
+            "OBR step missing sparse artifact metadata for "
+            f"module {module_entry.get('name')!r}: {missing_artifacts}"
         )
     bundle_dir = manifest_path.parent
-    dense_weight = torch.load(bundle_dir / paths["dense_weight"], map_location="cpu", weights_only=False)
-    mask = torch.load(bundle_dir / paths["mask"], map_location="cpu", weights_only=False)
-    xtx = torch.load(bundle_dir / paths["xtx"], map_location="cpu", weights_only=False)
+    dense_weight = _load_sparse_artifact_tensor(
+        bundle_dir=bundle_dir,
+        artifact_entry=artifact_entries["dense_weight"],
+    )
+    mask = _load_sparse_artifact_tensor(
+        bundle_dir=bundle_dir,
+        artifact_entry=artifact_entries["mask"],
+    )
+    xtx = _load_sparse_artifact_tensor(
+        bundle_dir=bundle_dir,
+        artifact_entry=artifact_entries["xtx"],
+    )
     return dense_weight, mask, xtx
+
+
+def _load_sparse_artifact_tensor(
+    *,
+    bundle_dir: Path,
+    artifact_entry: dict[str, Any],
+) -> torch.Tensor:
+    relative_path = str(artifact_entry.get("path") or "").strip()
+    if not relative_path:
+        raise RuntimeError("Sparse artifact entry is missing a relative file path.")
+
+    storage = str(artifact_entry.get("storage") or "dense").strip().lower()
+    tensor = torch.load(bundle_dir / relative_path, map_location="cpu", weights_only=False)
+
+    if storage == "dense":
+        return tensor
+    if storage == "upper_triangle":
+        shape = tuple(int(dim) for dim in (artifact_entry.get("shape") or ()))
+        return _restore_symmetric_upper_triangle(
+            packed=tensor,
+            shape=shape,
+        )
+
+    raise RuntimeError(f"Unsupported sparse artifact storage mode: {storage!r}")
+
+
+def _restore_symmetric_upper_triangle(
+    *,
+    packed: torch.Tensor,
+    shape: tuple[int, ...],
+) -> torch.Tensor:
+    if len(shape) != 2 or shape[0] != shape[1]:
+        raise RuntimeError(
+            "Upper-triangle sparse artifact requires a square matrix shape, "
+            f"got {list(shape)!r}."
+        )
+    if packed.ndim != 1:
+        raise RuntimeError(
+            "Upper-triangle sparse artifact must be stored as a packed 1D tensor, "
+            f"got ndim={packed.ndim}."
+        )
+
+    size = shape[0]
+    expected = size * (size + 1) // 2
+    if packed.numel() != expected:
+        raise RuntimeError(
+            "Upper-triangle sparse artifact has an unexpected packed length: "
+            f"expected={expected}, got={packed.numel()}."
+        )
+
+    matrix = torch.zeros(shape, dtype=packed.dtype)
+    rows, cols = torch.triu_indices(size, size)
+    matrix[rows, cols] = packed
+    matrix[cols, rows] = packed
+    return matrix
 
 
 def apply_obr_to_weight(

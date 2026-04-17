@@ -62,7 +62,7 @@ def run_wanda_sparsify(
     requested_artifacts = resolve_requested_sparse_artifacts(config)
     wanda_backend = load_wanda_backend()
     dense_weights = {
-        name: module.weight.detach().to(dtype=torch.float32).cpu().clone()
+        name: module.weight.detach().cpu().clone()
         for name, module in named_modules
     } if "dense_weight" in requested_artifacts else {}
     xtx_collector = ActivationXTXCollector(named_modules) if "xtx" in requested_artifacts else None

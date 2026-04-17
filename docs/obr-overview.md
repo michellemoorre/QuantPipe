@@ -151,7 +151,9 @@ High-level flow:
    - `mask`
    - `dense_weight`
    - `xtx`
-3. `transform: obr` declares `artifacts_from: <sparsify_step_name>`
+3. `transform: obr` declares either:
+   - `artifacts_from: <sparsify_step_name>` for same-run consumption, or
+   - `artifacts_manifest: /abs/path/to/manifest.json` to reuse artifacts from an earlier run
 4. OBR lazy-loads the required tensors module-by-module and rewrites the model weights
 
 This keeps large tensors out of `RunContext` and avoids backend-specific runtime payloads.
@@ -174,6 +176,12 @@ Artifact kinds currently used by OBR:
 - `mask`
 - `dense_weight`
 - `xtx`
+
+Current on-disk storage is intentionally compact:
+
+- `mask` is stored as a dense boolean tensor
+- `dense_weight` is stored in the source weight dtype rather than eagerly expanded to `float32`
+- `xtx` is stored as a packed upper-triangular tensor and reconstructed lazily by OBR
 
 The OBR transform does not require the producer to be named `SparseGPT`.
 It requires only that the producer emit those artifact kinds with the manifest layout above.

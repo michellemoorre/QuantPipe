@@ -49,8 +49,10 @@ def _context(
     module_dir.mkdir(parents=True, exist_ok=True)
     torch.save(dense_weight, module_dir / "dense_weight.pt")
     torch.save(mask, module_dir / "mask.pt")
-    torch.save(xtx, module_dir / "xtx.pt")
+    rows, cols = torch.triu_indices(4, 4)
+    torch.save(xtx[rows, cols], module_dir / "xtx.pt")
     manifest = {
+        "manifest_version": 2,
         "producer_step": "sparsegpt",
         "producer_method": "sparsegpt",
         "artifact_kinds": ["dense_weight", "mask", "xtx"],
@@ -58,10 +60,25 @@ def _context(
             {
                 "index": 0,
                 "name": "body",
-                "paths": {
-                    "dense_weight": "modules/0000/dense_weight.pt",
-                    "mask": "modules/0000/mask.pt",
-                    "xtx": "modules/0000/xtx.pt",
+                "artifacts": {
+                    "dense_weight": {
+                        "path": "modules/0000/dense_weight.pt",
+                        "storage": "dense",
+                        "dtype": "torch.float32",
+                        "shape": [2, 4],
+                    },
+                    "mask": {
+                        "path": "modules/0000/mask.pt",
+                        "storage": "dense",
+                        "dtype": "torch.bool",
+                        "shape": [2, 4],
+                    },
+                    "xtx": {
+                        "path": "modules/0000/xtx.pt",
+                        "storage": "upper_triangle",
+                        "dtype": "torch.float32",
+                        "shape": [4, 4],
+                    },
                 },
             }
         ],
@@ -147,6 +164,31 @@ def test_obr_step_accepts_block_weight_granularity(tmp_path: Path) -> None:
         context,
         {
             "artifacts_from": "sparsegpt",
+            "obr_rtn": True,
+            "obr_alpha": 0.5,
+            "percdamp": 0.01,
+            "blocksize": 2,
+        },
+        artifacts,
+    )
+
+    weight = context.state["model"].body.weight.detach()
+    assert weight[0, 1].item() == 0.0
+    assert weight[0, 3].item() == 0.0
+    assert weight[1, 0].item() == 0.0
+    assert weight[1, 3].item() == 0.0
+    assert context.runtime_namespace("quantization")["manager"] is None
+    assert context.runtime_namespace("quantization")["obr_transform_applied"] is True
+
+
+def test_obr_step_accepts_external_manifest_path(tmp_path: Path) -> None:
+    context, artifacts = _context(tmp_path)
+    manifest_path = tmp_path / "run" / "steps" / "sparsegpt" / "sparse_artifacts" / "manifest.json"
+
+    obr_step(
+        context,
+        {
+            "artifacts_manifest": str(manifest_path),
             "obr_rtn": True,
             "obr_alpha": 0.5,
             "percdamp": 0.01,

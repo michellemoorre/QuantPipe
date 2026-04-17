@@ -20,12 +20,21 @@ DEFAULT_HUB_CACHE="${DEFAULT_HUB_CACHE:-${DEFAULT_HF_HOME}/hub}"
 DEFAULT_DATASETS_CACHE="${DEFAULT_DATASETS_CACHE:-${DEFAULT_HF_HOME}/datasets}"
 DEFAULT_TRANSFORMERS_CACHE="${DEFAULT_TRANSFORMERS_CACHE:-${DEFAULT_HF_HOME}/transformers}"
 DEFAULT_UV_CACHE_DIR="${DEFAULT_UV_CACHE_DIR:-${CACHE_ROOT}/uv}"
+DEFAULT_RUNS_ROOT="${DEFAULT_RUNS_ROOT:-}"
 INSTALL_PYTHON_RUNTIME="${INSTALL_PYTHON_RUNTIME:-1}"
 QLIP_ALGORITHMS_DIR="${QLIP_ALGORITHMS_DIR:-${MISC_ROOT}/qlip-algorithms}"
 QLIP_ALGORITHMS_BRANCH="${QLIP_ALGORITHMS_BRANCH:-develop}"
 QLIP_ALGORITHMS_GIT_URL="${QLIP_ALGORITHMS_GIT_URL:-ssh://git@github.com/TheStageAI/Qlip.Algorithms.git}"
 PROFILE_HOOK_PATH="${PROFILE_HOOK_PATH:-/etc/profile.d/torsionquant_workspace.sh}"
 REPO_ROOT="${REPO_ROOT:-}"
+
+if [ -z "${DEFAULT_RUNS_ROOT}" ]; then
+  if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+    DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+  else
+    DEFAULT_RUNS_ROOT="${WORKSPACE_ROOT}/logs"
+  fi
+fi
 
 find_first_existing_path() {
   local candidate
@@ -141,7 +150,7 @@ do
   fi
 done
 
-append_export_if_missing "${WORKSPACE_ENV_PATH}" TORSIONQUANT_RUNS_ROOT "${WORKSPACE_ROOT}/logs"
+append_export_if_missing "${WORKSPACE_ENV_PATH}" TORSIONQUANT_RUNS_ROOT "${DEFAULT_RUNS_ROOT}"
 append_export_if_missing "${WORKSPACE_ENV_PATH}" HF_HOME "${DEFAULT_HF_HOME}"
 append_export_if_missing "${WORKSPACE_ENV_PATH}" HUGGINGFACE_HUB_CACHE "${DEFAULT_HUB_CACHE}"
 append_export_if_missing "${WORKSPACE_ENV_PATH}" HF_DATASETS_CACHE "${DEFAULT_DATASETS_CACHE}"

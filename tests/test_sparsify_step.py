@@ -219,9 +219,17 @@ def test_sparsify_step_runs_sparsegpt_with_materialized_weights(
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
     assert manifest_path.exists()
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload["manifest_version"] == 2
     assert payload["artifact_kinds"] == ["dense_weight", "mask", "xtx"]
     assert payload["producer_method"] == "sparsegpt"
     assert [module["name"] for module in payload["modules"]] == ["body"]
+    body_artifacts = payload["modules"][0]["artifacts"]
+    assert body_artifacts["dense_weight"]["storage"] == "dense"
+    assert body_artifacts["mask"]["storage"] == "dense"
+    assert body_artifacts["xtx"]["storage"] == "upper_triangle"
+    xtx_tensor = torch.load(manifest_path.parent / body_artifacts["xtx"]["path"], map_location="cpu", weights_only=False)
+    assert xtx_tensor.ndim == 1
+    assert xtx_tensor.numel() == 36
     assert "mask_tensors" not in context.state["runtime"]["sparsity"]
     assert "dense_weights" not in context.state["runtime"]["sparsity"]
     assert "xtx_matrices" not in context.state["runtime"]["sparsity"]
@@ -322,9 +330,17 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
     manifest_path = Path(context.state["runtime"]["sparsity"]["sparse_artifacts_path"])
     assert manifest_path.exists()
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert payload["manifest_version"] == 2
     assert payload["artifact_kinds"] == ["dense_weight", "mask", "xtx"]
     assert payload["producer_method"] == "wanda"
     assert [module["name"] for module in payload["modules"]] == ["body"]
+    body_artifacts = payload["modules"][0]["artifacts"]
+    assert body_artifacts["dense_weight"]["storage"] == "dense"
+    assert body_artifacts["mask"]["storage"] == "dense"
+    assert body_artifacts["xtx"]["storage"] == "upper_triangle"
+    xtx_tensor = torch.load(manifest_path.parent / body_artifacts["xtx"]["path"], map_location="cpu", weights_only=False)
+    assert xtx_tensor.ndim == 1
+    assert xtx_tensor.numel() == 36
     assert "mask_tensors" not in context.state["runtime"]["sparsity"]
     assert "dense_weights" not in context.state["runtime"]["sparsity"]
     assert "xtx_matrices" not in context.state["runtime"]["sparsity"]

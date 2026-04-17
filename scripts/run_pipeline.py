@@ -17,6 +17,8 @@ def default_runs_root() -> str:
     env_value = os.environ.get("TORSIONQUANT_RUNS_ROOT")
     if env_value:
         return env_value
+    if Path("/mount/mikhail").exists():
+        return "/mount/mikhail/logs"
     if Path("/workspace").exists():
         return "/workspace/logs"
     return "runs"

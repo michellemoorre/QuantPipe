@@ -14,6 +14,11 @@ WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
 MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
 WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
 WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
+DEFAULT_RUNS_ROOT="${WORKSPACE_ROOT}/logs"
+
+if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+  DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+fi
 
 if [ -z "${REPO_ROOT}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,7 +35,7 @@ elif [ -f "${WORKSPACE_ENV_PATH}" ]; then
   set +a
 fi
 
-export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${WORKSPACE_ROOT}/logs}"
+export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 export WORKSPACE_VENV="${WORKSPACE_VENV}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${MISC_ROOT}/cache/uv}"
 

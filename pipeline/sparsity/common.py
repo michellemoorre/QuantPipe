@@ -248,33 +248,43 @@ def write_sparse_artifact_bundle(
     for index, module_name in enumerate(module_order):
         module_dir = modules_dir / f"{index:04d}"
         module_dir.mkdir(parents=True, exist_ok=True)
-        paths: dict[str, str] = {}
+        artifact_entries: dict[str, dict[str, Any]] = {}
 
         if "dense_weight" in requested_kinds:
-            dense_weight_path = module_dir / "dense_weight.pt"
-            torch.save(dense_weights[module_name], dense_weight_path)
-            paths["dense_weight"] = str(dense_weight_path.relative_to(bundle_dir))
+            artifact_entries["dense_weight"] = _write_dense_sparse_artifact(
+                tensor=dense_weights[module_name],
+                module_dir=module_dir,
+                bundle_dir=bundle_dir,
+                filename="dense_weight.pt",
+            )
 
         if "mask" in requested_kinds:
-            mask_path = module_dir / "mask.pt"
-            torch.save(mask_tensors[module_name], mask_path)
-            paths["mask"] = str(mask_path.relative_to(bundle_dir))
+            artifact_entries["mask"] = _write_dense_sparse_artifact(
+                tensor=mask_tensors[module_name],
+                module_dir=module_dir,
+                bundle_dir=bundle_dir,
+                filename="mask.pt",
+            )
 
         if "xtx" in requested_kinds:
-            xtx_path = module_dir / "xtx.pt"
-            torch.save(xtx_matrices[module_name], xtx_path)
-            paths["xtx"] = str(xtx_path.relative_to(bundle_dir))
+            artifact_entries["xtx"] = _write_upper_triangle_sparse_artifact(
+                tensor=xtx_matrices[module_name],
+                module_dir=module_dir,
+                bundle_dir=bundle_dir,
+                filename="xtx.pt",
+            )
 
         manifest_modules.append(
             {
                 "index": index,
                 "name": module_name,
-                "paths": paths,
+                "artifacts": artifact_entries,
             }
         )
 
     manifest_path = bundle_dir / "manifest.json"
     payload = {
+        "manifest_version": 2,
         "producer_step": artifacts.step_name,
         "producer_method": producer_method,
         "artifact_kinds": sorted(requested_kinds),
@@ -285,3 +295,50 @@ def write_sparse_artifact_bundle(
 
         json.dump(payload, handle, indent=2, sort_keys=True)
     return manifest_path
+
+
+def _write_dense_sparse_artifact(
+    *,
+    tensor: torch.Tensor,
+    module_dir: Path,
+    bundle_dir: Path,
+    filename: str,
+) -> dict[str, Any]:
+    path = module_dir / filename
+    stored = tensor.detach().cpu().clone()
+    torch.save(stored, path)
+    return {
+        "path": str(path.relative_to(bundle_dir)),
+        "storage": "dense",
+        "dtype": str(stored.dtype),
+        "shape": list(stored.shape),
+    }
+
+
+def _write_upper_triangle_sparse_artifact(
+    *,
+    tensor: torch.Tensor,
+    module_dir: Path,
+    bundle_dir: Path,
+    filename: str,
+) -> dict[str, Any]:
+    stored = tensor.detach().cpu().clone()
+    if stored.ndim != 2 or stored.shape[0] != stored.shape[1]:
+        raise RuntimeError(
+            "Sparse artifact xtx must be a square matrix to be stored as an upper triangle."
+        )
+
+    rows, cols = torch.triu_indices(
+        stored.shape[0],
+        stored.shape[1],
+        device=stored.device,
+    )
+    packed = stored[rows, cols].clone()
+    path = module_dir / filename
+    torch.save(packed, path)
+    return {
+        "path": str(path.relative_to(bundle_dir)),
+        "storage": "upper_triangle",
+        "dtype": str(stored.dtype),
+        "shape": list(stored.shape),
+    }

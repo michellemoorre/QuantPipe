@@ -70,7 +70,7 @@ def run_sparsegpt_sparsify(
     requested_artifacts = resolve_requested_sparse_artifacts(config)
     sparsegpt_backend = load_sparsegpt_backend()
     dense_weights = {
-        name: module.weight.detach().to(dtype=torch.float32).cpu().clone()
+        name: module.weight.detach().cpu().clone()
         for name, module in named_modules
     } if "dense_weight" in requested_artifacts else {}
     stats_collector = ActivationXTXCollector(named_modules) if "xtx" in requested_artifacts else None
