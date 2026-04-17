@@ -296,7 +296,6 @@ def apply_obr_to_weight(
 
     restored = sparse_weight + delta
     if obr_rtn:
-        quantizer.fit(restored)
         return restored
 
     quantized = quantizer.quantize(restored)
