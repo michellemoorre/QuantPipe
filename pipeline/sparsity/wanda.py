@@ -195,5 +195,13 @@ def _materialize_wanda_weights(pruning_manager: Any) -> None:
         parameter = getattr(module, parameter_name, None)
         if parameter is None:
             continue
-        mask = pruner.mask.detach().to(dtype=parameter.dtype, device=parameter.device)
-        parameter.data = (parameter.detach() * mask).to(dtype=parameter.dtype, device=parameter.device)
+        original_parameter = None
+        parametrizations = getattr(module, "parametrizations", None)
+        if parametrizations is not None and hasattr(parametrizations, parameter_name):
+            parametrization_list = getattr(parametrizations, parameter_name)
+            original_parameter = getattr(parametrization_list, "original", None)
+        target_parameter = original_parameter if original_parameter is not None else parameter
+        mask = pruner.mask.detach().to(dtype=target_parameter.dtype, device=target_parameter.device)
+        target_parameter.data = (
+            target_parameter.detach() * mask
+        ).to(dtype=target_parameter.dtype, device=target_parameter.device)
