@@ -1,0 +1,43 @@
+run:
+  name: smoke_llama2_7b_magnitude_2_4
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama2_7b_fp16
+  - step: sparsify
+    name: magnitude_2_4
+    use: magnitude_2_4_smoke
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+
+load:
+  llama2_7b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-2-7b-hf
+    dtype: float16
+    device: cuda
+
+sparsify:
+  magnitude_2_4_smoke:
+    method: magnitude
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
