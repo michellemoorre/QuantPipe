@@ -428,10 +428,11 @@ class LiveWeightsQuantizerView:
                 "OBR requires a live QLIP weights_quantizer with init_scale_offset()."
             )
         init_scale_offset(weight)
-        self.scale, self.offset = _extract_live_quant_params(
-            self.quantizer,
-            symmetric=self.symmetric,
-        )
+        # QLIP quantizers are not guaranteed to expose `scale`/`offset` in the same
+        # elementwise semantics expected by the historical local OBR quantizer.
+        # For correctness, keep using the live quantizer itself for subset queries.
+        self.scale = None
+        self.offset = None
 
     def quantize(self, weight: torch.Tensor) -> torch.Tensor:
         return self.quantizer(weight)
