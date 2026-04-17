@@ -5,8 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from torch.nn.utils import parametrize
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.steps.materialize import materialize_step
 from pipeline.steps.obr import obr_step
 
 
@@ -62,6 +64,15 @@ class FakeWeightsQuantizer:
             maxq=maxq,
             symmetric=self.symmetric,
         )
+
+
+class FakeQuantizationParametrization(torch.nn.Module):
+    def __init__(self, quantizer: FakeWeightsQuantizer) -> None:
+        super().__init__()
+        self.quantizer = quantizer
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        return self.quantizer(weight)
 
 
 def _fit_scale_offset(
@@ -122,6 +133,7 @@ def _context(
     tmp_path: Path,
     *,
     granularity: object = "per-channel",
+    parametrized_weight: bool = False,
 ) -> tuple[RunContext, StepArtifacts]:
     model = TinyObrModel().eval()
     with torch.no_grad():
@@ -195,6 +207,12 @@ def _context(
 
     manager = FakeQuantManager()
     model.body.weights_quantizer = FakeWeightsQuantizer(granularity=granularity)
+    if parametrized_weight:
+        parametrize.register_parametrization(
+            model.body,
+            "weight",
+            FakeQuantizationParametrization(model.body.weights_quantizer),
+        )
     context = RunContext(
         run_name="obr-test",
         seed=11,
@@ -335,3 +353,37 @@ def test_obr_step_non_rtn_materializes_and_removes_quant_manager(tmp_path: Path)
     assert artifacts.metrics["quantization_manager_removed"] == 1.0
     assert manager.removed is True
     assert manager.leave_parametrized is True
+
+
+def test_obr_rtn_materialize_preserves_live_quantized_weight(tmp_path: Path) -> None:
+    context, obr_artifacts = _context(tmp_path, parametrized_weight=True)
+    manager = context.runtime_namespace("quantization")["manager"]
+
+    obr_step(
+        context,
+        {
+            "artifacts_from": "sparsegpt",
+            "obr_rtn": True,
+            "obr_alpha": 0.5,
+            "percdamp": 0.01,
+            "blocksize": 2,
+        },
+        obr_artifacts,
+    )
+
+    expected_quantized = context.state["model"].body.weight.detach().clone()
+
+    materialize_artifacts = StepArtifacts(
+        step_name="materialize",
+        step_dir=tmp_path / "run" / "steps" / "materialize",
+    )
+    materialize_artifacts.step_dir.mkdir(parents=True, exist_ok=True)
+    materialize_step(context, {}, materialize_artifacts)
+
+    final_weight = context.state["model"].body.weight.detach()
+    runtime = context.runtime_namespace("quantization")
+    assert torch.allclose(final_weight, expected_quantized)
+    assert runtime["manager"] is None
+    assert runtime["materialized"] is True
+    assert runtime["quantization_manager_removed"] is True
+    assert manager.removed is True
