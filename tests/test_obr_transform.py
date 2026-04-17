@@ -243,7 +243,7 @@ def _context(
     return context, artifacts
 
 
-def test_obr_step_keeps_live_quant_manager_for_rtn(tmp_path: Path) -> None:
+def test_obr_step_keeps_live_quant_manager(tmp_path: Path) -> None:
     context, artifacts = _context(tmp_path)
     manager = context.runtime_namespace("quantization")["manager"]
 
@@ -251,7 +251,6 @@ def test_obr_step_keeps_live_quant_manager_for_rtn(tmp_path: Path) -> None:
         context,
         {
             "artifacts_from": "sparsegpt",
-            "obr_rtn": True,
             "obr_alpha": 0.5,
             "percdamp": 0.01,
             "blocksize": 2,
@@ -287,7 +286,6 @@ def test_obr_step_accepts_block_weight_granularity(tmp_path: Path) -> None:
         context,
         {
             "artifacts_from": "sparsegpt",
-            "obr_rtn": True,
             "obr_alpha": 0.5,
             "percdamp": 0.01,
             "blocksize": 2,
@@ -312,7 +310,6 @@ def test_obr_step_accepts_external_manifest_path(tmp_path: Path) -> None:
         context,
         {
             "artifacts_manifest": str(manifest_path),
-            "obr_rtn": True,
             "obr_alpha": 0.5,
             "percdamp": 0.01,
             "blocksize": 2,
@@ -329,33 +326,7 @@ def test_obr_step_accepts_external_manifest_path(tmp_path: Path) -> None:
     assert context.runtime_namespace("quantization")["obr_transform_applied"] is True
 
 
-def test_obr_step_non_rtn_materializes_and_removes_quant_manager(tmp_path: Path) -> None:
-    context, artifacts = _context(tmp_path)
-    manager = context.runtime_namespace("quantization")["manager"]
-
-    obr_step(
-        context,
-        {
-            "artifacts_from": "sparsegpt",
-            "obr_rtn": False,
-            "obr_alpha": 0.5,
-            "percdamp": 0.01,
-            "blocksize": 2,
-        },
-        artifacts,
-    )
-
-    runtime = context.runtime_namespace("quantization")
-    assert runtime["manager"] is None
-    assert runtime["materialized"] is True
-    assert runtime["post_quantize_weights_materialized"] is True
-    assert runtime["quantization_manager_removed"] is True
-    assert artifacts.metrics["quantization_manager_removed"] == 1.0
-    assert manager.removed is True
-    assert manager.leave_parametrized is True
-
-
-def test_obr_rtn_materialize_preserves_live_quantized_weight(tmp_path: Path) -> None:
+def test_obr_materialize_preserves_live_quantized_weight(tmp_path: Path) -> None:
     context, obr_artifacts = _context(tmp_path, parametrized_weight=True)
     manager = context.runtime_namespace("quantization")["manager"]
 
@@ -363,7 +334,6 @@ def test_obr_rtn_materialize_preserves_live_quantized_weight(tmp_path: Path) -> 
         context,
         {
             "artifacts_from": "sparsegpt",
-            "obr_rtn": True,
             "obr_alpha": 0.5,
             "percdamp": 0.01,
             "blocksize": 2,

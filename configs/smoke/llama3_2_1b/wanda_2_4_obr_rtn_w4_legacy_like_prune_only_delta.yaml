@@ -1,5 +1,5 @@
 run:
-  name: smoke_llama3_2_1b_wanda_2_4_obr_rtn_w4_legacy_like_prune_only_delta
+  name: smoke_llama3_2_1b_wanda_2_4_obr_w4_legacy_like_prune_only_delta
   seed: 42
 
 pipeline:
@@ -14,7 +14,7 @@ pipeline:
     use: ptq_w4_legacy_like
   - step: obr
     name: obr_restore
-    use: obr_rtn_restore_legacy_like_prune_only_delta
+    use: obr_restore_legacy_like_prune_only_delta
   - step: materialize
     name: materialize_model
     config: {}
@@ -64,9 +64,8 @@ quantize:
         block_size: 64
 
 obr:
-  obr_rtn_restore_legacy_like_prune_only_delta:
+  obr_restore_legacy_like_prune_only_delta:
     artifacts_from: wanda_2_4
-    obr_rtn: true
     quantization_correction: false
     obr_alpha: 0.5
     blocksize: 128

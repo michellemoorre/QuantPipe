@@ -1,5 +1,5 @@
 run:
-  name: smoke_llama3_2_1b_spinquant_wanda_2_4_obr_rtn_w4
+  name: smoke_llama3_2_1b_spinquant_wanda_2_4_obr_w4
   seed: 42
 
 pipeline:
@@ -20,7 +20,7 @@ pipeline:
     use: qlip_w4_obr_smoke
   - step: obr
     name: obr_restore
-    use: obr_rtn_restore
+    use: obr_restore
   - step: materialize
     name: materialize_model
     config: {}
@@ -84,9 +84,8 @@ quantize:
         block_size: 64
 
 obr:
-  obr_rtn_restore:
+  obr_restore:
     artifacts_from: wanda_2_4
-    obr_rtn: true
     obr_alpha: 0.5
     blocksize: 128
     percdamp: 0.01

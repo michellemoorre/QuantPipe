@@ -42,7 +42,6 @@ def run_obr(
 
     percdamp = float(config.get("percdamp", 0.01))
     obr_alpha = float(config.get("obr_alpha", 0.5))
-    obr_rtn = bool(config.get("obr_rtn", False))
     quantization_correction = bool(config.get("quantization_correction", True))
     blocksize = int(config.get("blocksize", 128))
 
@@ -58,7 +57,6 @@ def run_obr(
         weight_parameter = _resolve_original_weight_parameter(module)
         quantizer = LiveWeightsQuantizerView(
             quantizer=live_quantizer,
-            weights_cfg=quantization_runtime["weights"],
             weight_shape=tuple(int(dim) for dim in dense_weight.shape),
         )
         obr_weight = apply_obr_to_weight(
@@ -68,7 +66,6 @@ def run_obr(
             quantizer=quantizer,
             percdamp=percdamp,
             obr_alpha=obr_alpha,
-            obr_rtn=obr_rtn,
             quantization_correction=quantization_correction,
             blocksize=blocksize,
         )
@@ -78,28 +75,16 @@ def run_obr(
         applied_modules.append(module_name)
 
     manager_removed = False
-    if obr_rtn:
-        updated_quantization_runtime = {
-            **quantization_runtime,
-            "manager": manager,
-            "materialized": False,
-            "obr_transform_applied": True,
-            "post_quantize_transform": "obr",
-            "post_quantize_weights_materialized": False,
-            "quantization_manager_removed": False,
-            "state_path_stale_after_obr": bool(quantization_runtime.get("state_path")),
-        }
-    else:
-        manager_removed = _remove_quantization_manager(manager, leave_parametrized=True)
-        updated_quantization_runtime = {
-            **quantization_runtime,
-            "manager": None,
-            "materialized": True,
-            "obr_transform_applied": True,
-            "post_quantize_weights_materialized": True,
-            "post_quantize_transform": "obr",
-            "quantization_manager_removed": manager_removed,
-        }
+    updated_quantization_runtime = {
+        **quantization_runtime,
+        "manager": manager,
+        "materialized": False,
+        "obr_transform_applied": True,
+        "post_quantize_transform": "obr",
+        "post_quantize_weights_materialized": False,
+        "quantization_manager_removed": False,
+        "state_path_stale_after_obr": bool(quantization_runtime.get("state_path")),
+    }
     context.replace_runtime_namespace(
         "quantization",
         updated_quantization_runtime,
@@ -110,7 +95,6 @@ def run_obr(
         "modules": applied_modules,
         "weights_only": True,
         "obr_alpha": obr_alpha,
-        "obr_rtn": obr_rtn,
         "quantization_correction": quantization_correction,
         "percdamp": percdamp,
         "blocksize": blocksize,
@@ -250,7 +234,6 @@ def apply_obr_to_weight(
     quantizer: "LiveWeightsQuantizerView",
     percdamp: float,
     obr_alpha: float,
-    obr_rtn: bool,
     quantization_correction: bool,
     blocksize: int,
 ) -> torch.Tensor:
@@ -301,63 +284,7 @@ def apply_obr_to_weight(
         delta[row_idx].index_copy_(0, retained, delta_row)
 
     restored = sparse_weight + delta
-    if obr_rtn:
-        return restored
-
-    quantized = quantizer.quantize(restored)
-    if quantization_correction and split_index < restored.shape[1]:
-        quantized[:, split_index:] = obr_gptq_quantization(
-            restored=restored,
-            quantizer=quantizer,
-            hinv=hinv,
-            mask=mask,
-            split_index=split_index,
-            blocksize=blocksize,
-        )
-    return quantized * mask.to(dtype=quantized.dtype)
-
-
-def obr_gptq_quantization(
-    *,
-    restored: torch.Tensor,
-    quantizer: "LiveWeightsQuantizerView",
-    hinv: torch.Tensor,
-    mask: torch.Tensor,
-    split_index: int,
-    blocksize: int,
-) -> torch.Tensor:
-    columns = restored.shape[1]
-    working = restored.clone()
-    output = quantizer.quantize(restored)
-
-    for start in range(0, columns, blocksize):
-        if start < split_index:
-            continue
-        stop = min(start + blocksize, columns)
-        count = stop - start
-
-        working_block = working[:, start:stop].clone()
-        quantized_block = torch.zeros_like(working_block)
-        err_block = torch.zeros_like(working_block)
-        hinv_block = hinv[start:stop, start:stop]
-
-        for inner in range(count):
-            col_idx = start + inner
-            column = working_block[:, inner]
-            d = hinv_block[inner, inner]
-            quantized_col = quantizer.quantize_column(column, column_index=col_idx)
-            quantized_col = quantized_col * mask[:, col_idx].to(dtype=quantized_col.dtype)
-            quantized_block[:, inner] = quantized_col
-
-            err = (column - quantized_col) / d
-            working_block[:, inner:] -= err.unsqueeze(1).matmul(hinv_block[inner, inner:].unsqueeze(0))
-            err_block[:, inner] = err
-
-        output[:, start:stop] = quantized_block
-        if stop < columns:
-            working[:, stop:] -= err_block.matmul(hinv[start:stop, stop:])
-
-    return output[:, split_index:]
+    return restored
 
 
 def prepare_xtx_inverse_cholesky(
@@ -396,32 +323,15 @@ def solve_spd(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
         return torch.linalg.solve(matrix, rhs)
 
 
-def _remove_quantization_manager(manager: Any, *, leave_parametrized: bool) -> bool:
-    if manager is None:
-        return False
-    remove = getattr(manager, "remove", None)
-    if callable(remove):
-        remove(leave_parametrized=leave_parametrized)
-        return True
-    return False
-
-
 class LiveWeightsQuantizerView:
     def __init__(
         self,
         *,
         quantizer: Any,
-        weights_cfg: dict[str, Any],
         weight_shape: tuple[int, ...],
     ) -> None:
         self.quantizer = quantizer
-        self.bits = int(weights_cfg["n_bit"])
-        self.symmetric = bool(weights_cfg["symmetric"])
-        self.granularity = weights_cfg["granularity"]
         self.weight_shape = tuple(weight_shape)
-        self.maxq = torch.tensor(2 ** (self.bits - 1) - 1 if self.symmetric else 2**self.bits - 1)
-        self.scale: torch.Tensor | None = None
-        self.offset: torch.Tensor | None = None
 
     def fit(self, weight: torch.Tensor) -> None:
         enable = getattr(self.quantizer, "enable", None)
@@ -434,11 +344,6 @@ class LiveWeightsQuantizerView:
                 "OBR requires a live QLIP weights_quantizer with init_scale_offset()."
             )
         init_scale_offset(weight)
-        # QLIP quantizers are not guaranteed to expose `scale`/`offset` in the same
-        # elementwise semantics expected by the historical local OBR quantizer.
-        # For correctness, keep using the live quantizer itself for subset queries.
-        self.scale = None
-        self.offset = None
 
     def quantize(self, weight: torch.Tensor) -> torch.Tensor:
         return self.quantizer(weight)
@@ -450,60 +355,16 @@ class LiveWeightsQuantizerView:
         row_index: int,
         column_indices: torch.Tensor,
     ) -> torch.Tensor:
-        if self.scale is None or self.offset is None:
-            return self._fallback_row_subset(
-                row_values,
-                row_index=row_index,
-                column_indices=column_indices,
-            )
-
-        scale = _select_row_quant_param_subset(
-            param=self.scale,
-            granularity=self.granularity,
-            weight_shape=self.weight_shape,
-            row_index=row_index,
-            column_indices=column_indices,
-        )
-        offset = _select_row_quant_param_subset(
-            param=self.offset,
-            granularity=self.granularity,
-            weight_shape=self.weight_shape,
-            row_index=row_index,
-            column_indices=column_indices,
-        )
-        return quantize_with_params(
+        return self._fallback_row_subset(
             row_values,
-            scale=scale,
-            offset=offset,
-            maxq=self.maxq.to(row_values.device),
-            symmetric=self.symmetric,
+            row_index=row_index,
+            column_indices=column_indices,
         )
 
     def quantize_column(self, column_values: torch.Tensor, *, column_index: int) -> torch.Tensor:
-        if self.scale is None or self.offset is None:
-            return self._fallback_column(
-                column_values,
-                column_index=column_index,
-            )
-
-        scale = _select_column_quant_param(
-            param=self.scale,
-            granularity=self.granularity,
-            weight_shape=self.weight_shape,
-            column_index=column_index,
-        )
-        offset = _select_column_quant_param(
-            param=self.offset,
-            granularity=self.granularity,
-            weight_shape=self.weight_shape,
-            column_index=column_index,
-        )
-        return quantize_with_params(
+        return self._fallback_column(
             column_values,
-            scale=scale,
-            offset=offset,
-            maxq=self.maxq.to(column_values.device),
-            symmetric=self.symmetric,
+            column_index=column_index,
         )
 
     def _fallback_row_subset(
@@ -561,164 +422,3 @@ def _resolve_original_weight_parameter(module: Any) -> torch.Tensor:
     if not torch.is_tensor(weight):
         raise RuntimeError("OBR requires target modules with a weight tensor.")
     return weight
-
-
-def _extract_live_quant_params(
-    quantizer: Any,
-    *,
-    symmetric: bool,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    scale = getattr(quantizer, "scale", None)
-    offset = getattr(quantizer, "offset", None)
-
-    if not torch.is_tensor(scale):
-        state = quantizer.state_dict() if hasattr(quantizer, "state_dict") else {}
-        scale = state.get("scale")
-        offset = state.get("offset")
-
-    if not torch.is_tensor(scale):
-        return None, None
-
-    if not torch.is_tensor(offset):
-        offset = torch.zeros_like(scale) if symmetric else None
-    return scale, offset
-
-
-def _normalize_granularity(granularity: Any) -> tuple[str, int, int | None]:
-    if granularity == "per-tensor":
-        return "per-tensor", 0, None
-    if granularity == "per-channel":
-        return "per-channel", 0, None
-    if isinstance(granularity, dict):
-        kind = str(granularity.get("type") or "per-channel")
-        axis = int(granularity.get("axis", 0))
-        block_size = int(granularity["block_size"]) if kind == "block" else None
-        return kind, axis, block_size
-    raise ValueError(f"Unsupported OBR weight granularity: {granularity!r}")
-
-
-def _select_row_quant_param_subset(
-    *,
-    param: torch.Tensor,
-    granularity: Any,
-    weight_shape: tuple[int, ...],
-    row_index: int,
-    column_indices: torch.Tensor,
-) -> torch.Tensor:
-    rows, cols = weight_shape
-    if tuple(param.shape) == weight_shape:
-        return param[row_index].index_select(0, column_indices)
-
-    kind, axis, block_size = _normalize_granularity(granularity)
-    if kind == "per-tensor":
-        return param.reshape(1).expand(column_indices.numel())
-
-    if kind == "per-channel":
-        if axis == 0:
-            if param.ndim == 1:
-                return param[row_index].reshape(1).expand(column_indices.numel())
-            if tuple(param.shape) == (rows, 1):
-                return param[row_index, 0].reshape(1).expand(column_indices.numel())
-            if tuple(param.shape) == (1, cols):
-                return param[0].index_select(0, column_indices)
-        if axis == 1:
-            if param.ndim == 1:
-                return param.index_select(0, column_indices)
-            if tuple(param.shape) == (1, cols):
-                return param[0].index_select(0, column_indices)
-            if tuple(param.shape) == (rows, 1):
-                return param[row_index, 0].reshape(1).expand(column_indices.numel())
-
-    if kind == "block":
-        if block_size is None:
-            raise RuntimeError("Block quantization requires block_size.")
-        if axis == 0:
-            group_index = row_index // block_size
-            if tuple(param.shape) == (_num_groups(rows, block_size), cols):
-                return param[group_index].index_select(0, column_indices)
-            if tuple(param.shape) == (_num_groups(rows, block_size), 1):
-                return param[group_index, 0].reshape(1).expand(column_indices.numel())
-        if axis == 1:
-            group_indices = torch.div(column_indices, block_size, rounding_mode="floor")
-            if tuple(param.shape) == (rows, _num_groups(cols, block_size)):
-                return param[row_index].index_select(0, group_indices)
-            if tuple(param.shape) == (1, _num_groups(cols, block_size)):
-                return param[0].index_select(0, group_indices)
-
-    raise RuntimeError(
-        "OBR could not map live QLIP row quantization parameters to the current weight shape. "
-        f"param_shape={tuple(param.shape)!r} weight_shape={weight_shape!r} granularity={granularity!r}"
-    )
-
-
-def _select_column_quant_param(
-    *,
-    param: torch.Tensor,
-    granularity: Any,
-    weight_shape: tuple[int, ...],
-    column_index: int,
-) -> torch.Tensor:
-    rows, cols = weight_shape
-    if tuple(param.shape) == weight_shape:
-        return param[:, column_index]
-
-    kind, axis, block_size = _normalize_granularity(granularity)
-    if kind == "per-tensor":
-        return param.reshape(1).expand(rows)
-
-    if kind == "per-channel":
-        if axis == 0:
-            if param.ndim == 1:
-                return param
-            if tuple(param.shape) == (rows, 1):
-                return param[:, 0]
-            if tuple(param.shape) == (1, cols):
-                return param[0, column_index].reshape(1).expand(rows)
-        if axis == 1:
-            if param.ndim == 1:
-                return param[column_index].reshape(1).expand(rows)
-            if tuple(param.shape) == (1, cols):
-                return param[0, column_index].reshape(1).expand(rows)
-            if tuple(param.shape) == (rows, 1):
-                return param[:, 0]
-
-    if kind == "block":
-        if block_size is None:
-            raise RuntimeError("Block quantization requires block_size.")
-        if axis == 0:
-            if tuple(param.shape) == (_num_groups(rows, block_size), cols):
-                return param[:, column_index].repeat_interleave(block_size)[:rows]
-            if tuple(param.shape) == (_num_groups(rows, block_size), 1):
-                return param[:, 0].repeat_interleave(block_size)[:rows]
-        if axis == 1:
-            group_index = column_index // block_size
-            if tuple(param.shape) == (rows, _num_groups(cols, block_size)):
-                return param[:, group_index]
-            if tuple(param.shape) == (1, _num_groups(cols, block_size)):
-                return param[0, group_index].reshape(1).expand(rows)
-
-    raise RuntimeError(
-        "OBR could not map live QLIP column quantization parameters to the current weight shape. "
-        f"param_shape={tuple(param.shape)!r} weight_shape={weight_shape!r} granularity={granularity!r}"
-    )
-
-
-def _num_groups(size: int, block_size: int) -> int:
-    return (size + block_size - 1) // block_size
-
-
-def quantize_with_params(
-    values: torch.Tensor,
-    *,
-    scale: torch.Tensor,
-    offset: torch.Tensor,
-    maxq: torch.Tensor,
-    symmetric: bool,
-) -> torch.Tensor:
-    scale = scale.to(device=values.device, dtype=values.dtype)
-    offset = offset.to(device=values.device, dtype=values.dtype)
-    if symmetric:
-        q = torch.clamp(torch.round(values / scale), -(maxq + 1), maxq)
-        return scale * q
-    q = torch.clamp(torch.round((values - offset) / scale), 0, maxq)
-    return scale * q + offset
