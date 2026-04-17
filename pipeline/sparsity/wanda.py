@@ -50,11 +50,7 @@ def run_wanda_sparsify(
     calibration_mode = str(config.get("calibration", "parallel")).lower()
     if calibration_mode not in {"parallel", "sequential"}:
         raise ValueError("wanda calibration must be either 'parallel' or 'sequential'.")
-    required_batches = (
-        calibration_iterations * len(named_modules)
-        if calibration_mode == "sequential"
-        else calibration_iterations
-    )
+    required_batches = calibration_iterations
     if required_batches != len(calibration_batches):
         raise ValueError(
             "wanda calibration data size does not match the requested calibration mode: "
@@ -106,8 +102,29 @@ def run_wanda_sparsify(
         xtx_collector.register()
     try:
         with torch.no_grad():
-            for batch in log.progress(calibration_batches, "wanda calibration", total=len(calibration_batches)):
-                model(**{key: value.to(device) for key, value in batch.items()})
+            if calibration_mode == "sequential":
+                calibration_strategy = getattr(pruning_manager, "calibration_strategy", None)
+                if calibration_strategy is None or not hasattr(calibration_strategy, "is_complete"):
+                    raise RuntimeError(
+                        "Installed qlip.core does not expose calibration_strategy.is_complete "
+                        "required for sequential wanda calibration."
+                    )
+                total_passes = calibration_iterations * len(named_modules)
+                batch_index = 0
+                for _ in log.progress(range(total_passes), "wanda calibration", total=total_passes):
+                    batch = calibration_batches[batch_index]
+                    batch_index = (batch_index + 1) % len(calibration_batches)
+                    model(**{key: value.to(device) for key, value in batch.items()})
+                    if bool(calibration_strategy.is_complete):
+                        break
+                if not bool(calibration_strategy.is_complete):
+                    raise RuntimeError(
+                        "Sequential wanda calibration did not complete after reusing "
+                        f"{calibration_iterations} calibration batches across {len(named_modules)} modules."
+                    )
+            else:
+                for batch in log.progress(calibration_batches, "wanda calibration", total=len(calibration_batches)):
+                    model(**{key: value.to(device) for key, value in batch.items()})
     finally:
         if xtx_collector is not None:
             xtx_collector.remove()
