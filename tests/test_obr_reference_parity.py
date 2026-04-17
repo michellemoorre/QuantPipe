@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from pipeline.quantization.qlip import _unpack_ptq_setup_result
 from pipeline.sparsity.stats import ModuleActivationNormStats, ModuleSecondOrderStats
 from pipeline.transforms.obr import LiveWeightsQuantizerView, apply_obr_to_weight
 from tests.reference.obr_spinquant_reference import (
@@ -254,7 +255,7 @@ def test_live_qlip_block_axis0_matches_historical_local_quantizer() -> None:
         modules_types=(torch.nn.Linear,),
         except_layers=[],
     )
-    configured_model = setup_result[1] if isinstance(setup_result, tuple) else setup_result
+    configured_model, _manager = _unpack_ptq_setup_result(model, setup_result)
     PostTrainingQuantization.configure_model(configured_model)
 
     weight = torch.randn(64, 128, dtype=torch.float32)
