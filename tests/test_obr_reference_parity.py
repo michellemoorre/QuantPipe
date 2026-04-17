@@ -255,7 +255,7 @@ def test_live_qlip_block_axis0_matches_historical_local_quantizer() -> None:
         modules_types=(torch.nn.Linear,),
         except_layers=[],
     )
-    configured_model, _manager = _unpack_ptq_setup_result(model, setup_result)
+    configured_model, _manager, _param_groups = _unpack_ptq_setup_result(model, setup_result)
     PostTrainingQuantization.configure_model(configured_model)
 
     weight = torch.randn(64, 128, dtype=torch.float32)
