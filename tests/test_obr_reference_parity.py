@@ -177,3 +177,17 @@ def test_pipeline_stats_use_token_count_not_window_count() -> None:
     assert reference.nsamples == 2
     assert not torch.allclose(second_order.xtx, reference.H)
     assert not torch.allclose(activation.activation_norms, reference.scaler_row.sqrt())
+
+
+def _run_all() -> None:
+    for name in [
+        "test_apply_obr_to_weight_matches_spinquant_reference_rtn",
+        "test_apply_obr_to_weight_matches_spinquant_reference_gptq_branch",
+        "test_pipeline_stats_use_token_count_not_window_count",
+    ]:
+        globals()[name]()
+        print(f"ok {name}")
+
+
+if __name__ == "__main__":
+    _run_all()
