@@ -179,13 +179,55 @@ def test_pipeline_stats_use_token_count_not_window_count() -> None:
     assert not torch.allclose(activation.activation_norms, reference.scaler_row.sqrt())
 
 
+def _diagnose_rtn_quantization_diff() -> None:
+    weight = _toy_weight()
+    stats = _reference_stats()
+    reference_quantizer = ReferenceWeightQuantizer()
+    reference_quantizer.configure(4, perchannel=True, sym=True)
+    reference = reference_optimal_brain_restoration(
+        weight=weight,
+        xtx=stats.H,
+        scaler_row=stats.scaler_row,
+        quantizer=reference_quantizer,
+        percdamp=0.01,
+        prune_n=2,
+        prune_m=4,
+        obr_alpha=0.5,
+        obr_rtn=True,
+        blocksize=4,
+    )
+    live_quantizer, view = _live_view(tuple(weight.shape))
+    restored = apply_obr_to_weight(
+        dense_weight=weight,
+        mask=reference["mask"].to(dtype=torch.bool),
+        xtx=stats.H,
+        quantizer=view,
+        percdamp=0.01,
+        obr_alpha=0.5,
+        obr_rtn=True,
+        blocksize=4,
+    )
+    quantized = live_quantizer(restored)
+    print("rtn restored_max_abs_diff", (restored - reference["restored"]).abs().max().item())
+    print("rtn quantized_max_abs_diff", (quantized - reference["quantized"]).abs().max().item())
+    print("rtn live_scale", live_quantizer.scale)
+    print("rtn reference_scale", reference_quantizer.scale)
+    print("rtn live_quantized", quantized)
+    print("rtn reference_quantized", reference["quantized"])
+
+
 def _run_all() -> None:
     for name in [
         "test_apply_obr_to_weight_matches_spinquant_reference_rtn",
         "test_apply_obr_to_weight_matches_spinquant_reference_gptq_branch",
         "test_pipeline_stats_use_token_count_not_window_count",
     ]:
-        globals()[name]()
+        try:
+            globals()[name]()
+        except AssertionError:
+            if name == "test_apply_obr_to_weight_matches_spinquant_reference_rtn":
+                _diagnose_rtn_quantization_diff()
+            raise
         print(f"ok {name}")
 
 
