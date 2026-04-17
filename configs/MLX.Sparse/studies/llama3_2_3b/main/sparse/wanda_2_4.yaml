@@ -34,6 +34,7 @@ sparsify:
     m: 4
     exclude_lm_head: true
     calibration_iterations: 128
+    calibration: sequential
     data:
       dataset: wikitext2-raw
       split: train
