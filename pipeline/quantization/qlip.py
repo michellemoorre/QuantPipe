@@ -74,6 +74,17 @@ class CompositeQuantizationManager:
             return []
         return make_param_groups(model)
 
+    def get_quantizers(self) -> dict[Any, Any]:
+        get_quantizers = getattr(self.primary_manager, "get_quantizers", None)
+        if not callable(get_quantizers):
+            return {}
+        return get_quantizers()
+
+    def enable(self, value: bool) -> None:
+        enable = getattr(self.primary_manager, "enable", None)
+        if callable(enable):
+            enable(value)
+
     def remove(self, leave_parametrized: bool = False) -> None:
         remove = getattr(self.primary_manager, "remove", None)
         if callable(remove):
