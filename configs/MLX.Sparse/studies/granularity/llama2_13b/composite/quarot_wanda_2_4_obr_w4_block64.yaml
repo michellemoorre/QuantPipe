@@ -1,0 +1,117 @@
+run:
+  name: study_granularity_llama2_13b_quarot_wanda_2_4_obr_w4_block64
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama2_13b_fp16
+  - step: transform
+    name: rotate_basis
+    use: quarot_fixed
+  - step: materialize
+    name: materialize_rotate
+    config: {}
+  - step: sparsify
+    name: wanda_2_4
+    use: wanda_2_4_obr
+  - step: quantize
+    name: qlip_w4
+    use: qlip_w4_block64
+  - step: obr
+    name: obr_restore
+    use: obr_blackbox
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
+
+load:
+  llama2_13b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-2-13b-hf
+    dtype: float16
+    device: cuda
+
+transform:
+  quarot_fixed:
+    method: rotate
+    fuse_norms: true
+    residual_mode: weights
+    online_hadamard: true
+    apply_r4: true
+    rotations:
+      r1:
+        mode: hadamard
+      r2:
+        enabled: true
+        mode: hadamard
+
+sparsify:
+  wanda_2_4_obr:
+    method: wanda
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    calibration: sequential
+    calibration_iterations: 128
+    emit_artifacts:
+      - mask
+      - dense_weight
+      - xtx
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 128
+      seq_len: 2048
+      sample_mode: joined_random_windows
+
+quantize:
+  qlip_w4_block64:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+
+obr:
+  obr_blackbox:
+    artifacts_from: wanda_2_4
+    quantization_correction: true
+    obr_alpha: 0.5
+    blocksize: 128
+    percdamp: 0.01
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true

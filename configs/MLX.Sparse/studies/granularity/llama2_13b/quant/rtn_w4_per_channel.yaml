@@ -1,0 +1,60 @@
+run:
+  name: study_granularity_llama2_13b_rtn_w4_per_channel
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama2_13b_fp16
+  - step: quantize
+    name: qlip_w4
+    use: qlip_w4_per_channel
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
+
+load:
+  llama2_13b_fp16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-2-13b-hf
+    dtype: float16
+    device: cuda
+
+quantize:
+  qlip_w4_per_channel:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity: per-channel
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
