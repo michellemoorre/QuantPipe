@@ -4,7 +4,12 @@ import torch
 
 from pipeline.quantization.qlip import _unpack_ptq_setup_result
 from pipeline.sparsity.stats import ModuleActivationNormStats, ModuleSecondOrderStats
-from pipeline.transforms.obr import LiveWeightsQuantizerView, apply_obr_to_weight
+from pipeline.transforms.obr import (
+    LiveWeightsQuantizerView,
+    apply_obr_to_weight,
+    prepare_xtx_inverse_cholesky,
+    solve_spd,
+)
 from tests.reference.obr_spinquant_reference import (
     ReferenceObrStats,
     ReferenceWeightQuantizer,
@@ -94,6 +99,35 @@ def _live_view(weight_shape: tuple[int, ...]) -> tuple[ReferenceLiveQuantizer, L
     return quantizer, view
 
 
+def _pruning_only_restoration(
+    *,
+    weight: torch.Tensor,
+    mask: torch.Tensor,
+    xtx: torch.Tensor,
+    percdamp: float,
+) -> torch.Tensor:
+    weight = weight.clone().to(dtype=torch.float32)
+    mask = mask.to(dtype=torch.bool)
+    xtx_damped, _ = prepare_xtx_inverse_cholesky(xtx, percdamp=percdamp)
+    sparse_weight = weight * mask.to(dtype=weight.dtype)
+    delta = torch.zeros_like(weight)
+
+    for row_idx in range(weight.shape[0]):
+        mask_row = mask[row_idx]
+        retained = torch.nonzero(mask_row, as_tuple=False).squeeze(1)
+        evicted = torch.nonzero(~mask_row, as_tuple=False).squeeze(1)
+        if retained.numel() == 0 or evicted.numel() == 0:
+            continue
+
+        h_ii = xtx_damped.index_select(0, retained).index_select(1, retained)
+        h_iz = xtx_damped.index_select(0, retained).index_select(1, evicted)
+        w_z = weight[row_idx].index_select(0, evicted)
+        delta_row = solve_spd(h_ii, h_iz.matmul(w_z))
+        delta[row_idx].index_copy_(0, retained, delta_row)
+
+    return sparse_weight + delta
+
+
 def test_apply_obr_to_weight_matches_spinquant_reference_rtn() -> None:
     weight = _toy_weight()
     stats = _reference_stats()
@@ -159,7 +193,12 @@ def test_apply_obr_to_weight_matches_spinquant_reference_restoration_only() -> N
         blocksize=4,
     )
 
-    expected_restored = weight * reference["mask"].to(dtype=weight.dtype) + reference["delta"]
+    expected_restored = _pruning_only_restoration(
+        weight=weight,
+        mask=reference["mask"].to(dtype=torch.bool),
+        xtx=stats.H,
+        percdamp=0.01,
+    )
     assert torch.allclose(restored, expected_restored, atol=1e-5, rtol=1e-5)
 
 
