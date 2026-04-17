@@ -77,7 +77,11 @@ chmod 700 "${ROOT_SSH_DIR}"
 chmod 600 "${ROOT_SSH_DIR}/known_hosts"
 
 if ! ssh-keygen -F github.com >/dev/null 2>&1; then
-  ssh-keyscan github.com >> "${ROOT_SSH_DIR}/known_hosts"
+  if command -v ssh-keyscan >/dev/null 2>&1; then
+    ssh-keyscan github.com >> "${ROOT_SSH_DIR}/known_hosts"
+  else
+    echo "ssh-keyscan not found; will rely on StrictHostKeyChecking=accept-new for github.com"
+  fi
 fi
 
 resolved_env_path="$(
@@ -173,7 +177,7 @@ Host github.com
   User git
   IdentityFile ${ROOT_KEY_PATH}
   IdentitiesOnly yes
-  StrictHostKeyChecking yes
+  StrictHostKeyChecking accept-new
 EOF
   chmod 600 "${ROOT_SSH_CONFIG_PATH}"
   export GIT_SSH_COMMAND="ssh -F ${ROOT_SSH_CONFIG_PATH}"
