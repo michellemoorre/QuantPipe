@@ -71,6 +71,37 @@ ensure_source_line() {
   fi
 }
 
+ensure_bootstrap_system_tools() {
+  local missing=0
+  if ! command -v git >/dev/null 2>&1; then
+    missing=1
+  fi
+  if ! command -v ssh >/dev/null 2>&1; then
+    missing=1
+  fi
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    missing=1
+  fi
+  if ! command -v ssh-keyscan >/dev/null 2>&1; then
+    missing=1
+  fi
+
+  if [ "${missing}" = "0" ]; then
+    return 0
+  fi
+
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y git openssh-client
+    return 0
+  fi
+
+  echo "Missing required bootstrap tools (git/ssh) and no supported package manager was found."
+  return 1
+}
+
+ensure_bootstrap_system_tools
 mkdir -p "${BOOTSTRAP_DIR}" "${ROOT_SSH_DIR}"
 touch "${ROOT_SSH_DIR}/known_hosts"
 chmod 700 "${ROOT_SSH_DIR}"
