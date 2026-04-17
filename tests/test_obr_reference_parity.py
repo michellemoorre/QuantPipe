@@ -43,6 +43,64 @@ class ReferenceLiveQuantizer:
         return self.reference.quantize(weight)
 
 
+class _HistoricalBlockQuantizer:
+    def __init__(self, *, bits: int, symmetric: bool, granularity: dict[str, int | str]) -> None:
+        self.bits = bits
+        self.symmetric = symmetric
+        self.granularity = granularity
+        self.maxq = torch.tensor(2 ** (bits - 1) - 1 if symmetric else 2**bits - 1)
+        self.scale = torch.zeros(1, dtype=torch.float32)
+        self.zero = torch.zeros(1, dtype=torch.float32)
+
+    def fit(self, weight: torch.Tensor) -> None:
+        xmin, xmax = self._resolve_weight_range(weight)
+        xmax = torch.maximum(torch.abs(xmin), xmax).clamp(min=1e-5)
+        scale = xmax / self.maxq.to(weight.device)
+        zero = torch.zeros_like(scale)
+        self.scale = scale.expand_as(weight).clone()
+        self.zero = zero.expand_as(weight).clone()
+
+    def quantize(self, values: torch.Tensor) -> torch.Tensor:
+        q = torch.clamp(torch.round(values / self.scale), -(self.maxq + 1), self.maxq)
+        return self.scale * q
+
+    def quantize_row_subset(
+        self,
+        row_values: torch.Tensor,
+        *,
+        row_index: int,
+        column_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        scale = self.scale[row_index].index_select(0, column_indices)
+        q = torch.clamp(torch.round(row_values / scale), -(self.maxq + 1), self.maxq)
+        return scale * q
+
+    def quantize_column(self, column_values: torch.Tensor, *, column_index: int) -> torch.Tensor:
+        scale = self.scale[:, column_index]
+        q = torch.clamp(torch.round(column_values / scale), -(self.maxq + 1), self.maxq)
+        return scale * q
+
+    def _resolve_weight_range(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.granularity.get("type") != "block":
+            raise NotImplementedError("historical quantizer test currently covers only block granularity")
+        axis = int(self.granularity.get("axis", 0))
+        block_size = int(self.granularity["block_size"])
+        moved = weight.movedim(axis, 0)
+        grouped = moved.reshape(moved.shape[0] // block_size, block_size, *moved.shape[1:])
+        xmin = grouped.amin(dim=(1,), keepdim=True)
+        xmax = grouped.amax(dim=(1,), keepdim=True)
+        repeats = [1, block_size, *([1] * (grouped.ndim - 2))]
+        xmin = xmin.repeat(*repeats).reshape(moved.shape).movedim(0, axis)
+        xmax = xmax.repeat(*repeats).reshape(moved.shape).movedim(0, axis)
+        return xmin, xmax
+
+
+class _TinyBlockLinear(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(128, 64, bias=False)
+
+
 def _toy_weight() -> torch.Tensor:
     return torch.tensor(
         [
@@ -179,11 +237,66 @@ def test_pipeline_stats_use_token_count_not_window_count() -> None:
     assert not torch.allclose(activation.activation_norms, reference.scaler_row.sqrt())
 
 
+def test_live_qlip_block_axis0_matches_historical_local_quantizer() -> None:
+    from qlip_algorithms.quantization.post_training_quantization import PostTrainingQuantization
+
+    granularity = {"type": "block", "axis": 0, "block_size": 64}
+    model = _TinyBlockLinear()
+    setup_result = PostTrainingQuantization.setup_model(
+        model=model,
+        weights_scheme={"type": "int", "n_bit": 4, "symmetric": True},
+        weights_granularity=granularity,
+        activations_scheme={"type": "int", "n_bit": 32, "symmetric": True},
+        activations_granularity="per-batch",
+        quantization_mode="dynamic",
+        calibration_iterations=0,
+        inplace=True,
+        modules_types=(torch.nn.Linear,),
+        except_layers=[],
+    )
+    configured_model = setup_result[1] if isinstance(setup_result, tuple) else setup_result
+    PostTrainingQuantization.configure_model(configured_model)
+
+    weight = torch.randn(64, 128, dtype=torch.float32)
+    view = LiveWeightsQuantizerView(
+        quantizer=configured_model.linear.weights_quantizer,
+        weights_cfg={
+            "type": "int",
+            "n_bit": 4,
+            "symmetric": True,
+            "granularity": granularity,
+        },
+        weight_shape=tuple(weight.shape),
+    )
+    view.fit(weight)
+
+    historical = _HistoricalBlockQuantizer(bits=4, symmetric=True, granularity=granularity)
+    historical.fit(weight)
+
+    quantized_live = view.quantize(weight)
+    quantized_historical = historical.quantize(weight)
+    assert torch.allclose(quantized_live, quantized_historical, atol=1e-5, rtol=1e-5)
+
+    column_indices = torch.tensor([0, 1, 2, 63, 64, 65, 127], dtype=torch.long)
+    row_live = view.quantize_row_subset(weight[3, column_indices], row_index=3, column_indices=column_indices)
+    row_historical = historical.quantize_row_subset(
+        weight[3, column_indices],
+        row_index=3,
+        column_indices=column_indices,
+    )
+    assert torch.allclose(row_live, row_historical, atol=1e-5, rtol=1e-5)
+
+    column_live = view.quantize_column(weight[:, 17], column_index=17)
+    column_historical = historical.quantize_column(weight[:, 17], column_index=17)
+    assert torch.allclose(column_live, column_historical, atol=1e-5, rtol=1e-5)
+
+
 def _run_all() -> None:
     for name in [
         "test_apply_obr_to_weight_matches_spinquant_reference_rtn",
         "test_apply_obr_to_weight_matches_spinquant_reference_gptq_branch",
         "test_pipeline_stats_use_token_count_not_window_count",
+        "test_live_qlip_block_axis0_matches_historical_local_quantizer",
     ]:
         globals()[name]()
         print(f"ok {name}")
