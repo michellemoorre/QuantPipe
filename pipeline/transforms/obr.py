@@ -43,6 +43,7 @@ def run_obr(
     percdamp = float(config.get("percdamp", 0.01))
     obr_alpha = float(config.get("obr_alpha", 0.5))
     obr_rtn = bool(config.get("obr_rtn", False))
+    quantization_correction = bool(config.get("quantization_correction", True))
     blocksize = int(config.get("blocksize", 128))
 
     applied_modules: list[str] = []
@@ -68,6 +69,7 @@ def run_obr(
             percdamp=percdamp,
             obr_alpha=obr_alpha,
             obr_rtn=obr_rtn,
+            quantization_correction=quantization_correction,
             blocksize=blocksize,
         )
         weight_parameter.data.copy_(
@@ -109,6 +111,7 @@ def run_obr(
         "weights_only": True,
         "obr_alpha": obr_alpha,
         "obr_rtn": obr_rtn,
+        "quantization_correction": quantization_correction,
         "percdamp": percdamp,
         "blocksize": blocksize,
         "artifacts_from": manifest.get("producer_step"),
@@ -118,6 +121,7 @@ def run_obr(
     context.write_json(artifacts.step_dir / "meta.json", meta)
     artifacts.metrics["modules"] = float(len(applied_modules))
     artifacts.metrics["obr_alpha"] = obr_alpha
+    artifacts.metrics["quantization_correction"] = float(quantization_correction)
     artifacts.metrics["percdamp"] = percdamp
     artifacts.metrics["quantization_manager_removed"] = float(manager_removed)
 
@@ -247,6 +251,7 @@ def apply_obr_to_weight(
     percdamp: float,
     obr_alpha: float,
     obr_rtn: bool,
+    quantization_correction: bool,
     blocksize: int,
 ) -> torch.Tensor:
     weight = dense_weight.clone().to(dtype=torch.float32)
@@ -275,22 +280,23 @@ def apply_obr_to_weight(
         b = h_iz.matmul(w_z)
         delta_row = solve_spd(h_ii, b)
 
-        retained_weight = sparse_weight[row_idx].index_select(0, retained) + delta_row
-        quantized_retained = quantizer.quantize_row_subset(
-            retained_weight,
-            row_index=row_idx,
-            column_indices=retained,
-        )
-        quant_error = retained_weight - quantized_retained
+        if quantization_correction:
+            retained_weight = sparse_weight[row_idx].index_select(0, retained) + delta_row
+            quantized_retained = quantizer.quantize_row_subset(
+                retained_weight,
+                row_index=row_idx,
+                column_indices=retained,
+            )
+            quant_error = retained_weight - quantized_retained
 
-        partition_point = int(torch.searchsorted(retained, split_index, right=False).item())
-        if 0 < partition_point < retained.numel():
-            left = torch.arange(0, partition_point, device=retained.device)
-            right = torch.arange(partition_point, retained.numel(), device=retained.device)
-            h_comp_left = h_ii.index_select(0, right).index_select(1, left)
-            h_comp_right = h_ii.index_select(0, right).index_select(1, right)
-            comp_delta = solve_spd(h_comp_right, h_comp_left.matmul(quant_error.index_select(0, left)))
-            delta_row.index_add_(0, right, comp_delta)
+            partition_point = int(torch.searchsorted(retained, split_index, right=False).item())
+            if 0 < partition_point < retained.numel():
+                left = torch.arange(0, partition_point, device=retained.device)
+                right = torch.arange(partition_point, retained.numel(), device=retained.device)
+                h_comp_left = h_ii.index_select(0, right).index_select(1, left)
+                h_comp_right = h_ii.index_select(0, right).index_select(1, right)
+                comp_delta = solve_spd(h_comp_right, h_comp_left.matmul(quant_error.index_select(0, left)))
+                delta_row.index_add_(0, right, comp_delta)
 
         delta[row_idx].index_copy_(0, retained, delta_row)
 
@@ -299,7 +305,7 @@ def apply_obr_to_weight(
         return restored
 
     quantized = quantizer.quantize(restored)
-    if split_index < restored.shape[1]:
+    if quantization_correction and split_index < restored.shape[1]:
         quantized[:, split_index:] = obr_gptq_quantization(
             restored=restored,
             quantizer=quantizer,
