@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import json
 
 import torch
+import torch.nn.utils.parametrize as parametrize
 
 from pipeline.sparsity.sparsegpt import ModuleSecondOrderStats
 from pipeline.context import RunContext, StepArtifacts
@@ -239,12 +240,18 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
         def __init__(self, mask: torch.Tensor) -> None:
             self.mask = mask
 
+    class WeightMaskParametrization(torch.nn.Module):
+        def __init__(self, mask: torch.Tensor) -> None:
+            super().__init__()
+            self.register_buffer("mask", mask)
+
+        def forward(self, weight: torch.Tensor) -> torch.Tensor:
+            return weight * self.mask
+
     class FakeManager:
         def __init__(self, modules: list[torch.nn.Linear]) -> None:
             self._pruners: dict[tuple[torch.nn.Module, str], FakePruner] = {}
-            self._originals: dict[torch.nn.Module, torch.Tensor] = {}
             for module in modules:
-                self._originals[module] = module.weight.detach().clone()
                 mask = torch.tensor(
                     [
                         [1, 0, 1, 0, 1, 0, 1, 0],
@@ -254,15 +261,19 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
                     ],
                     dtype=module.weight.dtype,
                 )
-                module.weight.data = module.weight.data * mask
+                parametrize.register_parametrization(
+                    module,
+                    "weight",
+                    WeightMaskParametrization(mask),
+                )
                 self._pruners[(module, "weight")] = FakePruner(mask)
 
         def get_pruners(self) -> dict[tuple[torch.nn.Module, str], FakePruner]:
             return self._pruners
 
         def remove(self) -> None:
-            for module, original in self._originals.items():
-                module.weight.data = original.clone()
+            for module, parameter_name in self._pruners:
+                parametrize.remove_parametrizations(module, parameter_name, leave_parametrized=False)
 
     class FakeWanda:
         @staticmethod
