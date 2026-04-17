@@ -19,7 +19,11 @@ class TinyObrModel(torch.nn.Module):
         return SimpleNamespace(logits=self.body(x))
 
 
-def _context(tmp_path: Path) -> tuple[RunContext, StepArtifacts]:
+def _context(
+    tmp_path: Path,
+    *,
+    granularity: object = "per-channel",
+) -> tuple[RunContext, StepArtifacts]:
     model = TinyObrModel().eval()
     with torch.no_grad():
         model.body.weight.copy_(
@@ -88,7 +92,7 @@ def _context(tmp_path: Path) -> tuple[RunContext, StepArtifacts]:
                         "type": "int",
                         "n_bit": 4,
                         "symmetric": True,
-                        "granularity": "per-channel",
+                        "granularity": granularity,
                     },
                 },
             },
@@ -127,3 +131,34 @@ def test_obr_step_consumes_runtime_state_and_removes_quant_manager(tmp_path: Pat
     assert context.runtime_namespace("quantization")["post_quantize_weights_materialized"] is True
     assert artifacts.metrics["quantization_manager_removed"] == 1.0
     assert (artifacts.step_dir / "meta.json").exists()
+
+
+def test_obr_step_accepts_block_weight_granularity(tmp_path: Path) -> None:
+    context, artifacts = _context(
+        tmp_path,
+        granularity={
+            "type": "block",
+            "axis": 0,
+            "block_size": 2,
+        },
+    )
+
+    obr_step(
+        context,
+        {
+            "artifacts_from": "sparsegpt",
+            "obr_rtn": True,
+            "obr_alpha": 0.5,
+            "percdamp": 0.01,
+            "blocksize": 2,
+        },
+        artifacts,
+    )
+
+    weight = context.state["model"].body.weight.detach()
+    assert weight[0, 1].item() == 0.0
+    assert weight[0, 3].item() == 0.0
+    assert weight[1, 0].item() == 0.0
+    assert weight[1, 3].item() == 0.0
+    assert context.runtime_namespace("quantization")["manager"] is None
+    assert context.runtime_namespace("quantization")["obr_transform_applied"] is True
