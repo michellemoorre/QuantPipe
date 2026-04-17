@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
+from torch.nn.utils import parametrize
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.quantization.materialize import materialize_quantized_model
 from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.materialize import materialize_step
 from pipeline.steps.transform import _setup_trainable_r1
@@ -69,6 +71,11 @@ class TinySpinLM(torch.nn.Module):
         self.model.layers = torch.nn.ModuleList([TinySpinLayer(hidden_size, intermediate_size)])
         self.model.norm = TinyRMSNorm(hidden_size)
         self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+
+
+class HalfWeightParametrization(torch.nn.Module):
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        return weight * 0.5
 
 
 def _artifacts(tmp_path: Path) -> StepArtifacts:
@@ -186,6 +193,32 @@ def test_materialize_step_can_write_optional_heavy_artifacts(tmp_path: Path, mon
     assert artifacts.metrics["quantization_manager_removed"] == 1.0
     assert (artifacts.step_dir / "meta.json").exists()
     assert context.runtime_namespace("quantization")["manager"] is None
+
+
+def test_materialize_quantized_model_bakes_weight_parametrizations(tmp_path: Path) -> None:
+    model = torch.nn.Linear(4, 4, bias=False)
+    original_weight = model.weight.detach().clone()
+    parametrize.register_parametrization(model, "weight", HalfWeightParametrization())
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.calls: list[bool] = []
+
+        def remove(self, leave_parametrized: bool = False) -> None:
+            self.calls.append(leave_parametrized)
+
+    manager = FakeManager()
+    meta = materialize_quantized_model(
+        model,
+        {"manager": manager},
+        tmp_path / "qlip",
+    )
+
+    assert manager.calls == [True]
+    assert not parametrize.is_parametrized(model, "weight")
+    assert torch.allclose(model.weight, original_weight * 0.5)
+    assert meta["quantization_manager_removed"] is True
+    assert meta["weight_parametrizations_removed"] == 1
 
 
 def test_materialize_step_rejects_full_state_after_post_quantize_rewrite(tmp_path: Path) -> None:

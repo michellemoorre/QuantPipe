@@ -16,6 +16,7 @@ def materialize_quantized_model(
 ) -> dict[str, Any]:
     try:
         import torch
+        from torch.nn.utils import parametrize
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("torch is required for quantization materialization.") from exc
 
@@ -35,11 +36,21 @@ def materialize_quantized_model(
             remove(leave_parametrized=True)
             removed = True
 
+    parametrized_modules_removed = 0
+    for module in model.modules():
+        if not hasattr(module, "weight"):
+            continue
+        if not parametrize.is_parametrized(module, "weight"):
+            continue
+        parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
+        parametrized_modules_removed += 1
+
     if save_model_state:
         model_state_path = output_dir / "model_state_dict.pt"
         torch.save(model.state_dict(), model_state_path)
     return {
         "quantization_manager_removed": removed,
+        "weight_parametrizations_removed": parametrized_modules_removed,
         "full_state_path": full_state_path,
         "model_state_path": model_state_path,
     }

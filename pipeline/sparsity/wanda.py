@@ -118,6 +118,7 @@ def run_wanda_sparsify(
         collect_masks="mask" in requested_artifacts,
     )
     xtx_matrices = {} if xtx_collector is None else xtx_collector.snapshot()
+    _materialize_wanda_weights(pruning_manager)
     pruning_manager.remove()
 
     if was_training:
@@ -185,3 +186,14 @@ def unpack_wanda_setup_result(setup_result: Any) -> Any:
             raise RuntimeError("Wanda.setup_modules returned an empty tuple.")
         return setup_result[0]
     return setup_result
+
+
+def _materialize_wanda_weights(pruning_manager: Any) -> None:
+    for (module, parameter_name), pruner in pruning_manager.get_pruners().items():
+        if parameter_name != "weight":
+            continue
+        parameter = getattr(module, parameter_name, None)
+        if parameter is None:
+            continue
+        mask = pruner.mask.detach().to(dtype=parameter.dtype, device=parameter.device)
+        parameter.data = (parameter.detach() * mask).to(dtype=parameter.dtype, device=parameter.device)

@@ -11,6 +11,10 @@ pipeline:
     name: transform_rotate
     use: spinquant_weight_baked_had
 
+  - step: materialize
+    name: materialize_rotate
+    config: {}
+
   - step: sparsify
     name: sparsegpt_1_4
     use: sparsegpt_1_4

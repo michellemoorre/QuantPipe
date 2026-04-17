@@ -9,6 +9,9 @@ pipeline:
   - step: quantize
     name: qlip_w4
     use: qlip_w4
+  - step: materialize
+    name: materialize_quantized
+    config: {}
   - step: sparsify
     name: wanda_2_4
     use: wanda_2_4

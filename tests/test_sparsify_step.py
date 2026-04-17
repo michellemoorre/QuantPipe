@@ -242,7 +242,9 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
     class FakeManager:
         def __init__(self, modules: list[torch.nn.Linear]) -> None:
             self._pruners: dict[tuple[torch.nn.Module, str], FakePruner] = {}
+            self._originals: dict[torch.nn.Module, torch.Tensor] = {}
             for module in modules:
+                self._originals[module] = module.weight.detach().clone()
                 mask = torch.tensor(
                     [
                         [1, 0, 1, 0, 1, 0, 1, 0],
@@ -259,7 +261,8 @@ def test_sparsify_step_runs_wanda_with_materialized_weights(
             return self._pruners
 
         def remove(self) -> None:
-            return None
+            for module, original in self._originals.items():
+                module.weight.data = original.clone()
 
     class FakeWanda:
         @staticmethod
