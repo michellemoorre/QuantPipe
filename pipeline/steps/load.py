@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import pipeline.logging as log
@@ -44,6 +45,19 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     else:
         log.info("loaded with default Hugging Face auth state")
 
+    checkpoint_meta = _maybe_load_checkpoint(model=model, config=config)
+    if checkpoint_meta["applied"]:
+        strip_suffix = (
+            f", strip={checkpoint_meta['stripped_prefix']}"
+            if checkpoint_meta["stripped_prefix"]
+            else ""
+        )
+        log.info(
+            "loaded external checkpoint"
+            f" [{checkpoint_meta['loaded_key_count']} tensors"
+            f"{strip_suffix}]"
+        )
+
     model.eval()
     model.to(device)
     log.info(f"model on {device}")
@@ -54,6 +68,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     context.state.pop("model_profile", None)
     context.state["device"] = device
     context.state["model_id"] = hf_id
+    context.state["model_checkpoint"] = checkpoint_meta
     context.write_json(
         artifacts.step_dir / "meta.json",
         {
@@ -64,6 +79,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             "dtype": config.get("dtype", "float16"),
             "device": device,
             "hf_token_source": _describe_token_source(used_token),
+            "checkpoint": checkpoint_meta,
         },
     )
 
@@ -145,6 +161,183 @@ def _load_hf_model(
     raise RuntimeError(f"Could not load Hugging Face model {hf_id}: no token candidates available.")
 
 
+def _maybe_load_checkpoint(
+    *,
+    model: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    checkpoint_cfg = config.get("checkpoint")
+    if checkpoint_cfg is None:
+        return {
+            "applied": False,
+            "path": None,
+            "resolved_path": None,
+            "requested_key": None,
+            "source_key": None,
+            "strict": None,
+            "stripped_prefix": None,
+            "loaded_key_count": 0,
+            "missing_key_count": 0,
+            "unexpected_key_count": 0,
+            "missing_keys_sample": [],
+            "unexpected_keys_sample": [],
+        }
+    if not isinstance(checkpoint_cfg, dict):
+        raise ValueError("load.checkpoint must be a mapping.")
+    if "path" not in checkpoint_cfg:
+        raise ValueError("load.checkpoint.path is required.")
+
+    checkpoint_path = Path(str(checkpoint_cfg["path"]))
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {checkpoint_path}")
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("torch is required to load an external checkpoint.") from exc
+
+    raw_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    requested_key = checkpoint_cfg.get("key")
+    state_dict, source_key = _extract_checkpoint_state_dict(
+        raw_checkpoint,
+        requested_key=requested_key,
+    )
+    normalized_state_dict, stripped_prefix = _normalize_checkpoint_state_dict(
+        state_dict=state_dict,
+        reference_keys=list(model.state_dict().keys()),
+        strip_prefixes=checkpoint_cfg.get("strip_prefixes"),
+    )
+
+    strict = bool(checkpoint_cfg.get("strict", True))
+    incompatible = model.load_state_dict(normalized_state_dict, strict=strict)
+    missing_keys = list(getattr(incompatible, "missing_keys", []))
+    unexpected_keys = list(getattr(incompatible, "unexpected_keys", []))
+    return {
+        "applied": True,
+        "path": str(checkpoint_path),
+        "resolved_path": str(checkpoint_path.resolve()),
+        "requested_key": str(requested_key) if requested_key is not None else None,
+        "source_key": source_key,
+        "strict": strict,
+        "stripped_prefix": stripped_prefix,
+        "loaded_key_count": len(normalized_state_dict),
+        "missing_key_count": len(missing_keys),
+        "unexpected_key_count": len(unexpected_keys),
+        "missing_keys_sample": missing_keys[:20],
+        "unexpected_keys_sample": unexpected_keys[:20],
+    }
+
+
+def _extract_checkpoint_state_dict(
+    checkpoint: Any,
+    *,
+    requested_key: Any,
+) -> tuple[dict[str, Any], str | None]:
+    if requested_key is not None:
+        key_path = [part for part in str(requested_key).split(".") if part]
+        current = checkpoint
+        for part in key_path:
+            if not isinstance(current, dict) or part not in current:
+                raise KeyError(
+                    f"Checkpoint key path '{requested_key}' not found in checkpoint payload."
+                )
+            current = current[part]
+        if not _looks_like_state_dict(current):
+            raise ValueError(
+                f"Checkpoint key path '{requested_key}' does not resolve to a tensor state_dict."
+            )
+        return dict(current), str(requested_key)
+
+    if _looks_like_state_dict(checkpoint):
+        return dict(checkpoint), None
+    if isinstance(checkpoint, dict):
+        common_keys = ("state_dict", "model_state_dict", "model", "module")
+        for key in common_keys:
+            candidate = checkpoint.get(key)
+            if _looks_like_state_dict(candidate):
+                return dict(candidate), key
+        for key, candidate in checkpoint.items():
+            if _looks_like_state_dict(candidate):
+                return dict(candidate), str(key)
+            if isinstance(candidate, dict):
+                for nested_key, nested_candidate in candidate.items():
+                    if _looks_like_state_dict(nested_candidate):
+                        return dict(nested_candidate), f"{key}.{nested_key}"
+
+    raise ValueError(
+        "Could not find a tensor state_dict in checkpoint payload. "
+        "Specify load.checkpoint.key if the weights are nested under a non-standard path."
+    )
+
+
+def _looks_like_state_dict(candidate: Any) -> bool:
+    if not isinstance(candidate, dict) or not candidate:
+        return False
+    try:
+        import torch
+    except ImportError:
+        return False
+    if not all(isinstance(key, str) for key in candidate):
+        return False
+    values = list(candidate.values())
+    return all(torch.is_tensor(value) for value in values)
+
+
+def _normalize_checkpoint_state_dict(
+    *,
+    state_dict: dict[str, Any],
+    reference_keys: list[str],
+    strip_prefixes: Any,
+) -> tuple[dict[str, Any], str | None]:
+    target_keys = set(reference_keys)
+    configured_prefixes = _coerce_strip_prefixes(strip_prefixes)
+    candidate_prefixes = list(dict.fromkeys([*configured_prefixes, "model.", "module."]))
+
+    best_state_dict = state_dict
+    best_prefix: str | None = None
+    best_score = _state_dict_overlap_score(state_dict, target_keys)
+
+    for prefix in candidate_prefixes:
+        if not any(key.startswith(prefix) for key in state_dict):
+            continue
+        candidate = _strip_state_dict_prefix(state_dict, prefix)
+        candidate_score = _state_dict_overlap_score(candidate, target_keys)
+        if candidate_score > best_score:
+            best_state_dict = candidate
+            best_prefix = prefix
+            best_score = candidate_score
+    return best_state_dict, best_prefix
+
+
+def _coerce_strip_prefixes(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        prefixes = [str(item) for item in value]
+        if not all(prefixes):
+            raise ValueError("load.checkpoint.strip_prefixes entries must be non-empty strings.")
+        return prefixes
+    raise ValueError("load.checkpoint.strip_prefixes must be a string or a list of strings.")
+
+
+def _strip_state_dict_prefix(state_dict: dict[str, Any], prefix: str) -> dict[str, Any]:
+    stripped: dict[str, Any] = {}
+    for key, value in state_dict.items():
+        new_key = key[len(prefix):] if key.startswith(prefix) else key
+        if new_key in stripped:
+            raise ValueError(
+                f"Checkpoint prefix normalization '{prefix}' produced duplicate key '{new_key}'."
+            )
+        stripped[new_key] = value
+    return stripped
+
+
+def _state_dict_overlap_score(state_dict: dict[str, Any], target_keys: set[str]) -> int:
+    return sum(1 for key in state_dict if key in target_keys)
+
+
 def _load_tokenizer(
     auto_tokenizer_cls: Any,
     *,
@@ -200,7 +393,7 @@ def _resolve_model_loader_class(
 
 
 def _validate_load_config(config: dict[str, Any]) -> None:
-    allowed_keys = {"kind", "hf_id", "dtype", "device", "hf_token", "model_class"}
+    allowed_keys = {"kind", "hf_id", "dtype", "device", "hf_token", "model_class", "checkpoint"}
     unknown_keys = sorted(set(config) - allowed_keys)
     if unknown_keys:
         raise ValueError(f"Unsupported load config keys: {', '.join(unknown_keys)}")

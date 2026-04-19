@@ -186,6 +186,116 @@ def test_load_step_supports_explicit_transformers_model_class(tmp_path: Path, mo
     assert context.state["model"] is fake_model
 
 
+def test_load_step_applies_plain_checkpoint_state_dict(tmp_path: Path, monkeypatch) -> None:
+    fake_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    expected_weight = torch.arange(fake_model.embed.weight.numel(), dtype=torch.float32).reshape_as(
+        fake_model.embed.weight
+    )
+    torch.save(
+        {
+            "embed.weight": expected_weight,
+            "lm_head.weight": expected_weight,
+        },
+        checkpoint_path,
+    )
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: None
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None: fake_tokenizer
+    )
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
+    )
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+            "checkpoint": {
+                "path": str(checkpoint_path),
+            },
+        },
+        artifacts,
+    )
+
+    assert torch.equal(fake_model.embed.weight, expected_weight)
+    assert torch.equal(fake_model.lm_head.weight, expected_weight)
+    assert context.state["model_checkpoint"]["applied"] is True
+    assert context.state["model_checkpoint"]["source_key"] is None
+    assert context.state["model_checkpoint"]["stripped_prefix"] is None
+
+
+def test_load_step_applies_nested_checkpoint_with_prefix_normalization(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    fake_tokenizer = FakeTokenizer()
+    fake_model = FakeModel()
+
+    checkpoint_path = tmp_path / "checkpoint_nested.pt"
+    expected_weight = torch.full_like(fake_model.embed.weight, 3.0)
+    torch.save(
+        {
+            "model": {
+                "model.embed.weight": expected_weight,
+                "model.lm_head.weight": expected_weight,
+            }
+        },
+        checkpoint_path,
+    )
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.get_token = lambda: None
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, token=None: fake_tokenizer
+    )
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(
+        from_pretrained=lambda hf_id, torch_dtype=None, token=None: fake_model
+    )
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
+    artifacts = _artifacts(tmp_path)
+    load_step(
+        context,
+        {
+            "kind": "hf_causal_lm",
+            "hf_id": "fake/model",
+            "dtype": "float16",
+            "device": "cpu",
+            "checkpoint": {
+                "path": str(checkpoint_path),
+                "key": "model",
+            },
+        },
+        artifacts,
+    )
+
+    assert torch.equal(fake_model.embed.weight, expected_weight)
+    assert torch.equal(fake_model.lm_head.weight, expected_weight)
+    assert context.state["model_checkpoint"]["applied"] is True
+    assert context.state["model_checkpoint"]["source_key"] == "model"
+    assert context.state["model_checkpoint"]["stripped_prefix"] == "model."
+
+
 def test_load_step_rejects_legacy_profile_and_tokenizer_keys(tmp_path: Path) -> None:
     context = RunContext(run_name="load-test", seed=3, root_dir=tmp_path / "run")
     artifacts = _artifacts(tmp_path)

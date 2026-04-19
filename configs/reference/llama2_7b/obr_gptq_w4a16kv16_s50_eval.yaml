@@ -1,0 +1,45 @@
+run:
+  name: reference_llama2_7b_spinquant_obr_gptq_w4a16kv16_s50_eval
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama2_7b_obr_gptq_s50
+  - step: eval
+    name: eval_ppl
+    use: wiki_ppl
+  - step: eval
+    name: eval_lm
+    use: lm_eval_0shot
+
+load:
+  llama2_7b_obr_gptq_s50:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-2-7b-hf
+    dtype: bfloat16
+    device: cuda
+    checkpoint:
+      path: /workspace/obr/source_checkpoints/llama2_7b_spinquant_obr_gptq_w4a16kv16_s50.pt
+      strict: false
+
+eval:
+  wiki_ppl:
+    method: perplexity
+    protocol: blockwise
+    data:
+      dataset: wikitext2-raw
+      split: test
+      seq_len: 2048
+    metrics:
+      perplexity: {}
+
+  lm_eval_0shot:
+    method: lm_eval
+    tasks:
+      - hellaswag
+      - mmlu
+    num_fewshot: 0
+    batch_size: auto
+    max_batch_size: 64
+    add_bos_token: true
