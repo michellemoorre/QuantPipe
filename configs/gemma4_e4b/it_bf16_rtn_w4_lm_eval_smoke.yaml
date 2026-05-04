@@ -60,3 +60,4 @@ eval:
     add_bos_token: true
     apply_chat_template: true
     fewshot_as_multiturn: false
+    enable_thinking: false

@@ -48,6 +48,8 @@ def run_lm_eval_harness(
     apply_chat_template = config.get("apply_chat_template")
     fewshot_as_multiturn = config.get("fewshot_as_multiturn")
     system_instruction = config.get("system_instruction")
+    enable_thinking = config.get("enable_thinking")
+    chat_template_args = config.get("chat_template_args")
 
     log.info(f"tasks:    {tasks}")
     log.info(f"fewshot:  {num_fewshot if num_fewshot is not None else 'task default'}")
@@ -59,6 +61,8 @@ def run_lm_eval_harness(
     )
     if apply_chat_template is not None:
         log.info(f"chat_template: {bool(apply_chat_template)}")
+    if enable_thinking is not None:
+        log.info(f"enable_thinking: {bool(enable_thinking)}")
 
     lm_kwargs: dict[str, Any] = dict(
         pretrained=model,
@@ -82,6 +86,13 @@ def run_lm_eval_harness(
         bool(fewshot_as_multiturn) if fewshot_as_multiturn is not None else None,
     )
     _add_hflm_kwarg_if_requested(HFLM, lm_kwargs, "system_instruction", system_instruction)
+    _add_hflm_kwarg_if_requested(
+        HFLM,
+        lm_kwargs,
+        "enable_thinking",
+        bool(enable_thinking) if enable_thinking is not None else None,
+    )
+    _add_hflm_kwarg_if_requested(HFLM, lm_kwargs, "chat_template_args", chat_template_args)
 
     lm = HFLM(**lm_kwargs)
 

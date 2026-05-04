@@ -23,6 +23,14 @@ Suggested validation order:
 5. `configs/gemma4_e4b/base_bf16_wiki_ppl.yaml`
 6. `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`
 
+To evaluate a community GGUF quant under the same HF/lm_eval protocol, first
+dequantize it into a torch checkpoint and then run the generated pipeline config:
+
+```bash
+thestage project run -cid <container_id> -t "Gemma 4 E4B IT GGUF as HF lm_eval" \
+  "GGUF_REVISION=<hf_commit> GGUF_FILE=gemma-4-E4B-it-UD-Q4_K_XL.gguf bash scripts/run_gemma4_gguf_hf_lm_eval.sh"
+```
+
 Run through TheStage, for example:
 
 ```bash

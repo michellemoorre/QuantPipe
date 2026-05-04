@@ -140,3 +140,19 @@ def test_lm_eval_chat_template_kwarg_is_forwarded_when_supported() -> None:
     )
 
     assert kwargs == {"apply_chat_template": True}
+
+
+def test_lm_eval_enable_thinking_kwarg_is_forwarded_when_supported() -> None:
+    class FakeHFLM:
+        def __init__(self, pretrained, tokenizer, enable_thinking=None) -> None:
+            del pretrained, tokenizer, enable_thinking
+
+    kwargs = {}
+    _add_hflm_kwarg_if_requested(
+        FakeHFLM,
+        kwargs,
+        "enable_thinking",
+        False,
+    )
+
+    assert kwargs == {"enable_thinking": False}

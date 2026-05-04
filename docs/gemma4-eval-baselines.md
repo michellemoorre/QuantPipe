@@ -43,8 +43,11 @@ Existing confirmed baselines are Llama-focused, not Gemma:
 2. `it_bf16_kl_smoke`: BF16 teacher-vs-BF16 candidate sanity; KL should be near zero.
 3. `it_bf16_qlip_w4_kl_smoke`: native W4 with PLE guard.
 4. `it_bf16_lm_eval_smoke`: downstream task smoke.
-5. GGUF `BF16`, `Q8_0`, `Q4_K_M`, `UD-Q4_K_XL` through `scripts/run_gemma4_gguf_eval.sh`.
-6. `it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke` only after dense W4 is sane.
+5. GGUF `Q4_K_M`, `UD-Q4_K_XL` converted to HF checkpoints through
+   `scripts/convert_gemma4_gguf_to_hf_checkpoint.py`, then evaluated with the
+   same `lm_eval` HF path as native checkpoints.
+6. GGUF runtime-only diagnostics through `scripts/run_gemma4_gguf_eval.sh`.
+7. `it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke` only after dense W4 is sane.
 
 ## Reporting Rules
 
