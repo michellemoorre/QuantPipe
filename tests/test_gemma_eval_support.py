@@ -76,7 +76,7 @@ def test_chat_template_formatting_uses_processor(monkeypatch) -> None:
 
 def test_protected_module_guard_rejects_selected_ple_module() -> None:
     model = torch.nn.Module()
-    model.ple = torch.nn.Linear(4, 4)
+    model.per_layer_projection = torch.nn.Linear(4, 4)
     model.safe = torch.nn.Linear(4, 4)
 
     selected = list(iter_named_linear_modules(model))
@@ -91,7 +91,7 @@ def test_protected_module_guard_rejects_selected_ple_module() -> None:
 
 def test_wildcard_exclusion_removes_protected_module() -> None:
     model = torch.nn.Module()
-    model.ple = torch.nn.Linear(4, 4)
+    model.per_layer_projection = torch.nn.Linear(4, 4)
     model.safe = torch.nn.Linear(4, 4)
     config = {
         "exclude_module_patterns": ["*per_layer*"],
@@ -109,7 +109,7 @@ def test_wildcard_exclusion_removes_protected_module() -> None:
     )
 
     assert [name for name, _module in selected] == ["safe"]
-    assert selection_guard["protected_module_matches"][0]["name"] == "ple"
+    assert selection_guard["protected_module_matches"][0]["name"] == "per_layer_projection"
 
 
 def test_lm_eval_chat_template_kwarg_requires_harness_support() -> None:
