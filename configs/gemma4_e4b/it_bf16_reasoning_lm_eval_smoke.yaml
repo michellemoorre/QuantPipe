@@ -23,9 +23,8 @@ eval:
     method: lm_eval
     tasks:
       - ifeval
-      - hendrycks_math500
+      - minerva_math500
       - bbh_cot_zeroshot_multistep_arithmetic_two
-    num_fewshot: 0
     limit: 8
     batch_size: auto
     max_batch_size: 8
