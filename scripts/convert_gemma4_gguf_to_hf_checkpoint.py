@@ -42,6 +42,12 @@ IGNORED_TENSORS = {
     "rope_freqs.weight",
 }
 
+HF_SHARED_KV_SUFFIXES = {
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_k_norm.weight",
+}
+
 
 def gguf_to_hf_name(name: str) -> str | None:
     if name in IGNORED_TENSORS:
@@ -58,6 +64,13 @@ def gguf_to_hf_name(name: str) -> str | None:
     if hf_suffix is None:
         raise KeyError(f"No Gemma4 GGUF->HF layer tensor mapping for {name!r}")
     return f"model.language_model.layers.{layer_index}.{hf_suffix}"
+
+
+def is_hf_shared_kv_tensor(name: str) -> bool:
+    match = re.fullmatch(r"blk\.(\d+)\.(.+)", name)
+    if match is None:
+        return False
+    return match.group(2) in HF_SHARED_KV_SUFFIXES
 
 
 def parse_args() -> argparse.Namespace:
@@ -136,14 +149,29 @@ def main() -> int:
     reader = gguf.GGUFReader(gguf_path)
     state_dict: dict[str, Any] = {}
     converted: list[dict[str, Any]] = []
-    skipped: list[str] = []
+    skipped: list[dict[str, str | None]] = []
 
     for tensor in reader.tensors:
         hf_name = gguf_to_hf_name(tensor.name)
         if hf_name is None:
-            skipped.append(tensor.name)
+            skipped.append(
+                {
+                    "gguf_name": tensor.name,
+                    "hf_name": None,
+                    "reason": "not_in_hf_state_dict",
+                }
+            )
             continue
         if hf_name not in expected_shapes:
+            if is_hf_shared_kv_tensor(tensor.name):
+                skipped.append(
+                    {
+                        "gguf_name": tensor.name,
+                        "hf_name": hf_name,
+                        "reason": "hf_shared_kv_layer",
+                    }
+                )
+                continue
             raise KeyError(f"Mapped tensor {tensor.name!r} to unknown HF key {hf_name!r}")
 
         array = gguf.dequantize(tensor.data, tensor.tensor_type)
@@ -223,6 +251,12 @@ def main() -> int:
     print(f"wrote checkpoint: {output_path}")
     print(f"wrote metadata:   {metadata_path}")
     print(f"converted tensors: {len(converted)}; skipped: {len(skipped)}")
+    skipped_by_reason: dict[str, int] = {}
+    for item in skipped:
+        reason = str(item.get("reason"))
+        skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
+    if skipped_by_reason:
+        print(f"skipped by reason: {skipped_by_reason}")
     if missing_text_keys:
         print(f"missing text keys: {len(missing_text_keys)}")
         for key in missing_text_keys[:20]:

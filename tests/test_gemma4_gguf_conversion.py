@@ -50,3 +50,11 @@ def test_gemma4_gguf_unknown_name_rejected() -> None:
 
     with pytest.raises(KeyError):
         converter.gguf_to_hf_name("blk.0.unknown.weight")
+
+
+def test_gemma4_gguf_shared_kv_tensors_are_detected() -> None:
+    converter = _load_converter_module()
+
+    assert converter.is_hf_shared_kv_tensor("blk.24.attn_k.weight")
+    assert converter.is_hf_shared_kv_tensor("blk.41.attn_v.weight")
+    assert not converter.is_hf_shared_kv_tensor("blk.24.attn_q.weight")
