@@ -33,7 +33,14 @@ GGUF runtime baseline example:
 
 ```bash
 thestage project run -cid <container_id> -t "Gemma 4 E4B IT GGUF UD-Q4 smoke" \
-  "GGUF_REVISION=<hf_commit> GGUF_FILE=gemma-4-E4B-it-UD-Q4_K_XL.gguf bash scripts/run_gemma4_gguf_eval.sh"
+  "GGUF_REVISION=<hf_commit> GGUF_FILE=gemma-4-E4B-it-UD-Q4_K_XL.gguf LLAMA_CPP_BUILD_DIR=/workspace/misc/llama.cpp/build-cuda bash scripts/run_gemma4_gguf_eval.sh"
+```
+
+GGUF WikiText diagnostic example:
+
+```bash
+thestage project run -cid <container_id> -t "Gemma 4 E4B IT GGUF UD-Q4 WikiText PPL diag" \
+  "GGUF_REVISION=<hf_commit> GGUF_FILE=gemma-4-E4B-it-UD-Q4_K_XL.gguf WIKITEXT_FILE=/workspace/misc/datasets/wikitext2_raw_test.txt LLAMA_PPL_CHUNKS=64 LLAMA_PPL_STRIDE=512 bash scripts/run_gemma4_gguf_eval.sh"
 ```
 
 Community notes to keep visible in reports:
