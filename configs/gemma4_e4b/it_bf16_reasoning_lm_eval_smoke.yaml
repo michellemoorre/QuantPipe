@@ -22,7 +22,6 @@ eval:
   lm_eval_reasoning_smoke:
     method: lm_eval
     tasks:
-      - gpqa_diamond_cot_zeroshot
       - hendrycks_math500
       - humaneval_instruct
     num_fewshot: 0
