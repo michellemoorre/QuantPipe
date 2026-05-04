@@ -23,7 +23,6 @@ eval:
     method: lm_eval
     tasks:
       - hendrycks_math500
-      - humaneval_instruct
     num_fewshot: 0
     limit: 8
     batch_size: auto
