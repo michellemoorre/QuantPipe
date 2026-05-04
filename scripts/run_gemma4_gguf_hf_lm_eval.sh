@@ -29,7 +29,9 @@ HF_CLI="${HF_CLI:-${WORKSPACE_VENV}/bin/hf}"
 CONVERT_DTYPE="${CONVERT_DTYPE:-bfloat16}"
 LM_EVAL_TASKS="${LM_EVAL_TASKS:-hellaswag}"
 LM_EVAL_NUM_FEWSHOT="${LM_EVAL_NUM_FEWSHOT:-0}"
-LM_EVAL_LIMIT="${LM_EVAL_LIMIT:-32}"
+# Default to a bounded smoke run, but allow callers to set LM_EVAL_LIMIT=""
+# for a full benchmark.
+LM_EVAL_LIMIT="${LM_EVAL_LIMIT-32}"
 LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-auto}"
 LM_EVAL_MAX_BATCH_SIZE="${LM_EVAL_MAX_BATCH_SIZE:-16}"
 
