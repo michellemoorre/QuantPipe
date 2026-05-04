@@ -1,23 +1,52 @@
-# Gemma 4 E4B Eval Baseline Notes
+# Gemma 4 E4B Eval Baselines
 
-## Current Eval Position
+This note is the canonical place for Gemma 4 E4B eval protocol decisions,
+community baseline context, collected results, and artifact locations.
 
-Use two baseline tracks:
+## Current Position
 
-- Native HF/QLIP: research path for BF16 teacher, W4 weights with activations/KV left unquantized, KL divergence, and downstream task checks.
-- GGUF/llama.cpp: community runtime path for Unsloth GGUF files such as `Q4_K_M` and `UD-Q4_K_XL`.
+We evaluate `google/gemma-4-E4B-it` as an instruction-tuned model, not as a
+base LM. All `-it` quality rows should use the model chat template with
+`enable_thinking=false`. Raw prompt PPL is not comparable to chat-formatted
+bench rows and should only be used when the protocol is explicitly documented.
 
-Do not compare native QLIP W4 and GGUF Q4 as if they are the same quantizer. Report model id, runtime, quant file/config, revision, and chat-template settings for every row.
+Current quality ordering from collected rows:
+
+| Candidate | Current read |
+|---|---|
+| Native BF16 HF | Full-precision reference. KL sanity is effectively zero against itself. |
+| `UD-Q4_K_XL` GGUF-as-HF | Best current quant baseline by KL; downstream tasks are close to BF16. |
+| `Q4_K_M` GGUF-as-HF | Slightly worse by KL; downstream task picture is mixed. |
+
+Do not compare native QLIP W4 and Unsloth GGUF Q4 as if they are the same
+quantizer. Report model id, checkpoint source, quant file/config, revision,
+runtime path, and prompt formatting for every row.
+
+## Protocol Invariants
+
+- Target IT model: `google/gemma-4-E4B-it`
+- Base model for plain LM diagnostics only: `google/gemma-4-E4B`
+- Runtime baseline container: `main-4-17` / `container-6o4xg35mre6guuy1`
+- GGUF repo/revision: `unsloth/gemma-4-E4B-it-GGUF` at `653803f092503c04a65164346f3208a36e707693`
+- Chat formatting: `apply_chat_template=true` for `lm_eval`; dataset-level `format: chat_template` for PPL/KL
+- Thinking: `enable_thinking=false` unless the experiment is explicitly about thinking behavior
+- GGUF-as-HF conversion: dequantize GGUF tensors to BF16 torch checkpoint, then run the same HF forward path as native checkpoints
+- PLE policy: do not quantize or prune PLE-like modules; current protected patterns are `*per_layer*`, `*layer_embed*`, and `*embedding_per_layer*`
+
+Avoid broad `*ple*` patterns because they can match unrelated names such as
+`subsample`. Runs where protected PLE patterns do not match should fail or be
+discarded.
 
 ## Community Signals
 
-- Unsloth's Gemma 4 guide describes E4B as dense + PLE with 128K context, recommends default generation settings `temperature=1.0`, `top_p=0.95`, `top_k=64`, and disables thinking in llama-server via `--chat-template-kwargs '{"enable_thinking":false}'`.
-- Hugging Face's Gemma 4 blog says the built-in chat template should be used to avoid subtle prompt-formatting mistakes.
-- Unsloth's Dynamic 2.0 GGUF notes argue that KL divergence should be a primary quantization-error metric because PPL can hide answer flips.
+- Unsloth's Gemma 4 guide describes E4B as dense + PLE with 128K context and recommends disabling thinking for llama-server with `--chat-template-kwargs '{"enable_thinking":false}'`.
+- Hugging Face's Gemma 4 blog recommends using the built-in chat template to avoid subtle prompt-formatting mistakes.
+- Unsloth's Dynamic 2.0 GGUF notes recommend KL divergence for quantization error because PPL can hide answer flips.
 - llama.cpp issue `#22407` reports E4B base PPL degrading sharply at Q4/Q3, while E2B degrades much more gradually.
-- The MLX community discussion for Gemma 4 4-bit models linked garbage output to quantizing PLE layers; treat PLE exclusion as mandatory until a controlled ablation proves otherwise.
+- The MLX community Gemma 4 4-bit discussion linked bad generations to quantized PLE layers; treat PLE exclusion as mandatory until an ablation proves otherwise.
 
 References:
+
 - <https://unsloth.ai/docs/models/gemma-4>
 - <https://unsloth.ai/docs/basics/unsloth-dynamic-2.0-ggufs>
 - <https://github.com/ggml-org/llama.cpp/issues/22407>
@@ -25,9 +54,10 @@ References:
 - <https://huggingface.co/mlx-community/gemma-4-e2b-4bit/discussions/1>
 - <https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF>
 
-## In-Repo Baseline Context
+## Existing In-Repo Context
 
-Existing confirmed baselines are Llama-focused, not Gemma:
+The older confirmed baselines are Llama-focused and should only be used as
+sanity anchors for the pipeline, not as Gemma evidence:
 
 | Family | Best relevant row | Signal |
 |---|---|---|
@@ -37,59 +67,90 @@ Existing confirmed baselines are Llama-focused, not Gemma:
 | Llama-3.2-3B sparse+quant | SparseGPT 2:4 + W4 PPL `17.9869` | Usable pruning reference, but much weaker than dense W4. |
 | Llama-2-7B OBR checkpoint eval | `w4a16kv16` 4:8 reference configs | Checkpoint-only reference, not a Gemma path. |
 
-## First Gemma Rows To Collect
+## Implemented Gemma Eval Paths
 
-1. `it_bf16_inspect_modules`: verify exact PLE module names/classes.
-2. `it_bf16_kl_smoke`: BF16 teacher-vs-BF16 candidate sanity; KL should be near zero.
-3. `it_bf16_qlip_w4_kl_smoke`: native W4 with PLE guard.
-4. `it_bf16_lm_eval_smoke`: downstream task smoke.
-5. GGUF `Q4_K_M`, `UD-Q4_K_XL` converted to HF checkpoints through
-   `scripts/convert_gemma4_gguf_to_hf_checkpoint.py`, then evaluated with the
-   same `lm_eval` HF path as native checkpoints.
-6. GGUF runtime-only diagnostics through `scripts/run_gemma4_gguf_eval.sh`.
-7. `it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke` only after dense W4 is sane.
+| Path | Status | Notes |
+|---|---|---|
+| Native BF16 HF `lm_eval` | Collected | Full-precision downstream task reference. |
+| Native BF16 HF PPL/KL | Collected | PPL is chat-template WikiText2 diagnostic; KL is BF16-vs-BF16 sanity. |
+| GGUF `UD-Q4_K_XL` as HF checkpoint | Collected | Converted from GGUF to BF16 torch state dict, evaluated through HF. |
+| GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
+| Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
+| SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
+| llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
-## Collected GGUF-As-HF Rows
+## GGUF Conversion Notes
 
-GGUF files were dequantized to BF16 torch checkpoints and evaluated through the
-same in-process HF `lm_eval` path as native checkpoints. This keeps chat-template
-formatting, Gemma4 PLE forward, and loglikelihood scoring in one protocol. The
-native BF16 row below uses the same task set and formatting settings.
+Conversion script:
 
-Common settings:
+- `scripts/convert_gemma4_gguf_to_hf_checkpoint.py`
 
-- HF id: `google/gemma-4-E4B-it`
-- GGUF repo/revision: `unsloth/gemma-4-E4B-it-GGUF` at `653803f092503c04a65164346f3208a36e707693`
-- Eval: 0-shot, `apply_chat_template: true`, `enable_thinking: false`, `batch_size: auto`, `max_batch_size: 16`, no limit
-- Conversion: 666 text tensors loaded; 54 GGUF materialized shared-KV tensors skipped because HF Gemma4 reuses KV for the final shared layers; `rope_freqs.weight` skipped because HF reconstructs rotary buffers from config
+Observed conversion for both collected GGUF files:
 
-| Converted GGUF | Task ID | HellaSwag acc_norm | ARC-E acc_norm | ARC-C acc_norm | PIQA acc_norm | WinoGrande acc | BoolQ acc |
+- 666 text tensors loaded into the HF model.
+- 54 GGUF materialized shared-KV tensors skipped because HF Gemma4 reuses KV tensors for the final shared layers.
+- `rope_freqs.weight` skipped because HF reconstructs rotary buffers from config.
+- Converted checkpoints are stored under `/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/`.
+
+This path is not a llama.cpp runtime measurement. It intentionally runs
+dequantized GGUF weights through the HF Gemma4 forward implementation so that
+chat formatting, PLE behavior, and loglikelihood scoring match the native HF
+baseline.
+
+## Downstream Task Results
+
+Protocol:
+
+- Task set: `hellaswag`, `arc_easy`, `arc_challenge`, `piqa`, `winogrande`, `boolq`
+- Few-shot: 0-shot
+- Limit: none
+- `apply_chat_template: true`
+- `fewshot_as_multiturn: false`
+- `enable_thinking: false`
+- `batch_size: auto`
+- `max_batch_size: 16`
+- `add_bos_token: true`
+
+| Model | Task ID | HellaSwag acc_norm | ARC-E acc_norm | ARC-C acc_norm | PIQA acc_norm | WinoGrande acc | BoolQ acc |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Native BF16 HF | `task-7lshlze62afe1tmv` | 0.3491 | 0.3413 | 0.2440 | 0.5778 | 0.4886 | 0.6927 |
-| `UD-Q4_K_XL` | `task-wn8qo7g8izzg75mh` | 0.3440 | 0.3295 | 0.2406 | 0.5789 | 0.4893 | 0.6584 |
-| `Q4_K_M` | `task-cal3m9vrlgmowb13` | 0.3463 | 0.3300 | 0.2423 | 0.5724 | 0.4767 | 0.6820 |
+| `UD-Q4_K_XL` GGUF-as-HF | `task-wn8qo7g8izzg75mh` | 0.3440 | 0.3295 | 0.2406 | 0.5789 | 0.4893 | 0.6584 |
+| `Q4_K_M` GGUF-as-HF | `task-cal3m9vrlgmowb13` | 0.3463 | 0.3300 | 0.2423 | 0.5724 | 0.4767 | 0.6820 |
 
-Artifact roots:
+Readout:
 
+- Both GGUF rows are close to BF16 on this six-task 0-shot slice.
+- `UD-Q4_K_XL` is better on PIQA and WinoGrande, worse on BoolQ.
+- `Q4_K_M` has the best BoolQ among the collected rows, but worse WinoGrande and PIQA.
+- These downstream rows are the current primary baseline for external comparison.
+
+Artifacts:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_hf_lm_eval_full_0shot`
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_lm_eval_full_0shot`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_lm_eval_full_0shot`
-- `/workspace/logs/gemma4_e4b_it_bf16_hf_lm_eval_full_0shot`
-- `/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/`
 
-## Collected PPL/KL Rows
+## PPL/KL Results
 
-These rows use the same HF forward path as the converted-GGUF `lm_eval` rows.
-PPL is full WikiText2-raw test with `sliding_window` `max_length=2048`,
-`stride=512`, and chat-template formatting applied before tokenization. KL is
-BF16 teacher vs candidate on 128 random joined windows of length 512 from the
-same chat-template-formatted WikiText2-raw test stream.
+PPL protocol:
 
-Common settings:
+- Dataset: `wikitext2-raw:test`
+- Formatting: chat template applied before tokenization
+- Protocol: `sliding_window`
+- `max_length: 2048`
+- `stride: 512`
+- Token stream: 591 sliding windows
 
-- HF id: `google/gemma-4-E4B-it`
-- Chat template: `content_format: multimodal_text`, `enable_thinking: false`, `add_generation_prompt: false`
-- PPL token stream: 591 sliding windows
-- KL token positions: 65,408
+KL protocol:
+
+- Teacher: native BF16 `google/gemma-4-E4B-it`
+- Candidate: same candidate as row
+- Dataset: `wikitext2-raw:test`
+- Formatting: chat template applied before tokenization
+- Sampling: `joined_random_windows`
+- Samples: 128
+- Sequence length: 512
+- Token positions: 65,408
 - Task ID: `task-6upwz2h6c39en453`
 
 | Model | Config | PPL | KL mean | KL p95 | KL max |
@@ -98,17 +159,55 @@ Common settings:
 | `UD-Q4_K_XL` GGUF-as-HF | `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ppl_kl_chat.yaml` | 71.6248 | 0.1548 | 0.6350 | 17.0183 |
 | `Q4_K_M` GGUF-as-HF | `configs/gemma4_e4b/it_gguf_q4_k_m_ppl_kl_chat.yaml` | 79.4193 | 0.2058 | 0.8819 | 16.2613 |
 
-Artifact roots:
+Readout:
+
+- BF16-vs-BF16 KL is effectively zero, so the KL pipeline sanity check passed.
+- KL ranks `UD-Q4_K_XL` better than `Q4_K_M` on this held-out sample.
+- PPL should not be used alone for ranking `-it` quants: `UD-Q4_K_XL` has lower diagnostic PPL than BF16, which is not evidence that it is better than BF16.
+- Keep PPL as a regression/debug metric and use downstream tasks plus KL for quality decisions.
+
+Artifacts:
 
 - `/workspace/logs/gemma4_e4b_it_bf16_hf_ppl_kl_chat`
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_ppl_kl_chat`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_ppl_kl_chat`
 
+## Useful Configs
+
+Collected-result configs:
+
+- `configs/gemma4_e4b/it_bf16_ppl_kl_chat.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ppl_kl_chat.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_ppl_kl_chat.yaml`
+
+Smoke and next-run configs:
+
+- `configs/gemma4_e4b/it_bf16_inspect_modules.yaml`
+- `configs/gemma4_e4b/it_bf16_kl_smoke.yaml`
+- `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
+- `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
+- `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
+- `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`
+- `configs/gemma4_e4b/base_bf16_wiki_ppl.yaml`
+
+GGUF runner scripts:
+
+- `scripts/run_gemma4_gguf_hf_lm_eval.sh`
+- `scripts/run_gemma4_gguf_eval.sh`
+
+## Next Baselines To Collect
+
+1. Native QLIP W4 dense with PLE guard: full six-task `lm_eval` plus the same KL protocol.
+2. Native RTN/QLIP W4 smoke promoted to full row if module protection is confirmed.
+3. SparseGPT 2:4 + QLIP W4 only after dense W4 quality is sane.
+4. Optional llama.cpp runtime diagnostics once HF-equalized quality rows are stable.
+
 ## Reporting Rules
 
-- KL rows must use a held-out dataset separate from quantization/pruning calibration.
-- PPL on `-it` is diagnostic-only unless the inputs are chat-template formatted and the protocol is explicitly documented.
-- `lm_eval` rows for `-it` should set `apply_chat_template: true`; if the installed harness does not support it, upgrade the harness instead of silently running base-style prompts.
-- Include `enable_thinking=false` for chat-template runs unless the experiment is explicitly about thinking behavior.
-- Fail or discard runs where PLE matching did not happen; update patterns from `inspect_modules/modules.json` first. Use precise patterns such as `*per_layer*`; avoid broad `*ple*` because it can match unrelated names like `subsample`.
-- Pin external GGUF revisions because Unsloth updates Gemma 4 chat-template files.
+- Always include chat-template settings for `-it` rows.
+- Always include external revision for GGUF rows.
+- Keep `enable_thinking=false` unless the experiment is explicitly about thinking.
+- Treat PPL on `-it` as diagnostic unless the prompt template and protocol are documented.
+- Use KL on held-out data separate from quantization/pruning calibration.
+- Do not report GGUF Q4 and native QLIP W4 as the same quantization baseline.
+- Discard rows where PLE matching/protection did not happen.
