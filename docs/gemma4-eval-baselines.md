@@ -76,6 +76,34 @@ Artifact roots:
 - `/workspace/logs/gemma4_e4b_it_bf16_hf_lm_eval_full_0shot`
 - `/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/`
 
+## Collected PPL/KL Rows
+
+These rows use the same HF forward path as the converted-GGUF `lm_eval` rows.
+PPL is full WikiText2-raw test with `sliding_window` `max_length=2048`,
+`stride=512`, and chat-template formatting applied before tokenization. KL is
+BF16 teacher vs candidate on 128 random joined windows of length 512 from the
+same chat-template-formatted WikiText2-raw test stream.
+
+Common settings:
+
+- HF id: `google/gemma-4-E4B-it`
+- Chat template: `content_format: multimodal_text`, `enable_thinking: false`, `add_generation_prompt: false`
+- PPL token stream: 591 sliding windows
+- KL token positions: 65,408
+- Task ID: `task-6upwz2h6c39en453`
+
+| Model | Config | PPL | KL mean | KL p95 | KL max |
+|---|---|---:|---:|---:|---:|
+| Native BF16 HF | `configs/gemma4_e4b/it_bf16_ppl_kl_chat.yaml` | 73.5019 | -3.20e-10 | 5.70e-08 | 3.86e-07 |
+| `UD-Q4_K_XL` GGUF-as-HF | `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ppl_kl_chat.yaml` | 71.6248 | 0.1548 | 0.6350 | 17.0183 |
+| `Q4_K_M` GGUF-as-HF | `configs/gemma4_e4b/it_gguf_q4_k_m_ppl_kl_chat.yaml` | 79.4193 | 0.2058 | 0.8819 | 16.2613 |
+
+Artifact roots:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_hf_ppl_kl_chat`
+- `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_ppl_kl_chat`
+- `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_ppl_kl_chat`
+
 ## Reporting Rules
 
 - KL rows must use a held-out dataset separate from quantization/pruning calibration.
