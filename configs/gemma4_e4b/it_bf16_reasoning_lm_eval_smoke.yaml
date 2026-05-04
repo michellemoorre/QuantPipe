@@ -24,7 +24,7 @@ eval:
     tasks:
       - ifeval
       - minerva_math500
-      - bbh_cot_zeroshot_multistep_arithmetic_two
+      - leaderboard_mmlu_pro
     limit: 8
     batch_size: auto
     max_batch_size: 8
