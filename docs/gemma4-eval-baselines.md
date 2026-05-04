@@ -53,7 +53,8 @@ Existing confirmed baselines are Llama-focused, not Gemma:
 
 GGUF files were dequantized to BF16 torch checkpoints and evaluated through the
 same in-process HF `lm_eval` path as native checkpoints. This keeps chat-template
-formatting, Gemma4 PLE forward, and loglikelihood scoring in one protocol.
+formatting, Gemma4 PLE forward, and loglikelihood scoring in one protocol. The
+native BF16 row below uses the same task set and formatting settings.
 
 Common settings:
 
@@ -64,6 +65,7 @@ Common settings:
 
 | Converted GGUF | Task ID | HellaSwag acc_norm | ARC-E acc_norm | ARC-C acc_norm | PIQA acc_norm | WinoGrande acc | BoolQ acc |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| Native BF16 HF | `task-7lshlze62afe1tmv` | 0.3491 | 0.3413 | 0.2440 | 0.5778 | 0.4886 | 0.6927 |
 | `UD-Q4_K_XL` | `task-wn8qo7g8izzg75mh` | 0.3440 | 0.3295 | 0.2406 | 0.5789 | 0.4893 | 0.6584 |
 | `Q4_K_M` | `task-cal3m9vrlgmowb13` | 0.3463 | 0.3300 | 0.2423 | 0.5724 | 0.4767 | 0.6820 |
 
@@ -71,6 +73,7 @@ Artifact roots:
 
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_lm_eval_full_0shot`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_lm_eval_full_0shot`
+- `/workspace/logs/gemma4_e4b_it_bf16_hf_lm_eval_full_0shot`
 - `/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/`
 
 ## Reporting Rules
