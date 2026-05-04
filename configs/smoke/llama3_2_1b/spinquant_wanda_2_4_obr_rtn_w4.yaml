@@ -12,12 +12,6 @@ pipeline:
   - step: materialize
     name: materialize_rotate
     config: {}
-  - step: sparsify
-    name: wanda_2_4
-    use: wanda_2_4_obr_smoke
-  - step: quantize
-    name: qlip_w4
-    use: qlip_w4_obr_smoke
   - step: obr
     name: obr_restore
     use: obr_restore
@@ -49,31 +43,16 @@ transform:
         enabled: true
         mode: hadamard
 
-sparsify:
-  wanda_2_4_obr_smoke:
-    method: wanda
-    pruning_type: semi-structured
-    n: 2
-    m: 4
+obr:
+  obr_restore:
+    pattern: 2:4
     exclude_lm_head: true
-    calibration: sequential
-    calibration_iterations: 16
-    emit_artifacts:
-      - mask
-      - dense_weight
-      - xtx
     data:
       dataset: wikitext2-raw
       split: train
       n_samples: 16
       seq_len: 512
       sample_mode: joined_random_windows
-
-quantize:
-  qlip_w4_obr_smoke:
-    backend: qlip
-    method: ptq
-    exclude_lm_head: true
     weights:
       type: int
       n_bit: 4
@@ -82,12 +61,7 @@ quantize:
         type: block
         axis: 0
         block_size: 64
-
-obr:
-  obr_restore:
-    artifacts_from: wanda_2_4
     obr_alpha: 0.5
-    blocksize: 128
     percdamp: 0.01
 
 eval:

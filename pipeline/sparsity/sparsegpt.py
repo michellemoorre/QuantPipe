@@ -33,7 +33,11 @@ def run_sparsegpt_sparsify(
     if model is None or tokenizer is None or device is None:
         raise RuntimeError("sparsify sparsegpt requires model, tokenizer, and device in runtime state.")
 
-    exclude, named_modules = resolve_sparse_module_selection(model, config, method="sparsegpt")
+    exclude, named_modules, selection_guard = resolve_sparse_module_selection(
+        model,
+        config,
+        method="sparsegpt",
+    )
     pruning_type, scheme_meta = resolve_pruning_scheme(config, method="sparsegpt")
     data_cfg = dict(config.get("data") or {})
     if not data_cfg:
@@ -43,6 +47,7 @@ def run_sparsegpt_sparsify(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
+        processor=context.state.get("processor"),
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
 
@@ -157,6 +162,11 @@ def run_sparsegpt_sparsify(
             "data_snapshot_path": str(artifacts.step_dir / "data_snapshot.json"),
             "sparse_artifacts_path": (str(manifest_path) if manifest_path is not None else None),
             "emitted_artifacts": sorted(requested_artifacts),
+            **(
+                {"selection_guard": selection_guard}
+                if selection_guard["protected_module_patterns"]
+                else {}
+            ),
         },
         runtime_extra={
             "sparse_artifacts_path": (str(manifest_path) if manifest_path is not None else None),

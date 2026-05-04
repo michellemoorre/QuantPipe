@@ -17,6 +17,7 @@ from pipeline.evaluation.perplexity import (
     finalize_perplexity,
     resolve_perplexity_protocol,
 )
+from pipeline.evaluation.kl_divergence import run_kl_divergence_eval
 import pipeline.logging as log
 
 
@@ -30,6 +31,17 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     method = config.get("method", "perplexity")
     if method == "lm_eval":
         _lm_eval_step(context, config, artifacts, model=model, tokenizer=tokenizer, device=device)
+        return
+    if method == "kl_divergence":
+        _kl_divergence_step(
+            context,
+            config,
+            artifacts,
+            model=model,
+            tokenizer=tokenizer,
+            processor=context.state.get("processor"),
+            device=device,
+        )
         return
     if method != "perplexity":
         raise ValueError(f"Unsupported eval.method: {method!r}")
@@ -55,6 +67,7 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     encoded, snapshot = load_joined_text_encoding(
         data_cfg=data_cfg,
         tokenizer=tokenizer,
+        processor=context.state.get("processor"),
     )
     batches, protocol_snapshot = build_perplexity_batches(
         encoded=encoded,
@@ -166,6 +179,40 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         },
     )
     artifacts.metrics.update(results)
+
+
+def _kl_divergence_step(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    device: str,
+) -> None:
+    results = run_kl_divergence_eval(
+        candidate_model=model,
+        tokenizer=tokenizer,
+        processor=processor,
+        config=config,
+        device=device,
+        seed=context.seed,
+    )
+
+    context.write_json(artifacts.step_dir / "data_snapshot.json", results["data_snapshot"])
+    context.write_json(artifacts.step_dir / "kl_results.json", results["results"])
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "method": "kl_divergence",
+            "teacher": results["teacher"],
+            "data": dict(config["data"]),
+            "results": results["results"],
+        },
+    )
+    artifacts.metrics.update(results["metrics"])
 
 
 def _lm_eval_step(

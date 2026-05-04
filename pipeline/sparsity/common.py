@@ -11,6 +11,7 @@ from pipeline.selectors import (
     filter_named_modules,
     iter_named_linear_modules,
     resolve_excluded_module_names,
+    validate_protected_module_selection,
 )
 
 _QLIP_PRUNING_REQUIRED_MODULES = (
@@ -68,12 +69,18 @@ def resolve_sparse_module_selection(
     config: dict[str, Any],
     *,
     method: str,
-) -> tuple[set[str], list[tuple[str, Any]]]:
+) -> tuple[set[str], list[tuple[str, Any]], dict[str, Any]]:
     exclude = resolve_excluded_module_names(config)
     named_modules = filter_named_modules(iter_named_linear_modules(model), exclude=exclude)
     if not named_modules:
         raise ValueError(f"{method} sparsify did not find any eligible torch.nn.Linear modules.")
-    return exclude, named_modules
+    selection_guard = validate_protected_module_selection(
+        model,
+        named_modules,
+        config,
+        action=f"{method} sparsify",
+    )
+    return exclude, named_modules, selection_guard
 
 
 def resolve_pruning_scheme(

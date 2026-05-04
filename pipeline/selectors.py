@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 from collections.abc import Iterable, Iterator
 from typing import Any
 
@@ -18,12 +19,16 @@ def resolve_excluded_module_names(
     exclude_lm_head_default: bool = True,
 ) -> set[str]:
     exclude = {str(name) for name in (config.get("exclude_modules") or [])}
+    exclude.update(str(name) for name in (config.get("exclude_module_patterns") or []))
     if bool(config.get("exclude_lm_head", exclude_lm_head_default)):
         exclude.add("lm_head")
     return exclude
 
 
 def is_excluded_module_name(name: str, exclude: set[str]) -> bool:
+    if _matches_any_pattern(name, exclude):
+        return True
+
     name_parts = name.split(".")
     for candidate in exclude:
         if name == candidate:
@@ -56,3 +61,92 @@ def get_named_module(module: Any, name: str) -> Any:
     for part in name.split("."):
         current = getattr(current, part)
     return current
+
+
+def resolve_protected_module_patterns(config: dict[str, Any]) -> list[str]:
+    return [str(pattern) for pattern in (config.get("protected_module_patterns") or [])]
+
+
+def validate_protected_module_selection(
+    model: Any,
+    selected_modules: Iterable[tuple[str, Any]],
+    config: dict[str, Any],
+    *,
+    action: str,
+) -> dict[str, Any]:
+    patterns = resolve_protected_module_patterns(config)
+    if not patterns:
+        return {
+            "protected_module_patterns": [],
+            "protected_module_matches": [],
+            "selected_protected_modules": [],
+        }
+
+    protected_matches = collect_matching_module_names(model, patterns)
+    if bool(config.get("require_protected_module_match", False)) and not protected_matches:
+        raise ValueError(
+            f"{action} requires at least one protected module match, but none were found "
+            f"for patterns: {patterns}"
+        )
+
+    selected_matches = [
+        _module_match_payload(name, module)
+        for name, module in selected_modules
+        if module_matches_any_pattern(name, module, patterns)
+    ]
+    if selected_matches:
+        names = ", ".join(match["name"] for match in selected_matches[:20])
+        raise ValueError(
+            f"{action} selected protected modules that must be excluded first: {names}"
+        )
+
+    return {
+        "protected_module_patterns": patterns,
+        "protected_module_matches": protected_matches,
+        "selected_protected_modules": [],
+    }
+
+
+def collect_matching_module_names(model: Any, patterns: Iterable[str]) -> list[dict[str, str]]:
+    return [
+        _module_match_payload(name, module)
+        for name, module in model.named_modules()
+        if name and module_matches_any_pattern(name, module, patterns)
+    ]
+
+
+def module_matches_any_pattern(name: str, module: Any, patterns: Iterable[str]) -> bool:
+    values = {
+        name,
+        name.lower(),
+        module.__class__.__name__,
+        module.__class__.__name__.lower(),
+        f"{module.__class__.__module__}.{module.__class__.__name__}",
+        f"{module.__class__.__module__}.{module.__class__.__name__}".lower(),
+    }
+    return any(_matches_any_pattern(value, patterns) for value in values)
+
+
+def _module_match_payload(name: str, module: Any) -> dict[str, str]:
+    return {
+        "name": name,
+        "class": module.__class__.__name__,
+        "module": module.__class__.__module__,
+    }
+
+
+def _matches_any_pattern(value: str, patterns: Iterable[str]) -> bool:
+    value_lower = value.lower()
+    for pattern in patterns:
+        pattern_text = str(pattern)
+        pattern_lower = pattern_text.lower()
+        if _has_wildcards(pattern_text):
+            if fnmatch.fnmatchcase(value_lower, pattern_lower):
+                return True
+        elif value_lower == pattern_lower:
+            return True
+    return False
+
+
+def _has_wildcards(value: str) -> bool:
+    return any(char in value for char in "*?[")

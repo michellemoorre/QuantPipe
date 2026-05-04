@@ -1,0 +1,56 @@
+# Gemma 4 E4B Eval Baseline Notes
+
+## Current Eval Position
+
+Use two baseline tracks:
+
+- Native HF/QLIP: research path for BF16 teacher, W4 weights with activations/KV left unquantized, KL divergence, and downstream task checks.
+- GGUF/llama.cpp: community runtime path for Unsloth GGUF files such as `Q4_K_M` and `UD-Q4_K_XL`.
+
+Do not compare native QLIP W4 and GGUF Q4 as if they are the same quantizer. Report model id, runtime, quant file/config, revision, and chat-template settings for every row.
+
+## Community Signals
+
+- Unsloth's Gemma 4 guide describes E4B as dense + PLE with 128K context, recommends default generation settings `temperature=1.0`, `top_p=0.95`, `top_k=64`, and disables thinking in llama-server via `--chat-template-kwargs '{"enable_thinking":false}'`.
+- Hugging Face's Gemma 4 blog says the built-in chat template should be used to avoid subtle prompt-formatting mistakes.
+- Unsloth's Dynamic 2.0 GGUF notes argue that KL divergence should be a primary quantization-error metric because PPL can hide answer flips.
+- llama.cpp issue `#22407` reports E4B base PPL degrading sharply at Q4/Q3, while E2B degrades much more gradually.
+- The MLX community discussion for Gemma 4 4-bit models linked garbage output to quantizing PLE layers; treat PLE exclusion as mandatory until a controlled ablation proves otherwise.
+
+References:
+- <https://unsloth.ai/docs/models/gemma-4>
+- <https://unsloth.ai/docs/basics/unsloth-dynamic-2.0-ggufs>
+- <https://github.com/ggml-org/llama.cpp/issues/22407>
+- <https://huggingface.co/blog/gemma4>
+- <https://huggingface.co/mlx-community/gemma-4-e2b-4bit/discussions/1>
+- <https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF>
+
+## In-Repo Baseline Context
+
+Existing confirmed baselines are Llama-focused, not Gemma:
+
+| Family | Best relevant row | Signal |
+|---|---|---|
+| Llama-2-7B quant-only | RTN W4 block64 PPL `5.751` vs fp16 `5.496` | Block64 W4 can stay close to dense. |
+| Llama-2-7B sparse+quant | Wanda 4:8 + W4 block64 PPL `8.416` | Strongest confirmed 4:8 + W4 row. |
+| Llama-3.2-3B quant-only | Dense W4 PPL `8.2896` vs fp16 `7.7678` | Dense W4 remained healthy. |
+| Llama-3.2-3B sparse+quant | SparseGPT 2:4 + W4 PPL `17.9869` | Usable pruning reference, but much weaker than dense W4. |
+| Llama-2-7B OBR checkpoint eval | `w4a16kv16` 4:8 reference configs | Checkpoint-only reference, not a Gemma path. |
+
+## First Gemma Rows To Collect
+
+1. `it_bf16_inspect_modules`: verify exact PLE module names/classes.
+2. `it_bf16_kl_smoke`: BF16 teacher-vs-BF16 candidate sanity; KL should be near zero.
+3. `it_bf16_qlip_w4_kl_smoke`: native W4 with PLE guard.
+4. `it_bf16_lm_eval_smoke`: downstream task smoke.
+5. GGUF `BF16`, `Q8_0`, `Q4_K_M`, `UD-Q4_K_XL` through `scripts/run_gemma4_gguf_eval.sh`.
+6. `it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke` only after dense W4 is sane.
+
+## Reporting Rules
+
+- KL rows must use a held-out dataset separate from quantization/pruning calibration.
+- PPL on `-it` is diagnostic-only unless the inputs are chat-template formatted and the protocol is explicitly documented.
+- `lm_eval` rows for `-it` should set `apply_chat_template: true`; if the installed harness does not support it, upgrade the harness instead of silently running base-style prompts.
+- Include `enable_thinking=false` for chat-template runs unless the experiment is explicitly about thinking behavior.
+- Fail or discard runs where PLE matching did not happen; update patterns from `inspect_modules/modules.json` first.
+- Pin external GGUF revisions because Unsloth updates Gemma 4 chat-template files.

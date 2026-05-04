@@ -30,6 +30,7 @@ Use TheStage as the default and only execution path for project work.
 - `thestage connect` is allowed for debugging an existing container or instance, but do not use direct SSH workflows as the primary operating mode.
 - Do not use `.local/sync.sh ssh`, ad hoc remote shells, or direct remote `uv run ...` as the normal workflow.
 - Keep the long-lived container state in `/workspace/logs` and `/workspace/misc`. Treat `/workspace/misc` as the source of truth for runtime state, caches, secrets, and cloned dependencies.
+- Do not create additional TheStage containers without explicit user approval. If a new container is truly needed, stop and ask first rather than improvising a second container on the same instance.
 - `.local/.env` and `.local/github_id_ed25519` are bootstrap inputs for TheStage. They are uploaded into the container and normalized by the bootstrap script.
 - The bootstrap script must remain idempotent and safe to rerun, but operationally it should be treated as one-time setup for a given container.
 - The recommended persistence model is two mounts: host logs into `/workspace/logs` and host misc state into `/workspace/misc`.

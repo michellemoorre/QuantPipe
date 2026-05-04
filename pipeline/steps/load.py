@@ -25,6 +25,7 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     device = config.get("device", "cuda")
     hf_id = config["hf_id"]
     model_class_name = config.get("model_class")
+    processor_mode = _resolve_processor_mode(config.get("processor"))
     hf_tokens = _resolve_hf_tokens(config, env=os.environ, cached_token=hf_get_token())
     model_loader_cls = _resolve_model_loader_class(
         transformers_module=transformers,
@@ -33,13 +34,17 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
     )
 
     log.info(f"model:  {hf_id}  [{config.get('dtype', 'float16')} -> {device}]")
-    tokenizer, model, used_token = _load_hf_model(
+    model_inputs, model, used_token = _load_hf_model(
         hf_id=hf_id,
         dtype=dtype,
         tokens=hf_tokens,
         auto_tokenizer_cls=AutoTokenizer,
+        auto_processor_cls=getattr(transformers, "AutoProcessor", None),
+        processor_mode=processor_mode,
         model_loader_cls=model_loader_cls,
     )
+    tokenizer = model_inputs["tokenizer"]
+    processor = model_inputs.get("processor")
     if used_token:
         log.info("loaded with explicit HF token")
     else:
@@ -64,7 +69,10 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
 
     context.state["model"] = model
     context.state["tokenizer"] = tokenizer
-    context.state.pop("processor", None)
+    if processor is not None:
+        context.state["processor"] = processor
+    else:
+        context.state.pop("processor", None)
     context.state.pop("model_profile", None)
     context.state["device"] = device
     context.state["model_id"] = hf_id
@@ -78,6 +86,8 @@ def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
             "model_class": _describe_model_loader_class(model_loader_cls),
             "dtype": config.get("dtype", "float16"),
             "device": device,
+            "processor": processor_mode,
+            "processor_loaded": processor is not None,
             "hf_token_source": _describe_token_source(used_token),
             "checkpoint": checkpoint_meta,
         },
@@ -139,17 +149,28 @@ def _load_hf_model(
     dtype: Any,
     tokens: list[str | None],
     auto_tokenizer_cls: Any,
+    auto_processor_cls: Any,
+    processor_mode: str,
     model_loader_cls: Any,
-) -> tuple[Any, Any, str | None]:
+) -> tuple[dict[str, Any], Any, str | None]:
     last_error: Exception | None = None
 
     for token in tokens:
         try:
-            log.info("loading tokenizer ...")
-            tokenizer = _load_tokenizer(auto_tokenizer_cls, hf_id=hf_id, token=token)
+            if processor_mode == "auto":
+                log.info("loading processor ...")
+                processor = _load_processor(auto_processor_cls, hf_id=hf_id, token=token)
+                tokenizer = getattr(processor, "tokenizer", None)
+                if tokenizer is None:
+                    log.info("processor has no tokenizer; loading tokenizer ...")
+                    tokenizer = _load_tokenizer(auto_tokenizer_cls, hf_id=hf_id, token=token)
+            else:
+                processor = None
+                log.info("loading tokenizer ...")
+                tokenizer = _load_tokenizer(auto_tokenizer_cls, hf_id=hf_id, token=token)
             log.info("loading model weights ...")
             model = model_loader_cls.from_pretrained(hf_id, torch_dtype=dtype, token=token)
-            return tokenizer, model, token
+            return {"tokenizer": tokenizer, "processor": processor}, model, token
         except Exception as exc:
             last_error = exc
             if not _is_hf_auth_error(exc):
@@ -352,6 +373,25 @@ def _load_tokenizer(
         return auto_tokenizer_cls.from_pretrained(hf_id, token=token, use_fast=False)
 
 
+def _load_processor(
+    auto_processor_cls: Any,
+    *,
+    hf_id: str,
+    token: str | None,
+) -> Any:
+    if auto_processor_cls is None:
+        raise RuntimeError("load.processor=auto requires transformers.AutoProcessor.")
+    return auto_processor_cls.from_pretrained(hf_id, token=token)
+
+
+def _resolve_processor_mode(value: Any) -> str:
+    if value in (None, False, "none", "None"):
+        return "none"
+    if value in (True, "auto", "Auto"):
+        return "auto"
+    raise ValueError("load.processor must be either 'auto' or 'none'.")
+
+
 def _is_hf_auth_error(exc: Exception) -> bool:
     text = str(exc).lower()
     auth_markers = (
@@ -393,7 +433,16 @@ def _resolve_model_loader_class(
 
 
 def _validate_load_config(config: dict[str, Any]) -> None:
-    allowed_keys = {"kind", "hf_id", "dtype", "device", "hf_token", "model_class", "checkpoint"}
+    allowed_keys = {
+        "kind",
+        "hf_id",
+        "dtype",
+        "device",
+        "hf_token",
+        "model_class",
+        "processor",
+        "checkpoint",
+    }
     unknown_keys = sorted(set(config) - allowed_keys)
     if unknown_keys:
         raise ValueError(f"Unsupported load config keys: {', '.join(unknown_keys)}")

@@ -1,0 +1,42 @@
+# Gemma 4 E4B experiments
+
+Initial config surface for Gemma 4 E4B compression work.
+
+Current assumptions:
+- `google/gemma-4-E4B-it` is the instruction-tuned checkpoint to validate first.
+- `google/gemma-4-E4B` is the base checkpoint for plain LM baselines.
+- Gemma `-it` configs use `processor: auto` so chat-template formatting can route through `AutoProcessor` when needed.
+- For `-it` smoke runs, use chat-template-aware KL and `lm_eval` before treating perplexity as a quality signal.
+- For Gemma-style hybrid/local attention, use `sliding_window` perplexity rather than the older blockwise Llama-style configs.
+- PLE-like modules must be excluded from quantization and sparsity. Gemma configs use wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model.
+- Native HF/QLIP W4 and Unsloth GGUF quants are separate baselines. Do not report them as the same quantizer.
+
+Open item:
+- After `it_bf16_inspect_modules.yaml`, replace the conservative PLE wildcard patterns if the actual module names are more precise.
+- GGUF eval needs an exact `GGUF_REVISION` because Unsloth has been updating Gemma 4 chat-template assets.
+
+Suggested validation order:
+1. `configs/gemma4_e4b/it_bf16_inspect_modules.yaml`
+2. `configs/gemma4_e4b/it_bf16_kl_smoke.yaml`
+3. `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
+4. `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
+5. `configs/gemma4_e4b/base_bf16_wiki_ppl.yaml`
+6. `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`
+
+Run through TheStage, for example:
+
+```bash
+thestage project run -cid <container_id> -t "Gemma 4 E4B IT bf16 smoke" "bash scripts/run_thestage_pipeline.sh configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml --force"
+```
+
+GGUF runtime baseline example:
+
+```bash
+thestage project run -cid <container_id> -t "Gemma 4 E4B IT GGUF UD-Q4 smoke" \
+  "GGUF_REVISION=<hf_commit> GGUF_FILE=gemma-4-E4B-it-UD-Q4_K_XL.gguf bash scripts/run_gemma4_gguf_eval.sh"
+```
+
+Community notes to keep visible in reports:
+- Unsloth recommends KL divergence for quantization error; PPL can miss answer flips.
+- The llama.cpp E4B base issue reported a steep PPL cliff at Q4/Q3, unlike E2B.
+- The MLX community discussion linked garbage outputs to quantized PLE layers.

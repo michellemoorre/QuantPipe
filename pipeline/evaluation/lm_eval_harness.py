@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import pipeline.logging as log
@@ -44,6 +45,9 @@ def run_lm_eval_harness(
     batch_size = config.get("batch_size", 1)
     max_batch_size = config.get("max_batch_size")
     add_bos_token = bool(config.get("add_bos_token", True))
+    apply_chat_template = config.get("apply_chat_template")
+    fewshot_as_multiturn = config.get("fewshot_as_multiturn")
+    system_instruction = config.get("system_instruction")
 
     log.info(f"tasks:    {tasks}")
     log.info(f"fewshot:  {num_fewshot if num_fewshot is not None else 'task default'}")
@@ -53,6 +57,8 @@ def run_lm_eval_harness(
         f"{f' (max={max_batch_size})' if max_batch_size is not None else ''}"
         f"  |  add_bos: {add_bos_token}"
     )
+    if apply_chat_template is not None:
+        log.info(f"chat_template: {bool(apply_chat_template)}")
 
     lm_kwargs: dict[str, Any] = dict(
         pretrained=model,
@@ -63,6 +69,19 @@ def run_lm_eval_harness(
     )
     if max_batch_size is not None:
         lm_kwargs["max_batch_size"] = int(max_batch_size)
+    _add_hflm_kwarg_if_requested(
+        HFLM,
+        lm_kwargs,
+        "apply_chat_template",
+        bool(apply_chat_template) if apply_chat_template is not None else None,
+    )
+    _add_hflm_kwarg_if_requested(
+        HFLM,
+        lm_kwargs,
+        "fewshot_as_multiturn",
+        bool(fewshot_as_multiturn) if fewshot_as_multiturn is not None else None,
+    )
+    _add_hflm_kwarg_if_requested(HFLM, lm_kwargs, "system_instruction", system_instruction)
 
     lm = HFLM(**lm_kwargs)
 
@@ -93,3 +112,31 @@ def run_lm_eval_harness(
         "lm_eval_version": getattr(lm_eval, "__version__", "unknown"),
         "raw_results": raw_results,
     }
+
+
+def _add_hflm_kwarg_if_requested(
+    hflm_cls: Any,
+    lm_kwargs: dict[str, Any],
+    key: str,
+    value: Any,
+) -> None:
+    if value is None:
+        return
+    if _supports_hflm_kwarg(hflm_cls, key):
+        lm_kwargs[key] = value
+        return
+    raise RuntimeError(
+        f"Installed lm-evaluation-harness HFLM does not support {key!r}. "
+        "Update lm-evaluation-harness or remove the option from the eval config."
+    )
+
+
+def _supports_hflm_kwarg(hflm_cls: Any, key: str) -> bool:
+    try:
+        signature = inspect.signature(hflm_cls)
+    except (TypeError, ValueError):
+        signature = inspect.signature(hflm_cls.__init__)
+    return key in signature.parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )

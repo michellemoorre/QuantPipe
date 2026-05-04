@@ -32,7 +32,11 @@ def run_magnitude_sparsify(
     if model is None:
         raise RuntimeError("sparsify step requires model in runtime state.")
 
-    exclude, named_modules = resolve_sparse_module_selection(model, config, method="magnitude")
+    exclude, named_modules, selection_guard = resolve_sparse_module_selection(
+        model,
+        config,
+        method="magnitude",
+    )
     pruning_type, scheme_meta = resolve_pruning_scheme(config, method="magnitude")
     mask_meta: dict[str, dict[str, Any]] = {}
     total_params = 0
@@ -84,6 +88,11 @@ def run_magnitude_sparsify(
         total_kept=total_kept,
         total_params=total_params,
         materialized=True,
+        extra_meta=(
+            {"selection_guard": selection_guard}
+            if selection_guard["protected_module_patterns"]
+            else None
+        ),
     )
 
 
@@ -96,7 +105,11 @@ def run_magnitude_runtime_sparsify(
     if model is None:
         raise RuntimeError("sparsify step requires model in runtime state.")
 
-    exclude, named_modules = resolve_sparse_module_selection(model, config, method="magnitude")
+    exclude, named_modules, selection_guard = resolve_sparse_module_selection(
+        model,
+        config,
+        method="magnitude",
+    )
     pruning_type, scheme_meta = resolve_pruning_scheme(config, method="magnitude")
     if pruning_type != "semi-structured":
         raise ValueError("magnitude mode=runtime currently supports only semi-structured n:m sparsity.")
@@ -118,6 +131,8 @@ def run_magnitude_runtime_sparsify(
         "modules": [name for name, _ in named_modules],
         "materialized": False,
     }
+    if selection_guard["protected_module_patterns"]:
+        meta["selection_guard"] = selection_guard
     context.write_json(artifacts.step_dir / "meta.json", meta)
     context.replace_runtime_namespace(
         "sparsity",

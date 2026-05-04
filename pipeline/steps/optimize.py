@@ -61,6 +61,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         data_cfg=data_cfg,
         tokenizer=tokenizer,
         seed=context.seed,
+        processor=context.state.get("processor"),
     )
     context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
     if not train_batches:

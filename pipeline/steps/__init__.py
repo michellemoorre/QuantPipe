@@ -6,6 +6,7 @@ from typing import Any
 
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.eval import eval_step
+from pipeline.steps.inspect import inspect_step
 from pipeline.steps.load import load_step
 from pipeline.steps.materialize import materialize_step
 from pipeline.steps.obr import obr_step
@@ -37,6 +38,7 @@ def set_global_seed(seed: int) -> None:
 
 STEP_REGISTRY: dict[str, StepFn] = {
     "load": load_step,
+    "inspect": inspect_step,
     "transform": transform_step,
     "sparsify": sparsify_step,
     "quantize": quantize_step,

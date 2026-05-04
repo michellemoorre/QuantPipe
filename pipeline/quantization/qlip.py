@@ -11,6 +11,7 @@ from pipeline.selectors import (
     is_excluded_module_name,
     iter_named_linear_modules,
     resolve_excluded_module_names,
+    validate_protected_module_selection,
 )
 
 try:
@@ -197,6 +198,17 @@ def run_qlip_quantization(
         ),
         "except_layers": except_layers,
     }
+    selection_guard = validate_protected_module_selection(
+        model,
+        filter_named_modules(
+            iter_named_linear_modules(model),
+            exclude=set(except_layers),
+        ),
+        config,
+        action="quantize",
+    )
+    if selection_guard["protected_module_patterns"]:
+        qlip_meta["selection_guard"] = selection_guard
     if observer_kwargs:
         qlip_meta["observer_kwargs"] = observer_kwargs
     if calibration_iterations > 0:

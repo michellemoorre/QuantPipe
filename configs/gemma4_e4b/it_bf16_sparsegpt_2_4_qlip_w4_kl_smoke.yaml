@@ -1,0 +1,107 @@
+run:
+  name: gemma4_e4b_it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: sparsify
+    name: sparsegpt_2_4
+    use: sparsegpt_2_4_ple_safe
+  - step: quantize
+    name: qlip_w4
+    use: qlip_w4_ple_safe
+  - step: materialize
+    name: materialize_model
+    config: {}
+  - step: eval
+    name: eval_kl
+    use: kl_smoke
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+sparsify:
+  sparsegpt_2_4_ple_safe:
+    method: sparsegpt
+    pruning_type: semi-structured
+    n: 2
+    m: 4
+    exclude_lm_head: true
+    exclude_module_patterns:
+      - "*ple*"
+      - "*per_layer*"
+      - "*layer_embed*"
+      - "*embedding_per_layer*"
+    protected_module_patterns:
+      - "*ple*"
+      - "*per_layer*"
+      - "*layer_embed*"
+      - "*embedding_per_layer*"
+    require_protected_module_match: true
+    calibration_iterations: 16
+    block_size: 128
+    damp_percent: 0.01
+    data:
+      dataset: wikitext2-raw
+      split: train
+      n_samples: 16
+      seq_len: 512
+      sample_mode: random_rows
+      format: chat_template
+      chat_template:
+        role: user
+        content_format: multimodal_text
+        enable_thinking: false
+        add_generation_prompt: false
+
+quantize:
+  qlip_w4_ple_safe:
+    backend: qlip
+    method: ptq
+    quantization_mode: dynamic
+    exclude_lm_head: true
+    exclude_module_patterns:
+      - "*ple*"
+      - "*per_layer*"
+      - "*layer_embed*"
+      - "*embedding_per_layer*"
+    protected_module_patterns:
+      - "*ple*"
+      - "*per_layer*"
+      - "*layer_embed*"
+      - "*embedding_per_layer*"
+    require_protected_module_match: true
+    weights:
+      type: int
+      n_bit: 4
+      symmetric: true
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+
+eval:
+  kl_smoke:
+    method: kl_divergence
+    teacher:
+      hf_id: google/gemma-4-E4B-it
+      dtype: bfloat16
+    data:
+      dataset: wikitext2-raw
+      split: test
+      n_samples: 16
+      seq_len: 512
+      sample_mode: random_rows
+      format: chat_template
+      chat_template:
+        role: user
+        content_format: multimodal_text
+        enable_thinking: false
+        add_generation_prompt: false

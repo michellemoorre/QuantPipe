@@ -21,6 +21,8 @@ class BatchSpec:
     seq_len: int
     sample_mode: str
     join_texts_with: str
+    text_format: str
+    chat_template: dict[str, Any]
 
 
 def resolve_dataset_name(name: str) -> tuple[str, str | None]:
@@ -31,6 +33,7 @@ def load_token_batches(
     data_cfg: dict[str, Any],
     tokenizer: Any | None,
     seed: int,
+    processor: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     try:
         from datasets import load_dataset
@@ -42,14 +45,7 @@ def load_token_batches(
     if tokenizer is None:
         raise ValueError("load_token_batches requires a tokenizer.")
 
-    spec = BatchSpec(
-        dataset=data_cfg["dataset"],
-        split=data_cfg["split"],
-        n_samples=int(data_cfg["n_samples"]) if data_cfg.get("n_samples") is not None else None,
-        seq_len=int(data_cfg["seq_len"]),
-        sample_mode=data_cfg.get("sample_mode", "random_rows"),
-        join_texts_with=data_cfg.get("join_texts_with", "\n\n"),
-    )
+    spec = _build_batch_spec(data_cfg, sample_mode_default="random_rows")
 
     dataset_name, subset = resolve_dataset_name(spec.dataset)
     dataset = load_dataset(dataset_name, subset, split=spec.split)
@@ -61,12 +57,14 @@ def load_token_batches(
         "n_samples": spec.n_samples,
         "seq_len": spec.seq_len,
         "seed": seed,
+        **_format_snapshot(spec),
     }
 
     if spec.sample_mode == "random_rows":
         batches, sample_snapshot = _load_random_rows(
             dataset=dataset,
             tokenizer=tokenizer,
+            processor=processor,
             spec=spec,
             seed=seed,
         )
@@ -74,6 +72,7 @@ def load_token_batches(
         batches, sample_snapshot = _load_joined_random_windows(
             dataset=dataset,
             tokenizer=tokenizer,
+            processor=processor,
             spec=spec,
             seed=seed,
         )
@@ -81,12 +80,14 @@ def load_token_batches(
         batches, sample_snapshot = _load_joined_chunks(
             dataset=dataset,
             tokenizer=tokenizer,
+            processor=processor,
             spec=spec,
         )
     elif spec.sample_mode == "tokenized_row_blocks":
         batches, sample_snapshot = _load_tokenized_row_blocks(
             dataset=dataset,
             tokenizer=tokenizer,
+            processor=processor,
             spec=spec,
         )
     else:
@@ -103,6 +104,7 @@ def load_token_batches(
 def load_joined_text_encoding(
     data_cfg: dict[str, Any],
     tokenizer: Any | None,
+    processor: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         from datasets import load_dataset
@@ -114,14 +116,7 @@ def load_joined_text_encoding(
     if tokenizer is None:
         raise ValueError("load_joined_text_encoding requires a tokenizer.")
 
-    spec = BatchSpec(
-        dataset=data_cfg["dataset"],
-        split=data_cfg["split"],
-        n_samples=None,
-        seq_len=int(data_cfg.get("seq_len") or data_cfg.get("max_length") or 0),
-        sample_mode="joined_text",
-        join_texts_with=data_cfg.get("join_texts_with", "\n\n"),
-    )
+    spec = _build_batch_spec(data_cfg, sample_mode_default="joined_text", n_samples=False)
 
     dataset_name, subset = resolve_dataset_name(spec.dataset)
     dataset = load_dataset(dataset_name, subset, split=spec.split)
@@ -129,6 +124,7 @@ def load_joined_text_encoding(
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
         tokenizer=tokenizer,
+        processor=processor,
         spec=spec,
     )
     snapshot = {
@@ -136,14 +132,38 @@ def load_joined_text_encoding(
         "split": spec.split,
         "join_texts_with": spec.join_texts_with,
         "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
+        **_format_snapshot(spec),
         **source_meta,
     }
     return encoded, snapshot
 
 
+def _build_batch_spec(
+    data_cfg: dict[str, Any],
+    *,
+    sample_mode_default: str,
+    n_samples: bool = True,
+) -> BatchSpec:
+    return BatchSpec(
+        dataset=data_cfg["dataset"],
+        split=data_cfg["split"],
+        n_samples=(
+            int(data_cfg["n_samples"])
+            if n_samples and data_cfg.get("n_samples") is not None
+            else None
+        ),
+        seq_len=int(data_cfg.get("seq_len") or data_cfg.get("max_length") or 0),
+        sample_mode=data_cfg.get("sample_mode", sample_mode_default),
+        join_texts_with=data_cfg.get("join_texts_with", "\n\n"),
+        text_format=str(data_cfg.get("format") or data_cfg.get("text_format") or "plain"),
+        chat_template=dict(data_cfg.get("chat_template") or {}),
+    )
+
+
 def _load_random_rows(
     dataset: Any,
     tokenizer: Any,
+    processor: Any | None,
     spec: BatchSpec,
     seed: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -163,7 +183,13 @@ def _load_random_rows(
     batches: list[dict[str, Any]] = []
     snapshot_rows: list[dict[str, Any]] = []
     for row_index in selected_rows:
-        text = dataset[row_index]["text"]
+        raw_text = dataset[row_index]["text"]
+        text = _format_text_for_encoding(
+            tokenizer=tokenizer,
+            processor=processor,
+            text=raw_text,
+            spec=spec,
+        )
         encoded = _encode_text(
             tokenizer,
             text,
@@ -177,7 +203,8 @@ def _load_random_rows(
         snapshot_rows.append(
             {
                 "row_index": row_index,
-                "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "text_sha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+                "encoded_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "token_count": int(encoded["input_ids"].shape[1]),
             }
         )
@@ -193,11 +220,13 @@ def _load_random_rows(
 def _load_joined_chunks(
     dataset: Any,
     tokenizer: Any,
+    processor: Any | None,
     spec: BatchSpec,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
         tokenizer=tokenizer,
+        processor=processor,
         spec=spec,
     )
     input_ids = encoded["input_ids"]
@@ -230,6 +259,7 @@ def _load_joined_chunks(
 def _load_joined_random_windows(
     dataset: Any,
     tokenizer: Any,
+    processor: Any | None,
     spec: BatchSpec,
     seed: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -239,6 +269,7 @@ def _load_joined_random_windows(
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
         tokenizer=tokenizer,
+        processor=processor,
         spec=spec,
     )
     input_ids = encoded["input_ids"]
@@ -271,6 +302,7 @@ def _load_joined_random_windows(
 def _load_tokenized_row_blocks(
     dataset: Any,
     tokenizer: Any,
+    processor: Any | None,
     spec: BatchSpec,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     usable_rows = [row for row in dataset if row.get("text") and row["text"].strip()]
@@ -279,7 +311,13 @@ def _load_tokenized_row_blocks(
 
     concatenated: dict[str, list[int]] = {}
     for row in usable_rows:
-        encoded_row = _encode_text(tokenizer, row["text"])
+        text = _format_text_for_encoding(
+            tokenizer=tokenizer,
+            processor=processor,
+            text=row["text"],
+            spec=spec,
+        )
+        encoded_row = _encode_text(tokenizer, text)
         for key, values in encoded_row.items():
             concatenated.setdefault(key, [])
             concatenated[key].extend(_normalize_encoded_values(values))
@@ -321,21 +359,120 @@ def _load_tokenized_row_blocks(
 def _load_joined_text_encoding(
     dataset: Any,
     tokenizer: Any,
+    processor: Any | None,
     spec: BatchSpec,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     usable_texts = [text for text in dataset["text"] if text and text.strip()]
     if not usable_texts:
         raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable text rows.")
 
-    joined_text = spec.join_texts_with.join(usable_texts)
+    formatted_texts = [
+        _format_text_for_encoding(
+            tokenizer=tokenizer,
+            processor=processor,
+            text=text,
+            spec=spec,
+        )
+        for text in usable_texts
+    ]
+    joined_text = spec.join_texts_with.join(formatted_texts)
     encoded = _encode_text(tokenizer, joined_text, return_tensors="pt")
     encoded_tensors = _extract_sequence_tensors(encoded)
     input_ids = encoded_tensors["input_ids"]
     source_meta = {
         "source_row_count": len(usable_texts),
         "total_token_count": int(input_ids.shape[1]),
+        "source_text_sha256": hashlib.sha256(
+            spec.join_texts_with.join(usable_texts).encode("utf-8")
+        ).hexdigest(),
     }
     return joined_text, encoded_tensors, source_meta
+
+
+def _format_text_for_encoding(
+    *,
+    tokenizer: Any,
+    processor: Any | None,
+    text: str,
+    spec: BatchSpec,
+) -> str:
+    if spec.text_format in {"plain", "text"}:
+        return text
+    if spec.text_format != "chat_template":
+        raise ValueError(f"Unsupported data.format: {spec.text_format!r}")
+
+    template_owner = _resolve_chat_template_owner(tokenizer=tokenizer, processor=processor)
+    messages = _build_chat_messages(text=text, chat_cfg=spec.chat_template)
+    apply_chat_template = getattr(template_owner, "apply_chat_template")
+    kwargs = dict(spec.chat_template.get("kwargs") or {})
+    if "enable_thinking" in spec.chat_template:
+        kwargs["enable_thinking"] = bool(spec.chat_template["enable_thinking"])
+    rendered = apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=bool(spec.chat_template.get("add_generation_prompt", False)),
+        **kwargs,
+    )
+    if isinstance(rendered, list):
+        if len(rendered) != 1:
+            raise ValueError("Chat template returned multiple rendered prompts for one input row.")
+        rendered = rendered[0]
+    if not isinstance(rendered, str):
+        raise TypeError(f"Chat template returned {type(rendered).__name__}, expected str.")
+    return rendered
+
+
+def _resolve_chat_template_owner(*, tokenizer: Any, processor: Any | None) -> Any:
+    if processor is not None and hasattr(processor, "apply_chat_template"):
+        return processor
+    if hasattr(tokenizer, "apply_chat_template"):
+        return tokenizer
+    raise ValueError(
+        "data.format=chat_template requires a processor or tokenizer with apply_chat_template."
+    )
+
+
+def _build_chat_messages(text: str, chat_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    system_prompt = chat_cfg.get("system")
+    if system_prompt is not None:
+        messages.append(
+            {
+                "role": "system",
+                "content": _format_chat_content(str(system_prompt), chat_cfg),
+            }
+        )
+    messages.append(
+        {
+            "role": str(chat_cfg.get("role", "user")),
+            "content": _format_chat_content(text, chat_cfg),
+        }
+    )
+    return messages
+
+
+def _format_chat_content(text: str, chat_cfg: dict[str, Any]) -> Any:
+    content_format = str(chat_cfg.get("content_format", "text"))
+    if content_format == "text":
+        return text
+    if content_format == "multimodal_text":
+        return [{"type": "text", "text": text}]
+    raise ValueError(f"Unsupported chat_template.content_format: {content_format!r}")
+
+
+def _format_snapshot(spec: BatchSpec) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {"text_format": spec.text_format}
+    if spec.text_format == "chat_template":
+        snapshot["chat_template"] = {
+            key: value
+            for key, value in spec.chat_template.items()
+            if key != "system"
+        }
+        if "system" in spec.chat_template:
+            snapshot["chat_template"]["system_sha256"] = hashlib.sha256(
+                str(spec.chat_template["system"]).encode("utf-8")
+            ).hexdigest()
+    return snapshot
 
 
 def _encode_text(
