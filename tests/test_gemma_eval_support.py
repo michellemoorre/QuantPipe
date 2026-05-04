@@ -84,7 +84,7 @@ def test_protected_module_guard_rejects_selected_ple_module() -> None:
         validate_protected_module_selection(
             model,
             selected,
-            {"protected_module_patterns": ["*ple*"]},
+            {"protected_module_patterns": ["*per_layer*"]},
             action="quantize",
         )
 
@@ -94,8 +94,8 @@ def test_wildcard_exclusion_removes_protected_module() -> None:
     model.ple = torch.nn.Linear(4, 4)
     model.safe = torch.nn.Linear(4, 4)
     config = {
-        "exclude_module_patterns": ["*ple*"],
-        "protected_module_patterns": ["*ple*"],
+        "exclude_module_patterns": ["*per_layer*"],
+        "protected_module_patterns": ["*per_layer*"],
         "require_protected_module_match": True,
     }
 

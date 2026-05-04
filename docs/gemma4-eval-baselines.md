@@ -52,5 +52,5 @@ Existing confirmed baselines are Llama-focused, not Gemma:
 - PPL on `-it` is diagnostic-only unless the inputs are chat-template formatted and the protocol is explicitly documented.
 - `lm_eval` rows for `-it` should set `apply_chat_template: true`; if the installed harness does not support it, upgrade the harness instead of silently running base-style prompts.
 - Include `enable_thinking=false` for chat-template runs unless the experiment is explicitly about thinking behavior.
-- Fail or discard runs where PLE matching did not happen; update patterns from `inspect_modules/modules.json` first.
+- Fail or discard runs where PLE matching did not happen; update patterns from `inspect_modules/modules.json` first. Use precise patterns such as `*per_layer*`; avoid broad `*ple*` because it can match unrelated names like `subsample`.
 - Pin external GGUF revisions because Unsloth updates Gemma 4 chat-template files.

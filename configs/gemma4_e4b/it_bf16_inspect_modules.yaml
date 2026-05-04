@@ -22,7 +22,6 @@ inspect:
   modules:
     method: modules
     protected_module_patterns:
-      - "*ple*"
       - "*per_layer*"
       - "*layer_embed*"
       - "*embedding_per_layer*"

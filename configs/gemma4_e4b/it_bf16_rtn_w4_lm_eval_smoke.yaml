@@ -31,12 +31,10 @@ quantize:
     quantization_mode: dynamic
     exclude_lm_head: true
     exclude_module_patterns:
-      - "*ple*"
       - "*per_layer*"
       - "*layer_embed*"
       - "*embedding_per_layer*"
     protected_module_patterns:
-      - "*ple*"
       - "*per_layer*"
       - "*layer_embed*"
       - "*embedding_per_layer*"

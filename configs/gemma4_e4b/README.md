@@ -8,11 +8,11 @@ Current assumptions:
 - Gemma `-it` configs use `processor: auto` so chat-template formatting can route through `AutoProcessor` when needed.
 - For `-it` smoke runs, use chat-template-aware KL and `lm_eval` before treating perplexity as a quality signal.
 - For Gemma-style hybrid/local attention, use `sliding_window` perplexity rather than the older blockwise Llama-style configs.
-- PLE-like modules must be excluded from quantization and sparsity. Gemma configs use wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model.
+- PLE-like modules must be excluded from quantization and sparsity. Gemma configs use `*per_layer*`-style wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model. Avoid broad `*ple*`: it also matches unrelated names like `subsample`.
 - Native HF/QLIP W4 and Unsloth GGUF quants are separate baselines. Do not report them as the same quantizer.
 
 Open item:
-- After `it_bf16_inspect_modules.yaml`, replace the conservative PLE wildcard patterns if the actual module names are more precise.
+- After `it_bf16_inspect_modules.yaml`, keep the PLE wildcard patterns precise enough that they do not match unrelated audio/tower modules.
 - GGUF eval needs an exact `GGUF_REVISION` because Unsloth has been updating Gemma 4 chat-template assets.
 
 Suggested validation order:
