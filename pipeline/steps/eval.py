@@ -240,11 +240,19 @@ def _lm_eval_step(
     )
     tasks_dir = artifacts.step_dir / "tasks"
     tasks_dir.mkdir(parents=True, exist_ok=True)
+    sample_results = results.get("samples") or {}
+    sample_counts = {
+        task_name: len(samples)
+        for task_name, samples in sample_results.items()
+        if isinstance(samples, list)
+    }
     for task_name, task_metrics in results["tasks"].items():
         task_payload: dict[str, Any] = {
             "task": task_name,
             "metrics": task_metrics,
         }
+        if task_name in sample_counts:
+            task_payload["sample_count"] = sample_counts[task_name]
         group_subtasks = results.get("group_subtasks", {})
         if task_name in group_subtasks:
             task_payload["subtasks"] = group_subtasks[task_name]
@@ -256,6 +264,18 @@ def _lm_eval_step(
                 },
             )
         context.write_json(tasks_dir / f"{task_name}.json", task_payload)
+
+    if sample_results:
+        samples_dir = artifacts.step_dir / "samples"
+        samples_dir.mkdir(parents=True, exist_ok=True)
+        for task_name, samples in sample_results.items():
+            context.write_json(
+                samples_dir / f"{task_name}.json",
+                {
+                    "task": task_name,
+                    "samples": samples,
+                },
+            )
 
     context.write_json(
         artifacts.step_dir / "meta.json",

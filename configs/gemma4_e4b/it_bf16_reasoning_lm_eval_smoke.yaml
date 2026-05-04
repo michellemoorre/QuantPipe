@@ -22,7 +22,9 @@ eval:
   lm_eval_reasoning_smoke:
     method: lm_eval
     tasks:
+      - ifeval
       - hendrycks_math500
+      - bbh_cot_zeroshot_multistep_arithmetic_two
     num_fewshot: 0
     limit: 8
     batch_size: auto
@@ -31,3 +33,4 @@ eval:
     apply_chat_template: true
     fewshot_as_multiturn: false
     enable_thinking: false
+    log_samples: true

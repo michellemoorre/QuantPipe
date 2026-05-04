@@ -50,6 +50,8 @@ def run_lm_eval_harness(
     system_instruction = config.get("system_instruction")
     enable_thinking = config.get("enable_thinking")
     chat_template_args = config.get("chat_template_args")
+    gen_kwargs = config.get("gen_kwargs")
+    log_samples = bool(config.get("log_samples", False))
 
     log.info(f"tasks:    {tasks}")
     log.info(f"fewshot:  {num_fewshot if num_fewshot is not None else 'task default'}")
@@ -63,6 +65,8 @@ def run_lm_eval_harness(
         log.info(f"chat_template: {bool(apply_chat_template)}")
     if enable_thinking is not None:
         log.info(f"enable_thinking: {bool(enable_thinking)}")
+    if log_samples:
+        log.info("samples:  log")
 
     lm_kwargs: dict[str, Any] = dict(
         pretrained=model,
@@ -101,6 +105,8 @@ def run_lm_eval_harness(
         tasks=tasks,
         num_fewshot=num_fewshot,
         limit=limit,
+        log_samples=log_samples,
+        gen_kwargs=gen_kwargs,
         random_seed=seed,
         numpy_random_seed=seed,
         torch_random_seed=seed,
@@ -115,11 +121,13 @@ def run_lm_eval_harness(
         }
 
     raw_results = _make_jsonable({k: v for k, v in results.items() if k != "samples"})
+    samples = _make_jsonable(results.get("samples", {})) if log_samples else {}
 
     return {
         "tasks": task_results,
         "groups": results.get("groups", {}),
         "group_subtasks": results.get("group_subtasks", {}),
+        "samples": samples,
         "lm_eval_version": getattr(lm_eval, "__version__", "unknown"),
         "raw_results": raw_results,
     }

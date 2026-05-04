@@ -157,6 +157,16 @@ def test_eval_step_writes_per_task_lm_eval_artifacts(tmp_path: Path, monkeypatch
             },
             "groups": {},
             "group_subtasks": {"mmlu": ["mmlu_abstract_algebra", "mmlu_anatomy"]},
+            "samples": {
+                "hellaswag": [
+                    {
+                        "doc_id": 0,
+                        "arguments": [["ctx", " continuation"]],
+                        "resps": [[-1.23, False]],
+                        "filtered_resps": [False],
+                    }
+                ]
+            },
             "lm_eval_version": "test",
             "raw_results": {
                 "results": {
@@ -188,3 +198,4 @@ def test_eval_step_writes_per_task_lm_eval_artifacts(tmp_path: Path, monkeypatch
     assert (artifacts.step_dir / "lm_eval_results.json").exists()
     assert (artifacts.step_dir / "tasks" / "hellaswag.json").exists()
     assert (artifacts.step_dir / "tasks" / "mmlu.json").exists()
+    assert (artifacts.step_dir / "samples" / "hellaswag.json").exists()
