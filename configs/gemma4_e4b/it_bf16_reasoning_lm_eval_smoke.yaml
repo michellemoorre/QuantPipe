@@ -1,0 +1,35 @@
+run:
+  name: gemma4_e4b_it_bf16_reasoning_lm_eval_smoke
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: eval
+    name: eval_lm
+    use: lm_eval_reasoning_smoke
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+eval:
+  lm_eval_reasoning_smoke:
+    method: lm_eval
+    tasks:
+      - gpqa_diamond_cot_zeroshot
+      - hendrycks_math500
+      - humaneval_instruct
+    num_fewshot: 0
+    limit: 8
+    batch_size: auto
+    max_batch_size: 8
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: false
+    enable_thinking: false
