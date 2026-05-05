@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import random
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -239,7 +240,7 @@ def _with_token_ids(records: list[dict[str, Any]], tokenizer: Any) -> list[dict[
             tokenize=True,
             add_generation_prompt=True,
         )
-        if isinstance(input_ids, dict):
+        if isinstance(input_ids, Mapping):
             input_ids = input_ids.get("input_ids")
         if hasattr(input_ids, "tolist"):
             input_ids = input_ids.tolist()

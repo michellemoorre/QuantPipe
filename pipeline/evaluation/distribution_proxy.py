@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -238,7 +239,7 @@ def _resolve_record_input_ids(
         tokenize=True,
         add_generation_prompt=True,
     )
-    if isinstance(rendered, dict):
+    if isinstance(rendered, Mapping):
         rendered = rendered.get("input_ids")
     if hasattr(rendered, "tolist"):
         rendered = rendered.tolist()
