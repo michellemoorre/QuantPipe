@@ -96,6 +96,20 @@ def test_top1_rank_and_lcp_metrics_are_computed() -> None:
     assert _longest_common_prefix([1, 2, 3], [1, 2, 4]) == 2
 
 
+def test_top1_agreement_uses_stable_argmax_for_ties() -> None:
+    logits = torch.tensor([[1.0, 1.0, 0.0]])
+    targets = torch.tensor([0])
+
+    metrics = compute_position_metrics(
+        teacher_logits=logits,
+        candidate_logits=logits.clone(),
+        targets=targets,
+        top_k=2,
+    )
+
+    assert metrics["top1_agree"] == [1.0]
+
+
 def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> None:
     prompt_file = tmp_path / "prompts.jsonl"
     prompt_file.write_text(

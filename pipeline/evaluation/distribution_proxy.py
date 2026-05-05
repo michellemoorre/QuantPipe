@@ -367,7 +367,7 @@ def compute_position_metrics(
         ear = ear + torch.minimum(p_tail, q_tail)
 
     teacher_top = torch.topk(teacher_logits, k=min(2, vocab_size), dim=-1)
-    teacher_top1 = teacher_top.indices[:, 0]
+    teacher_top1 = teacher_logits.argmax(dim=-1)
     if vocab_size > 1:
         margin = teacher_top.values[:, 0] - teacher_top.values[:, 1]
     else:
