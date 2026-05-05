@@ -133,7 +133,16 @@ Artifacts:
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_lm_eval_full_0shot`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_lm_eval_full_0shot`
 
-## Instruction And Reasoning Limit32 Results
+## Obsolete Instruction And Reasoning Limit32 Results
+
+These rows are kept for provenance only. They were collected before the
+Gemma4 chat-template fixes:
+
+- stop strings were not explicitly set for generative tasks,
+- `fewshot_as_multiturn=false` packed few-shot examples into one user turn,
+- MATH-500 and MMLU-Pro shared one eval step with `enable_thinking=true`.
+
+Use the fixed table below for current checkpoint comparisons.
 
 Protocol:
 
@@ -154,24 +163,48 @@ Protocol:
 | `UD-Q4_K_XL` GGUF-as-HF | `task-e45t64myo55nj0bw` | 0.1250 | 0.2500 | 0.4062 | 0.4375 | 0.3125 |
 | `Q4_K_M` GGUF-as-HF | `task-60j75hz24b3t4jno` | 0.1250 | 0.2500 | 0.4062 | 0.4375 | 0.3438 |
 
-Readout:
-
-- IFEval is unchanged across these three rows, but absolute scores are low and
-  samples include repeated `---` responses that trigger language-detection
-  warnings. Treat this as a comparable smoke metric, not a polished IFEval
-  protocol.
-- On Minerva MATH-500, both GGUF rows lose 3/32 examples by `math_verify`
-  relative to BF16: `0.5312 -> 0.4375`, or `-0.0937` absolute.
-- MMLU-Pro is noisy at `limit=32`: `UD-Q4_K_XL` matches BF16 and `Q4_K_M` is
-  one example higher. Do not over-read the sign until `limit=100` or full.
-- This is the first equalized instruction/reasoning slice that can be used to
-  compare GGUF conversion degradation under the same HF runtime.
-
 Artifacts:
 
 - `/workspace/logs/gemma4_e4b_it_bf16_instruction_reasoning_lm_eval_limit32`
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32`
+
+## Fixed Instruction And Reasoning Limit32 Results
+
+Protocol:
+
+- Shared model path: HF Gemma4 forward, including GGUF-as-HF converted checkpoints
+- Limit: 32 examples per task
+- `add_bos_token: true`
+- `apply_chat_template: true`
+- `fewshot_as_multiturn: true`
+- `log_samples: true`
+- IFEval step: `tasks=[ifeval]`, `enable_thinking=false`, `until=["<end_of_turn>", "<turn|>", "<eos>"]`, `max_gen_toks=768`
+- MATH-500 step: `tasks=[minerva_math500]`, `enable_thinking=true`, `until=["<end_of_turn>", "<turn|>", "<eos>"]`, `max_gen_toks=2048`
+- MMLU-Pro step: `tasks=[leaderboard_mmlu_pro]`, `enable_thinking=false`
+- MATH-500 task: `minerva_math500`, task-default few-shot/COT and `math_verify`
+- MMLU-Pro task: `leaderboard_mmlu_pro`, task-default 5-shot multiple choice
+
+| Model | Task ID | IFEval prompt strict | IFEval inst strict | MATH exact | MATH verify | MMLU-Pro acc |
+|---|---:|---:|---:|---:|---:|---:|
+| Native BF16 HF | `task-ph5o9dkdmsyxp2en` | 0.8750 | 0.9167 | 0.1875 | 0.5938 | 0.5625 |
+| `UD-Q4_K_XL` GGUF-as-HF | `task-z6cvxw6gd1mpvb31` | 0.8750 | 0.8958 | 0.1250 | 0.6562 | 0.5000 |
+| `Q4_K_M` GGUF-as-HF | `task-tm4a75wmlegjswwg` | 0.8125 | 0.8542 | 0.1562 | 0.7188 | 0.5312 |
+
+Readout:
+
+- IFEval is now in a sane range. `UD-Q4_K_XL` matches BF16 at prompt strict and
+  loses one instruction-level example; `Q4_K_M` loses two prompt-level examples.
+- MATH-500 and MMLU-Pro are noisy at `limit=32`. The GGUF rows are not worse on
+  MATH verify here, while MMLU-Pro shows small losses versus BF16.
+- This is the current comparable smoke slice for GGUF conversion degradation
+  under the same HF runtime. Use `limit=64+` or full before ranking close rows.
+
+Artifacts:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_instruction_reasoning_lm_eval_limit32_fixed`
+- `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32_fixed`
+- `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32_fixed`
 
 ## PPL/KL Results
 
