@@ -8,13 +8,6 @@ from typing import Any
 
 import pipeline.logging as log
 from pipeline.evaluation.perplexity import _model_supports_argument
-from pipeline.steps.load import (
-    _describe_model_loader_class,
-    _describe_token_source,
-    _load_hf_model,
-    _resolve_hf_tokens,
-    _resolve_model_loader_class,
-)
 
 
 DEFAULT_STOP_TOKENS = ("<end_of_turn>", "<turn|>", "<eos>")
@@ -41,6 +34,13 @@ def run_distribution_proxy_eval(
         raise RuntimeError(
             "torch, transformers, and huggingface_hub are required for distribution_proxy eval."
         ) from exc
+    from pipeline.steps.load import (
+        _describe_model_loader_class,
+        _describe_token_source,
+        _load_hf_model,
+        _resolve_hf_tokens,
+        _resolve_model_loader_class,
+    )
 
     teacher_cfg = dict(config["teacher"])
     teacher_hf_id = teacher_cfg["hf_id"]
