@@ -1,0 +1,34 @@
+run:
+  name: gemma4_e4b_it_bf16_mmlu_pro_lm_eval_limit64_multiturn
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: eval
+    name: eval_mmlu_pro
+    use: lm_eval_mmlu_pro
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+eval:
+  lm_eval_mmlu_pro:
+    method: lm_eval
+    tasks:
+      - leaderboard_mmlu_pro
+    limit: 64
+    batch_size: auto
+    max_batch_size: 8
+    max_length: 8192
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: true
+    enable_thinking: false
+    log_samples: true
