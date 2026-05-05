@@ -6,9 +6,12 @@ community baseline context, collected results, and artifact locations.
 ## Current Position
 
 We evaluate `google/gemma-4-E4B-it` as an instruction-tuned model, not as a
-base LM. All `-it` quality rows should use the model chat template with
-`enable_thinking=false`. Raw prompt PPL is not comparable to chat-formatted
-bench rows and should only be used when the protocol is explicitly documented.
+base LM. All `-it` quality rows should use the model chat template. Thinking
+mode is task-dependent: instruction-following checks such as IFEval should use
+`enable_thinking=false`, while reasoning-style checks such as Minerva MATH-500
+can use `enable_thinking=true`. Raw prompt PPL is not comparable to
+chat-formatted bench rows and should only be used when the protocol is
+explicitly documented.
 
 Current quality ordering from collected rows:
 
@@ -29,7 +32,7 @@ runtime path, and prompt formatting for every row.
 - Runtime baseline container: `main-4-17` / `container-6o4xg35mre6guuy1`
 - GGUF repo/revision: `unsloth/gemma-4-E4B-it-GGUF` at `653803f092503c04a65164346f3208a36e707693`
 - Chat formatting: `apply_chat_template=true` for `lm_eval`; dataset-level `format: chat_template` for PPL/KL
-- Thinking: `enable_thinking=false` unless the experiment is explicitly about thinking behavior
+- Thinking: `enable_thinking=false` for instruction-following rows; `enable_thinking=true` for reasoning rows when documented in the config
 - GGUF-as-HF conversion: dequantize GGUF tensors to BF16 torch checkpoint, then run the same HF forward path as native checkpoints
 - PLE policy: do not quantize or prune PLE-like modules; current protected patterns are `*per_layer*`, `*layer_embed*`, and `*embedding_per_layer*`
 
@@ -130,6 +133,46 @@ Artifacts:
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_lm_eval_full_0shot`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_lm_eval_full_0shot`
 
+## Instruction And Reasoning Limit32 Results
+
+Protocol:
+
+- Shared model path: HF Gemma4 forward, including GGUF-as-HF converted checkpoints
+- Limit: 32 examples per task
+- `add_bos_token: true`
+- `apply_chat_template: true`
+- `fewshot_as_multiturn: false`
+- `log_samples: true`
+- IFEval step: `tasks=[ifeval]`, `enable_thinking=false`
+- Reasoning step: `tasks=[minerva_math500, leaderboard_mmlu_pro]`, `enable_thinking=true`
+- MATH-500 task: `minerva_math500`, task-default few-shot/COT and `math_verify`
+- MMLU-Pro task: `leaderboard_mmlu_pro`, task-default 5-shot multiple choice
+
+| Model | Task ID | IFEval prompt strict | IFEval inst strict | MATH exact | MATH verify | MMLU-Pro acc |
+|---|---:|---:|---:|---:|---:|---:|
+| Native BF16 HF | `task-e4jbgwabq8i30gtf` | 0.1250 | 0.2500 | 0.4688 | 0.5312 | 0.3125 |
+| `UD-Q4_K_XL` GGUF-as-HF | `task-e45t64myo55nj0bw` | 0.1250 | 0.2500 | 0.4062 | 0.4375 | 0.3125 |
+| `Q4_K_M` GGUF-as-HF | `task-60j75hz24b3t4jno` | 0.1250 | 0.2500 | 0.4062 | 0.4375 | 0.3438 |
+
+Readout:
+
+- IFEval is unchanged across these three rows, but absolute scores are low and
+  samples include repeated `---` responses that trigger language-detection
+  warnings. Treat this as a comparable smoke metric, not a polished IFEval
+  protocol.
+- On Minerva MATH-500, both GGUF rows lose 3/32 examples by `math_verify`
+  relative to BF16: `0.5312 -> 0.4375`, or `-0.0937` absolute.
+- MMLU-Pro is noisy at `limit=32`: `UD-Q4_K_XL` matches BF16 and `Q4_K_M` is
+  one example higher. Do not over-read the sign until `limit=100` or full.
+- This is the first equalized instruction/reasoning slice that can be used to
+  compare GGUF conversion degradation under the same HF runtime.
+
+Artifacts:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_instruction_reasoning_lm_eval_limit32`
+- `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32`
+- `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32`
+
 ## PPL/KL Results
 
 PPL protocol:
@@ -179,6 +222,9 @@ Collected-result configs:
 - `configs/gemma4_e4b/it_bf16_ppl_kl_chat.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ppl_kl_chat.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_ppl_kl_chat.yaml`
+- `configs/gemma4_e4b/it_bf16_instruction_reasoning_lm_eval_limit32.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32.yaml`
 
 Smoke and next-run configs:
 
@@ -206,7 +252,8 @@ GGUF runner scripts:
 
 - Always include chat-template settings for `-it` rows.
 - Always include external revision for GGUF rows.
-- Keep `enable_thinking=false` unless the experiment is explicitly about thinking.
+- Split thinking by task: IFEval with `enable_thinking=false`; reasoning rows
+  with `enable_thinking=true` only when documented in the config.
 - Treat PPL on `-it` as diagnostic unless the prompt template and protocol are documented.
 - Use KL on held-out data separate from quantization/pruning calibration.
 - Do not report GGUF Q4 and native QLIP W4 as the same quantization baseline.
