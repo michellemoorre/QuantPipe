@@ -1,0 +1,54 @@
+run:
+  name: gemma4_e4b_it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_gguf_q4_k_m_hf
+  - step: eval
+    name: eval_ifeval
+    use: lm_eval_ifeval
+  - step: eval
+    name: eval_reasoning
+    use: lm_eval_reasoning
+
+load:
+  gemma4_e4b_it_gguf_q4_k_m_hf:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-Q4_K_M.bfloat16.pt
+      key: state_dict
+      strict: false
+
+eval:
+  lm_eval_ifeval:
+    method: lm_eval
+    tasks:
+      - ifeval
+    limit: 32
+    batch_size: auto
+    max_batch_size: 8
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: false
+    enable_thinking: false
+    log_samples: true
+
+  lm_eval_reasoning:
+    method: lm_eval
+    tasks:
+      - minerva_math500
+      - leaderboard_mmlu_pro
+    limit: 32
+    batch_size: auto
+    max_batch_size: 8
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: false
+    enable_thinking: true
+    log_samples: true
