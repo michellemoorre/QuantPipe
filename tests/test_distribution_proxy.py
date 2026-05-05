@@ -32,7 +32,7 @@ class RenderingTokenizer:
         assert tokenize is True
         assert add_generation_prompt is True
         assert messages[-1]["role"] == "user"
-        return [11, 12, 13]
+        return {"input_ids": [11, 12, 13]}
 
 
 def _artifacts(tmp_path: Path) -> StepArtifacts:

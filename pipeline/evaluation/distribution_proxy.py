@@ -238,6 +238,8 @@ def _resolve_record_input_ids(
         tokenize=True,
         add_generation_prompt=True,
     )
+    if isinstance(rendered, dict):
+        rendered = rendered.get("input_ids")
     if hasattr(rendered, "tolist"):
         rendered = rendered.tolist()
     if rendered and isinstance(rendered[0], list):

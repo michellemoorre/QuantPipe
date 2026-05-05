@@ -239,6 +239,8 @@ def _with_token_ids(records: list[dict[str, Any]], tokenizer: Any) -> list[dict[
             tokenize=True,
             add_generation_prompt=True,
         )
+        if isinstance(input_ids, dict):
+            input_ids = input_ids.get("input_ids")
         if hasattr(input_ids, "tolist"):
             input_ids = input_ids.tolist()
         if input_ids and isinstance(input_ids[0], list):
