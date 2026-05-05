@@ -44,6 +44,7 @@ def run_lm_eval_harness(
     limit = config.get("limit")
     batch_size = config.get("batch_size", 1)
     max_batch_size = config.get("max_batch_size")
+    max_length = config.get("max_length")
     add_bos_token = bool(config.get("add_bos_token", True))
     apply_chat_template = config.get("apply_chat_template")
     fewshot_as_multiturn = config.get("fewshot_as_multiturn")
@@ -61,6 +62,8 @@ def run_lm_eval_harness(
         f"{f' (max={max_batch_size})' if max_batch_size is not None else ''}"
         f"  |  add_bos: {add_bos_token}"
     )
+    if max_length is not None:
+        log.info(f"max_len:  {int(max_length)}")
     if apply_chat_template is not None:
         log.info(f"chat_template: {bool(apply_chat_template)}")
     if enable_thinking is not None:
@@ -77,6 +80,8 @@ def run_lm_eval_harness(
     )
     if max_batch_size is not None:
         lm_kwargs["max_batch_size"] = int(max_batch_size)
+    if max_length is not None:
+        lm_kwargs["max_length"] = int(max_length)
     _add_hflm_kwarg_if_requested(
         HFLM,
         lm_kwargs,
