@@ -355,12 +355,13 @@ def compute_position_metrics(
     top_p = top_logp.exp()
     top_logq = candidate_logq.gather(-1, top_indices)
     top_q = top_logq.exp()
-    p_tail = torch.clamp(1.0 - top_p.sum(dim=-1), min=EPS)
-    q_tail = torch.clamp(1.0 - top_q.sum(dim=-1), min=EPS)
-    kl = (top_p * (top_logp - top_logq)).sum(dim=-1) + p_tail * (
-        torch.log(p_tail) - torch.log(q_tail)
-    )
-    ear = torch.minimum(top_p, top_q).sum(dim=-1) + torch.minimum(p_tail, q_tail)
+    kl = (top_p * (top_logp - top_logq)).sum(dim=-1)
+    ear = torch.minimum(top_p, top_q).sum(dim=-1)
+    if k < vocab_size:
+        p_tail = torch.clamp(1.0 - top_p.sum(dim=-1), min=EPS)
+        q_tail = torch.clamp(1.0 - top_q.sum(dim=-1), min=EPS)
+        kl = kl + p_tail * (torch.log(p_tail) - torch.log(q_tail))
+        ear = ear + torch.minimum(p_tail, q_tail)
 
     teacher_top = torch.topk(teacher_logits, k=min(2, vocab_size), dim=-1)
     teacher_top1 = teacher_top.indices[:, 0]
