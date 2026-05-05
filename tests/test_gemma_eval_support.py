@@ -11,6 +11,7 @@ from pipeline.evaluation.lm_eval_harness import (
     _add_evaluator_kwarg_if_requested,
     _add_hflm_kwarg_if_requested,
     _forced_chat_template_thinking,
+    _resolve_fewshot_as_multiturn,
 )
 from pipeline.selectors import (
     filter_named_modules,
@@ -175,6 +176,18 @@ def test_lm_eval_evaluator_chat_template_kwarg_is_forwarded_when_supported() -> 
     )
 
     assert kwargs["apply_chat_template"] is True
+
+
+def test_lm_eval_chat_template_forces_fewshot_as_multiturn() -> None:
+    assert _resolve_fewshot_as_multiturn(True, None) is True
+    assert _resolve_fewshot_as_multiturn(True, False) is True
+    assert _resolve_fewshot_as_multiturn(True, True) is True
+
+
+def test_lm_eval_without_chat_template_preserves_fewshot_as_multiturn() -> None:
+    assert _resolve_fewshot_as_multiturn(False, None) is None
+    assert _resolve_fewshot_as_multiturn(False, False) is False
+    assert _resolve_fewshot_as_multiturn(False, True) is True
 
 
 def test_forced_chat_template_thinking_overrides_template_kwarg() -> None:

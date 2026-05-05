@@ -30,6 +30,6 @@ eval:
     max_batch_size: 8
     add_bos_token: true
     apply_chat_template: true
-    fewshot_as_multiturn: false
+    fewshot_as_multiturn: true
     enable_thinking: true
     log_samples: true

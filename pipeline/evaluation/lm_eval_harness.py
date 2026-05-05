@@ -50,6 +50,10 @@ def run_lm_eval_harness(
     add_bos_token = bool(config.get("add_bos_token", True))
     apply_chat_template = config.get("apply_chat_template")
     fewshot_as_multiturn = config.get("fewshot_as_multiturn")
+    effective_fewshot_as_multiturn = _resolve_fewshot_as_multiturn(
+        apply_chat_template,
+        fewshot_as_multiturn,
+    )
     system_instruction = config.get("system_instruction")
     enable_thinking = config.get("enable_thinking")
     chat_template_args = config.get("chat_template_args")
@@ -68,6 +72,10 @@ def run_lm_eval_harness(
         log.info(f"max_len:  {int(max_length)}")
     if apply_chat_template is not None:
         log.info(f"chat_template: {bool(apply_chat_template)}")
+    if effective_fewshot_as_multiturn is not None:
+        log.info(f"fewshot_as_multiturn: {effective_fewshot_as_multiturn}")
+        if bool(apply_chat_template) and fewshot_as_multiturn is False:
+            log.info("fewshot_as_multiturn forced on for chat-template eval")
     if enable_thinking is not None:
         log.info(f"enable_thinking: {bool(enable_thinking)}")
     if log_samples:
@@ -115,7 +123,7 @@ def run_lm_eval_harness(
         evaluator.simple_evaluate,
         simple_evaluate_kwargs,
         "fewshot_as_multiturn",
-        bool(fewshot_as_multiturn) if fewshot_as_multiturn is not None else None,
+        effective_fewshot_as_multiturn,
     )
     _add_evaluator_kwarg_if_requested(
         evaluator.simple_evaluate,
@@ -163,6 +171,17 @@ def _add_hflm_kwarg_if_requested(
         f"Installed lm-evaluation-harness HFLM does not support {key!r}. "
         "Update lm-evaluation-harness or remove the option from the eval config."
     )
+
+
+def _resolve_fewshot_as_multiturn(
+    apply_chat_template: Any,
+    fewshot_as_multiturn: Any,
+) -> bool | None:
+    if bool(apply_chat_template):
+        return True
+    if fewshot_as_multiturn is None:
+        return None
+    return bool(fewshot_as_multiturn)
 
 
 def _supports_hflm_kwarg(hflm_cls: Any, key: str) -> bool:
