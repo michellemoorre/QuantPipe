@@ -28,6 +28,6 @@ eval:
     max_length: 8192
     add_bos_token: true
     apply_chat_template: true
-    fewshot_as_multiturn: false
+    fewshot_as_multiturn: true
     enable_thinking: false
     log_samples: true
