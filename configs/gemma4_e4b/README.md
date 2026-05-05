@@ -10,6 +10,7 @@ Current assumptions:
 - For Gemma-style hybrid/local attention, use `sliding_window` perplexity rather than the older blockwise Llama-style configs.
 - PLE-like modules must be excluded from quantization and sparsity. Gemma configs use `*per_layer*`-style wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model. Avoid broad `*ple*`: it also matches unrelated names like `subsample`.
 - Native HF/QLIP W4 and Unsloth GGUF quants are separate baselines. Do not report them as the same quantizer.
+- Distribution proxy configs use fixed prompt sets in `/workspace/misc/gemma4_dist_proxy`. Run them through `scripts/run_gemma4_dist_proxy.sh`; it builds the prompt files once and then reuses them.
 
 Open item:
 - After `it_bf16_inspect_modules.yaml`, keep the PLE wildcard patterns precise enough that they do not match unrelated audio/tower modules.
@@ -35,6 +36,13 @@ Run through TheStage, for example:
 
 ```bash
 thestage project run -cid <container_id> -t "Gemma 4 E4B IT bf16 smoke" "bash scripts/run_thestage_pipeline.sh configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml --force"
+```
+
+Distribution proxy example:
+
+```bash
+thestage project run -cid <container_id> -t "Gemma 4 E4B IT BF16 dist proxy fast" \
+  "bash scripts/run_gemma4_dist_proxy.sh configs/gemma4_e4b/it_bf16_dist_proxy_fast.yaml --force"
 ```
 
 GGUF runtime baseline example:

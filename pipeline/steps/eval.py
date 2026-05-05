@@ -17,6 +17,7 @@ from pipeline.evaluation.perplexity import (
     finalize_perplexity,
     resolve_perplexity_protocol,
 )
+from pipeline.evaluation.distribution_proxy import run_distribution_proxy_eval
 from pipeline.evaluation.kl_divergence import run_kl_divergence_eval
 import pipeline.logging as log
 
@@ -34,6 +35,17 @@ def eval_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifa
         return
     if method == "kl_divergence":
         _kl_divergence_step(
+            context,
+            config,
+            artifacts,
+            model=model,
+            tokenizer=tokenizer,
+            processor=context.state.get("processor"),
+            device=device,
+        )
+        return
+    if method == "distribution_proxy":
+        _distribution_proxy_step(
             context,
             config,
             artifacts,
@@ -210,6 +222,48 @@ def _kl_divergence_step(
             "teacher": results["teacher"],
             "data": dict(config["data"]),
             "results": results["results"],
+        },
+    )
+    artifacts.metrics.update(results["metrics"])
+
+
+def _distribution_proxy_step(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    device: str,
+) -> None:
+    results = run_distribution_proxy_eval(
+        candidate_model=model,
+        tokenizer=tokenizer,
+        processor=processor,
+        config=config,
+        device=device,
+        seed=context.seed,
+    )
+
+    per_prompt_path = artifacts.step_dir / "per_prompt_summary.jsonl"
+    with per_prompt_path.open("w", encoding="utf-8") as handle:
+        import json
+
+        for item in results["per_prompt"]:
+            handle.write(json.dumps(item, sort_keys=True) + "\n")
+    context.write_json(artifacts.step_dir / "data_snapshot.json", results["data_snapshot"])
+    context.write_json(artifacts.step_dir / "dist_proxy_results.json", results["results"])
+    context.write_json(artifacts.step_dir / "dist_proxy_by_slice.json", results["results"]["by_slice"])
+    context.write_json(
+        artifacts.step_dir / "meta.json",
+        {
+            "step_kind": "eval",
+            "method": "distribution_proxy",
+            "teacher": results["teacher"],
+            "data": dict(config["data"]),
+            "results": results["results"]["overall"],
+            "per_prompt_summary": str(per_prompt_path),
         },
     )
     artifacts.metrics.update(results["metrics"])

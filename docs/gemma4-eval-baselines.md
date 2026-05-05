@@ -76,6 +76,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 |---|---|---|
 | Native BF16 HF `lm_eval` | Collected | Full-precision downstream task reference. |
 | Native BF16 HF PPL/KL | Collected | PPL is chat-template WikiText2 diagnostic; KL is BF16-vs-BF16 sanity. |
+| Distribution proxy | Configured | Fixed prompt-set BF16-vs-candidate proxy for fast quant/prune sweeps. |
 | GGUF `UD-Q4_K_XL` as HF checkpoint | Collected | Converted from GGUF to BF16 torch state dict, evaluated through HF. |
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
@@ -304,6 +305,12 @@ Collected-result configs:
 - `configs/gemma4_e4b/it_bf16_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
+- `configs/gemma4_e4b/it_bf16_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_dist_proxy_main.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_main.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_main.yaml`
 
 Smoke and next-run configs:
 

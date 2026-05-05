@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from pipeline.context import RunContext, StepArtifacts
+from pipeline.evaluation.distribution_proxy import (
+    _longest_common_prefix,
+    compute_position_metrics,
+    load_distribution_prompt_records,
+)
+from pipeline.steps.eval import eval_step
+
+
+class TinyProxyLM(torch.nn.Module):
+    def forward(self, input_ids, attention_mask=None, use_cache=None):
+        del attention_mask, use_cache
+        vocab = 5
+        logits = torch.nn.functional.one_hot(input_ids % vocab, num_classes=vocab).to(torch.float32)
+        return SimpleNamespace(logits=logits)
+
+
+class RenderingTokenizer:
+    eos_token_id = 2
+    unk_token_id = 0
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True):
+        assert tokenize is True
+        assert add_generation_prompt is True
+        assert messages[-1]["role"] == "user"
+        return [11, 12, 13]
+
+
+def _artifacts(tmp_path: Path) -> StepArtifacts:
+    step_dir = tmp_path / "run" / "steps" / "eval"
+    step_dir.mkdir(parents=True, exist_ok=True)
+    return StepArtifacts(step_name="eval", step_dir=step_dir)
+
+
+def _context(tmp_path: Path) -> RunContext:
+    return RunContext(
+        run_name="dist-proxy-test",
+        seed=7,
+        root_dir=tmp_path / "run",
+        state={
+            "model": TinyProxyLM(),
+            "tokenizer": RenderingTokenizer(),
+            "device": "cpu",
+            "objects": {},
+        },
+    )
+
+
+def test_topk_tail_kl_and_ear_match_full_vocab_when_topk_covers_vocab() -> None:
+    teacher_logits = torch.tensor([[3.0, 1.0, -1.0], [0.5, 0.0, -0.5]])
+    candidate_logits = torch.tensor([[2.5, 1.2, -0.7], [0.1, 0.3, -0.4]])
+    targets = torch.tensor([0, 1])
+
+    metrics = compute_position_metrics(
+        teacher_logits=teacher_logits,
+        candidate_logits=candidate_logits,
+        targets=targets,
+        top_k=3,
+    )
+
+    teacher_probs = teacher_logits.softmax(dim=-1)
+    candidate_probs = candidate_logits.softmax(dim=-1)
+    exact_kl = (
+        teacher_probs
+        * (teacher_logits.log_softmax(dim=-1) - candidate_logits.log_softmax(dim=-1))
+    ).sum(dim=-1)
+    exact_ear = torch.minimum(teacher_probs, candidate_probs).sum(dim=-1)
+
+    assert metrics["kl"] == pytest.approx(exact_kl.tolist())
+    assert metrics["ear"] == pytest.approx(exact_ear.tolist())
+
+
+def test_top1_rank_and_lcp_metrics_are_computed() -> None:
+    teacher_logits = torch.tensor([[4.0, 3.0, 0.0], [0.0, 2.0, 1.0]])
+    candidate_logits = torch.tensor([[3.0, 4.0, 0.0], [0.0, 1.0, 2.0]])
+    targets = torch.tensor([0, 1])
+
+    metrics = compute_position_metrics(
+        teacher_logits=teacher_logits,
+        candidate_logits=candidate_logits,
+        targets=targets,
+        top_k=2,
+    )
+
+    assert metrics["top1_agree"] == [0.0, 0.0]
+    assert metrics["q_rank_of_bf16_top1"] == [2.0, 2.0]
+    assert _longest_common_prefix([1, 2, 3], [1, 2, 4]) == 2
+
+
+def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "stored", "slice": "synthetic", "input_ids": [1, 2, 3]}),
+                json.dumps({"id": "rendered", "slice": "general", "prompt": "hello"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    records, snapshot = load_distribution_prompt_records(
+        data_cfg={"prompt_file": str(prompt_file)},
+        tokenizer=RenderingTokenizer(),
+        processor=None,
+        seed=7,
+    )
+
+    assert [record["input_ids"] for record in records] == [[1, 2, 3], [11, 12, 13]]
+    assert snapshot["slice_counts"] == {"synthetic": 1, "general": 1}
+
+
+def test_distribution_proxy_eval_step_writes_artifacts(tmp_path: Path, monkeypatch) -> None:
+    def fake_distribution_proxy(*args, **kwargs):
+        del args, kwargs
+        return {
+            "teacher": {"hf_id": "teacher"},
+            "data_snapshot": {"prompt_file": "prompts.jsonl"},
+            "results": {
+                "overall": {"slice": "all", "n_prompts": 1, "kl_mean": 0.01},
+                "by_slice": {"synthetic": {"slice": "synthetic", "n_prompts": 1, "kl_mean": 0.01}},
+            },
+            "per_prompt": [{"id": "p0", "slice": "synthetic", "kl_mean": 0.01}],
+            "metrics": {"dist_proxy_kl_mean": 0.01},
+        }
+
+    monkeypatch.setattr("pipeline.steps.eval.run_distribution_proxy_eval", fake_distribution_proxy)
+    artifacts = _artifacts(tmp_path)
+    context = _context(tmp_path)
+
+    eval_step(
+        context,
+        {
+            "method": "distribution_proxy",
+            "teacher": {"hf_id": "teacher"},
+            "data": {"prompt_file": "prompts.jsonl"},
+        },
+        artifacts,
+    )
+
+    assert artifacts.metrics["dist_proxy_kl_mean"] == 0.01
+    assert (artifacts.step_dir / "dist_proxy_results.json").exists()
+    assert (artifacts.step_dir / "dist_proxy_by_slice.json").exists()
+    assert (artifacts.step_dir / "per_prompt_summary.jsonl").read_text(encoding="utf-8")

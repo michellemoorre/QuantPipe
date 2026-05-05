@@ -1,0 +1,683 @@
+from __future__ import annotations
+
+import json
+import os
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import pipeline.logging as log
+from pipeline.evaluation.perplexity import _model_supports_argument
+from pipeline.steps.load import (
+    _describe_model_loader_class,
+    _describe_token_source,
+    _load_hf_model,
+    _resolve_hf_tokens,
+    _resolve_model_loader_class,
+)
+
+
+DEFAULT_STOP_TOKENS = ("<end_of_turn>", "<turn|>", "<eos>")
+LCP_THRESHOLDS = (1, 4, 8, 16, 32, 64)
+MARGIN_THRESHOLDS = (0.5, 1.0, 2.0)
+EPS = 1e-30
+
+
+def run_distribution_proxy_eval(
+    *,
+    candidate_model: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    config: dict[str, Any],
+    device: str,
+    seed: int,
+) -> dict[str, Any]:
+    try:
+        import torch
+        import transformers
+        from huggingface_hub import get_token as hf_get_token
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "torch, transformers, and huggingface_hub are required for distribution_proxy eval."
+        ) from exc
+
+    teacher_cfg = dict(config["teacher"])
+    teacher_hf_id = teacher_cfg["hf_id"]
+    teacher_dtype_name = str(teacher_cfg.get("dtype", config.get("dtype", "bfloat16")))
+    teacher_device = str(teacher_cfg.get("device", device))
+    teacher_dtype = getattr(torch, teacher_dtype_name)
+    teacher_loader_cls = _resolve_model_loader_class(
+        transformers_module=transformers,
+        model_class_name=teacher_cfg.get("model_class"),
+        default_class=AutoModelForCausalLM,
+    )
+    tokens = _resolve_hf_tokens(teacher_cfg, env=os.environ, cached_token=hf_get_token())
+
+    log.info(f"teacher: {teacher_hf_id}  [{teacher_dtype_name} -> {teacher_device}]")
+    teacher_bundle, teacher_model, used_token = _load_hf_model(
+        hf_id=teacher_hf_id,
+        dtype=teacher_dtype,
+        tokens=tokens,
+        auto_tokenizer_cls=AutoTokenizer,
+        auto_processor_cls=getattr(transformers, "AutoProcessor", None),
+        processor_mode="none",
+        model_loader_cls=teacher_loader_cls,
+    )
+    del teacher_bundle
+    teacher_model.eval()
+    teacher_model.to(teacher_device)
+
+    data_cfg = dict(config["data"])
+    generation_cfg = dict(config.get("generation") or {})
+    metric_cfg = dict(config.get("metrics") or {})
+    top_k = int(metric_cfg.get("top_k") or config.get("top_k") or 64)
+    path_length = int(generation_cfg.get("path_length") or config.get("path_length") or 32)
+    if top_k <= 0:
+        raise ValueError("distribution_proxy top_k must be positive.")
+    if path_length <= 0:
+        raise ValueError("distribution_proxy path_length must be positive.")
+
+    prompt_records, data_snapshot = load_distribution_prompt_records(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=seed,
+    )
+    stop_token_ids = _resolve_stop_token_ids(tokenizer=tokenizer, generation_cfg=generation_cfg)
+
+    log.info(f"dist prompts: {len(prompt_records)} from {data_snapshot['prompt_file']}")
+    log.info(f"dist proxy:   top_k={top_k}  path_length={path_length}")
+
+    was_training = bool(candidate_model.training)
+    candidate_model.eval()
+    accumulators: dict[str, _ProxyAccumulator] = defaultdict(_ProxyAccumulator)
+    per_prompt: list[dict[str, Any]] = []
+
+    with torch.no_grad():
+        for record in log.progress(prompt_records, "dist proxy", total=len(prompt_records)):
+            prompt_result = _evaluate_prompt(
+                record=record,
+                teacher_model=teacher_model,
+                candidate_model=candidate_model,
+                teacher_device=teacher_device,
+                candidate_device=device,
+                top_k=top_k,
+                path_length=path_length,
+                stop_token_ids=stop_token_ids,
+            )
+            slice_name = str(record.get("slice") or "unknown")
+            accumulators["all"].add(prompt_result)
+            accumulators[slice_name].add(prompt_result)
+            per_prompt.append(prompt_result["summary"])
+
+    if was_training:
+        candidate_model.train()
+
+    by_slice = {
+        name: accumulator.finalize(slice_name=name)
+        for name, accumulator in sorted(accumulators.items())
+    }
+    overall = by_slice.pop("all")
+    results = {
+        "overall": overall,
+        "by_slice": by_slice,
+        "config": {
+            "top_k": top_k,
+            "path_length": path_length,
+            "stop_token_ids": sorted(stop_token_ids),
+        },
+    }
+    return {
+        "teacher": {
+            "hf_id": teacher_hf_id,
+            "model_class": _describe_model_loader_class(teacher_loader_cls),
+            "dtype": teacher_dtype_name,
+            "device": teacher_device,
+            "hf_token_source": _describe_token_source(used_token),
+        },
+        "data_snapshot": data_snapshot,
+        "results": results,
+        "per_prompt": per_prompt,
+        "metrics": _flatten_proxy_metrics(overall=overall, by_slice=by_slice),
+    }
+
+
+def load_distribution_prompt_records(
+    *,
+    data_cfg: dict[str, Any],
+    tokenizer: Any,
+    processor: Any | None,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    del seed
+    prompt_file = Path(str(data_cfg["prompt_file"])).expanduser()
+    if not prompt_file.is_absolute():
+        prompt_file = Path.cwd() / prompt_file
+    if not prompt_file.exists():
+        raise FileNotFoundError(f"Distribution proxy prompt_file does not exist: {prompt_file}")
+
+    limit = data_cfg.get("limit")
+    limit_int = int(limit) if limit is not None else None
+    records: list[dict[str, Any]] = []
+    with prompt_file.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            payload = json.loads(line)
+            if not isinstance(payload, dict):
+                raise ValueError(f"{prompt_file}:{line_number} is not a JSON object.")
+            record = dict(payload)
+            record["input_ids"] = _resolve_record_input_ids(
+                record=record,
+                tokenizer=tokenizer,
+                processor=processor,
+                line_number=line_number,
+            )
+            records.append(record)
+            if limit_int is not None and len(records) >= limit_int:
+                break
+
+    if not records:
+        raise ValueError(f"Distribution proxy prompt_file has no records: {prompt_file}")
+
+    meta_file = data_cfg.get("meta_file")
+    meta: dict[str, Any] = {}
+    if meta_file is not None:
+        meta_path = Path(str(meta_file)).expanduser()
+        if not meta_path.is_absolute():
+            meta_path = Path.cwd() / meta_path
+        if meta_path.exists():
+            with meta_path.open("r", encoding="utf-8") as handle:
+                meta = json.load(handle)
+        else:
+            raise FileNotFoundError(f"Distribution proxy meta_file does not exist: {meta_path}")
+
+    slice_counts: dict[str, int] = {}
+    for record in records:
+        slice_name = str(record.get("slice") or "unknown")
+        slice_counts[slice_name] = slice_counts.get(slice_name, 0) + 1
+
+    snapshot = {
+        "prompt_file": str(prompt_file),
+        "meta_file": str(meta_file) if meta_file is not None else None,
+        "n_prompts": len(records),
+        "slice_counts": slice_counts,
+        "meta": meta,
+    }
+    return records, snapshot
+
+
+def _resolve_record_input_ids(
+    *,
+    record: dict[str, Any],
+    tokenizer: Any,
+    processor: Any | None,
+    line_number: int,
+) -> list[int]:
+    input_ids = record.get("input_ids")
+    if input_ids is not None:
+        if not isinstance(input_ids, list) or not all(isinstance(item, int) for item in input_ids):
+            raise ValueError(f"Prompt record {line_number} input_ids must be a list[int].")
+        if len(input_ids) < 1:
+            raise ValueError(f"Prompt record {line_number} input_ids must not be empty.")
+        return list(input_ids)
+
+    messages = record.get("messages")
+    if messages is None:
+        prompt = record.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError(
+                f"Prompt record {line_number} must include input_ids or prompt/messages."
+            )
+        messages = [{"role": "user", "content": prompt}]
+    template_owner = processor if processor is not None and hasattr(processor, "apply_chat_template") else tokenizer
+    rendered = template_owner.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+    )
+    if hasattr(rendered, "tolist"):
+        rendered = rendered.tolist()
+    if rendered and isinstance(rendered[0], list):
+        if len(rendered) != 1:
+            raise ValueError(f"Prompt record {line_number} rendered to multiple sequences.")
+        rendered = rendered[0]
+    if not isinstance(rendered, list) or not all(isinstance(item, int) for item in rendered):
+        raise ValueError(f"Prompt record {line_number} rendered input_ids are not list[int].")
+    return rendered
+
+
+def _evaluate_prompt(
+    *,
+    record: dict[str, Any],
+    teacher_model: Any,
+    candidate_model: Any,
+    teacher_device: str,
+    candidate_device: str,
+    top_k: int,
+    path_length: int,
+    stop_token_ids: set[int],
+) -> dict[str, Any]:
+    import torch
+
+    prompt_ids = torch.tensor([record["input_ids"]], dtype=torch.long)
+    teacher_prompt = prompt_ids.to(teacher_device)
+    candidate_prompt = prompt_ids.to(candidate_device)
+    bf16_tokens = _greedy_tokens(
+        model=teacher_model,
+        input_ids=teacher_prompt,
+        max_new_tokens=path_length,
+        stop_token_ids=stop_token_ids,
+        device=teacher_device,
+    )
+    candidate_tokens = _greedy_tokens(
+        model=candidate_model,
+        input_ids=candidate_prompt,
+        max_new_tokens=path_length,
+        stop_token_ids=stop_token_ids,
+        device=candidate_device,
+    )
+    if not bf16_tokens:
+        raise RuntimeError(f"Prompt {record.get('id')} produced an empty BF16 greedy path.")
+
+    teacher_context = _append_tokens(teacher_prompt, bf16_tokens, device=teacher_device)
+    candidate_context = _append_tokens(candidate_prompt, bf16_tokens, device=candidate_device)
+    teacher_logits = _forward_logits(
+        model=teacher_model,
+        input_ids=teacher_context,
+        device=teacher_device,
+    ).to(candidate_device, dtype=torch.float32)
+    candidate_logits = _forward_logits(
+        model=candidate_model,
+        input_ids=candidate_context,
+        device=candidate_device,
+    ).to(torch.float32)
+    if teacher_logits.shape != candidate_logits.shape:
+        raise RuntimeError(
+            "Teacher and candidate logits have different shapes: "
+            f"teacher={tuple(teacher_logits.shape)}, candidate={tuple(candidate_logits.shape)}"
+        )
+
+    prompt_len = int(prompt_ids.shape[1])
+    start = prompt_len - 1
+    end = start + len(bf16_tokens)
+    teacher_path_logits = teacher_logits[0, start:end, :]
+    candidate_path_logits = candidate_logits[0, start:end, :]
+    targets = torch.tensor(bf16_tokens, dtype=torch.long, device=candidate_device)
+    position_stats = compute_position_metrics(
+        teacher_logits=teacher_path_logits,
+        candidate_logits=candidate_path_logits,
+        targets=targets,
+        top_k=top_k,
+    )
+    weights = [_position_weight(index) for index in range(len(bf16_tokens))]
+    lcp = _longest_common_prefix(bf16_tokens, candidate_tokens)
+    summary = _prompt_summary(
+        record=record,
+        position_stats=position_stats,
+        lcp=lcp,
+        path_length=len(bf16_tokens),
+        candidate_path_length=len(candidate_tokens),
+    )
+    return {
+        "slice": str(record.get("slice") or "unknown"),
+        "weights": weights,
+        "position_stats": position_stats,
+        "lcp": lcp,
+        "summary": summary,
+    }
+
+
+def compute_position_metrics(
+    *,
+    teacher_logits: Any,
+    candidate_logits: Any,
+    targets: Any,
+    top_k: int,
+) -> dict[str, list[float]]:
+    import torch
+    import torch.nn.functional as F
+
+    if teacher_logits.ndim != 2 or candidate_logits.ndim != 2:
+        raise ValueError("compute_position_metrics expects [positions, vocab] logits.")
+    if teacher_logits.shape != candidate_logits.shape:
+        raise ValueError("teacher_logits and candidate_logits shapes must match.")
+    if targets.shape[0] != teacher_logits.shape[0]:
+        raise ValueError("targets length must match number of positions.")
+
+    vocab_size = int(teacher_logits.shape[-1])
+    k = min(int(top_k), vocab_size)
+    teacher_logp = F.log_softmax(teacher_logits, dim=-1)
+    candidate_logq = F.log_softmax(candidate_logits, dim=-1)
+    top_logp, top_indices = torch.topk(teacher_logp, k=k, dim=-1)
+    top_p = top_logp.exp()
+    top_logq = candidate_logq.gather(-1, top_indices)
+    top_q = top_logq.exp()
+    p_tail = torch.clamp(1.0 - top_p.sum(dim=-1), min=EPS)
+    q_tail = torch.clamp(1.0 - top_q.sum(dim=-1), min=EPS)
+    kl = (top_p * (top_logp - top_logq)).sum(dim=-1) + p_tail * (
+        torch.log(p_tail) - torch.log(q_tail)
+    )
+    ear = torch.minimum(top_p, top_q).sum(dim=-1) + torch.minimum(p_tail, q_tail)
+
+    teacher_top = torch.topk(teacher_logits, k=min(2, vocab_size), dim=-1)
+    teacher_top1 = teacher_top.indices[:, 0]
+    if vocab_size > 1:
+        margin = teacher_top.values[:, 0] - teacher_top.values[:, 1]
+    else:
+        margin = torch.zeros_like(teacher_top.values[:, 0])
+    candidate_top1 = candidate_logits.argmax(dim=-1)
+    top1_agree = teacher_top1.eq(candidate_top1).to(torch.float32)
+    teacher_top1_logp = teacher_logp.gather(-1, teacher_top1[:, None]).squeeze(-1)
+    candidate_teacher_top1_logq = candidate_logq.gather(-1, teacher_top1[:, None]).squeeze(-1)
+    top1_logprob_drop = teacher_top1_logp - candidate_teacher_top1_logq
+    q_rank_bf16_top1 = _candidate_rank(candidate_logits, teacher_top1).to(torch.float32)
+
+    target_logp = teacher_logp.gather(-1, targets[:, None]).squeeze(-1)
+    target_logq = candidate_logq.gather(-1, targets[:, None]).squeeze(-1)
+    target_rank = _candidate_rank(candidate_logits, targets).to(torch.float32)
+
+    return {
+        "kl": _tensor_to_float_list(kl),
+        "ear": _tensor_to_float_list(ear),
+        "top1_agree": _tensor_to_float_list(top1_agree),
+        "margin": _tensor_to_float_list(margin),
+        "q_rank_of_bf16_top1": _tensor_to_float_list(q_rank_bf16_top1),
+        "logprob_drop_bf16_top1": _tensor_to_float_list(top1_logprob_drop),
+        "bf16_path_nll_gap": _tensor_to_float_list(target_logp - target_logq),
+        "bf16_path_token_rank": _tensor_to_float_list(target_rank),
+    }
+
+
+def _candidate_rank(candidate_logits: Any, token_ids: Any) -> Any:
+    target_logits = candidate_logits.gather(-1, token_ids[:, None])
+    return candidate_logits.gt(target_logits).sum(dim=-1) + 1
+
+
+def _greedy_tokens(
+    *,
+    model: Any,
+    input_ids: Any,
+    max_new_tokens: int,
+    stop_token_ids: set[int],
+    device: str,
+) -> list[int]:
+    import torch
+
+    current = input_ids
+    tokens: list[int] = []
+    for _ in range(max_new_tokens):
+        logits = _forward_logits(model=model, input_ids=current, device=device)
+        next_token = int(torch.argmax(logits[0, -1, :]).item())
+        tokens.append(next_token)
+        current = _append_tokens(current, [next_token], device=device)
+        if next_token in stop_token_ids:
+            break
+    return tokens
+
+
+def _forward_logits(*, model: Any, input_ids: Any, device: str) -> Any:
+    attention_mask = input_ids.new_ones(input_ids.shape)
+    forward_kwargs = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+    }
+    if _model_supports_argument(model, "use_cache"):
+        forward_kwargs["use_cache"] = False
+    outputs = model(**forward_kwargs)
+    logits = getattr(outputs, "logits", None)
+    if logits is None:
+        raise RuntimeError("Model output did not include logits.")
+    return logits.to(device)
+
+
+def _append_tokens(input_ids: Any, tokens: list[int], device: str) -> Any:
+    import torch
+
+    if not tokens:
+        return input_ids
+    tail = torch.tensor([tokens], dtype=input_ids.dtype, device=device)
+    return torch.cat([input_ids, tail], dim=1)
+
+
+def _resolve_stop_token_ids(*, tokenizer: Any, generation_cfg: dict[str, Any]) -> set[int]:
+    stop_ids = {int(item) for item in generation_cfg.get("stop_token_ids") or []}
+    for token in generation_cfg.get("stop_tokens") or DEFAULT_STOP_TOKENS:
+        token_id = None
+        if hasattr(tokenizer, "convert_tokens_to_ids"):
+            token_id = tokenizer.convert_tokens_to_ids(token)
+        if token_id is None or token_id == getattr(tokenizer, "unk_token_id", None):
+            encoded = tokenizer.encode(token, add_special_tokens=False)
+            if len(encoded) == 1:
+                token_id = encoded[0]
+        if token_id is not None and token_id != getattr(tokenizer, "unk_token_id", None):
+            stop_ids.add(int(token_id))
+    eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_token_id is not None:
+        stop_ids.add(int(eos_token_id))
+    return stop_ids
+
+
+def _position_weight(index: int) -> float:
+    position = index + 1
+    if position <= 4:
+        return 4.0
+    if position <= 16:
+        return 2.0
+    return 1.0
+
+
+def _longest_common_prefix(left: list[int], right: list[int]) -> int:
+    count = 0
+    for left_token, right_token in zip(left, right):
+        if left_token != right_token:
+            break
+        count += 1
+    return count
+
+
+def _prompt_summary(
+    *,
+    record: dict[str, Any],
+    position_stats: dict[str, list[float]],
+    lcp: int,
+    path_length: int,
+    candidate_path_length: int,
+) -> dict[str, Any]:
+    return {
+        "id": record.get("id"),
+        "slice": record.get("slice", "unknown"),
+        "source": record.get("source"),
+        "source_id": record.get("source_id"),
+        "prompt_token_count": len(record["input_ids"]),
+        "path_length": path_length,
+        "candidate_path_length": candidate_path_length,
+        "lcp": lcp,
+        "kl_mean": _mean(position_stats["kl"]),
+        "ear_mean": _mean(position_stats["ear"]),
+        "top1_agree_mean": _mean(position_stats["top1_agree"]),
+        "bf16_path_nll_gap_mean": _mean(position_stats["bf16_path_nll_gap"]),
+    }
+
+
+class _ProxyAccumulator:
+    def __init__(self) -> None:
+        self.n_prompts = 0
+        self.n_positions = 0
+        self.weights: list[float] = []
+        self.path_values: dict[str, list[float]] = defaultdict(list)
+        self.frontier_values: dict[str, list[float]] = defaultdict(list)
+        self.lcp_values: list[int] = []
+
+    def add(self, prompt_result: dict[str, Any]) -> None:
+        self.n_prompts += 1
+        weights = list(prompt_result["weights"])
+        position_stats = prompt_result["position_stats"]
+        self.n_positions += len(weights)
+        self.weights.extend(weights)
+        for key, values in position_stats.items():
+            self.path_values[key].extend(values)
+            if values:
+                self.frontier_values[key].append(values[0])
+        self.lcp_values.append(int(prompt_result["lcp"]))
+
+    def finalize(self, *, slice_name: str) -> dict[str, Any]:
+        metrics: dict[str, Any] = {
+            "slice": slice_name,
+            "n_prompts": self.n_prompts,
+            "n_positions": self.n_positions,
+            "weighted_n_positions": float(sum(self.weights)),
+            "kl_mean": _weighted_mean(self.path_values["kl"], self.weights),
+            "kl_p95": _weighted_quantile(self.path_values["kl"], self.weights, 0.95),
+            "kl_frontier_mean": _mean(self.frontier_values["kl"]),
+            "kl_path_mean": _weighted_mean(self.path_values["kl"], self.weights),
+            "ear_mean": _weighted_mean(self.path_values["ear"], self.weights),
+            "ear_p05": _weighted_quantile(self.path_values["ear"], self.weights, 0.05),
+            "ear_frontier_mean": _mean(self.frontier_values["ear"]),
+            "ear_path_mean": _weighted_mean(self.path_values["ear"], self.weights),
+            "top1_agree": _weighted_mean(self.path_values["top1_agree"], self.weights),
+            "confident_flip_rate": _confident_flip_rate(
+                agree=self.path_values["top1_agree"],
+                margins=self.path_values["margin"],
+                weights=self.weights,
+                threshold=1.0,
+            ),
+            "q_rank_of_bf16_top1_mean": _weighted_mean(
+                self.path_values["q_rank_of_bf16_top1"],
+                self.weights,
+            ),
+            "q_rank_of_bf16_top1_p95": _weighted_quantile(
+                self.path_values["q_rank_of_bf16_top1"],
+                self.weights,
+                0.95,
+            ),
+            "logprob_drop_bf16_top1": _weighted_mean(
+                self.path_values["logprob_drop_bf16_top1"],
+                self.weights,
+            ),
+            "bf16_path_top1_agree": _weighted_mean(self.path_values["top1_agree"], self.weights),
+            "bf16_path_nll_gap": _weighted_mean(
+                self.path_values["bf16_path_nll_gap"],
+                self.weights,
+            ),
+            "bf16_path_token_rank_mean": _weighted_mean(
+                self.path_values["bf16_path_token_rank"],
+                self.weights,
+            ),
+            "bf16_path_token_rank_p95": _weighted_quantile(
+                self.path_values["bf16_path_token_rank"],
+                self.weights,
+                0.95,
+            ),
+            "lcp_mean": _mean(self.lcp_values),
+            "lcp_median": _median(self.lcp_values),
+        }
+        metrics["ear_drop"] = (
+            1.0 - metrics["ear_mean"] if metrics["ear_mean"] is not None else None
+        )
+        for threshold in MARGIN_THRESHOLDS:
+            key = str(threshold).replace(".", "_")
+            metrics[f"top1_agree_margin_gt_{key}"] = _margin_filtered_agree(
+                agree=self.path_values["top1_agree"],
+                margins=self.path_values["margin"],
+                weights=self.weights,
+                threshold=threshold,
+            )
+        for threshold in LCP_THRESHOLDS:
+            metrics[f"p_lcp_ge_{threshold}"] = _rate_at_least(self.lcp_values, threshold)
+        return metrics
+
+
+def _flatten_proxy_metrics(*, overall: dict[str, Any], by_slice: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    metrics: dict[str, Any] = {}
+    for key, value in overall.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            metrics[f"dist_proxy_{key}"] = value
+    for slice_name, slice_metrics in by_slice.items():
+        safe_slice = str(slice_name).replace("-", "_").replace("/", "_")
+        for key, value in slice_metrics.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                metrics[f"dist_proxy_{safe_slice}_{key}"] = value
+    return metrics
+
+
+def _tensor_to_float_list(tensor: Any) -> list[float]:
+    return [float(item) for item in tensor.detach().cpu().tolist()]
+
+
+def _mean(values: list[float] | list[int]) -> float | None:
+    if not values:
+        return None
+    return float(sum(values) / len(values))
+
+
+def _median(values: list[int]) -> float | None:
+    if not values:
+        return None
+    sorted_values = sorted(values)
+    mid = len(sorted_values) // 2
+    if len(sorted_values) % 2:
+        return float(sorted_values[mid])
+    return float((sorted_values[mid - 1] + sorted_values[mid]) / 2.0)
+
+
+def _weighted_mean(values: list[float], weights: list[float]) -> float | None:
+    if not values:
+        return None
+    total = sum(weights)
+    if total <= 0:
+        return None
+    return float(sum(value * weight for value, weight in zip(values, weights)) / total)
+
+
+def _weighted_quantile(values: list[float], weights: list[float], quantile: float) -> float | None:
+    if not values:
+        return None
+    pairs = sorted(zip(values, weights), key=lambda item: item[0])
+    threshold = quantile * sum(weights)
+    cumulative = 0.0
+    for value, weight in pairs:
+        cumulative += weight
+        if cumulative >= threshold:
+            return float(value)
+    return float(pairs[-1][0])
+
+
+def _margin_filtered_agree(
+    *,
+    agree: list[float],
+    margins: list[float],
+    weights: list[float],
+    threshold: float,
+) -> float | None:
+    values: list[float] = []
+    filtered_weights: list[float] = []
+    for value, margin, weight in zip(agree, margins, weights):
+        if margin > threshold:
+            values.append(value)
+            filtered_weights.append(weight)
+    return _weighted_mean(values, filtered_weights)
+
+
+def _confident_flip_rate(
+    *,
+    agree: list[float],
+    margins: list[float],
+    weights: list[float],
+    threshold: float,
+) -> float | None:
+    if not agree:
+        return None
+    values = [
+        1.0 if value < 0.5 and margin > threshold else 0.0
+        for value, margin in zip(agree, margins)
+    ]
+    return _weighted_mean(values, weights)
+
+
+def _rate_at_least(values: list[int], threshold: int) -> float | None:
+    if not values:
+        return None
+    return float(sum(1 for value in values if value >= threshold) / len(values))
