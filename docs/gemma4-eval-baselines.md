@@ -18,8 +18,8 @@ Current quality ordering from collected rows:
 | Candidate | Current read |
 |---|---|
 | Native BF16 HF | Full-precision reference. KL sanity is effectively zero against itself. |
-| `UD-Q4_K_XL` GGUF-as-HF | Best current quant baseline by KL; downstream tasks are close to BF16. |
-| `Q4_K_M` GGUF-as-HF | Slightly worse by KL; downstream task picture is mixed. |
+| `UD-Q4_K_XL` GGUF-as-HF | Best current quant baseline by KL; full IFEval/MMLU-Pro is closest to BF16 overall. |
+| `Q4_K_M` GGUF-as-HF | Slightly worse by KL; full MMLU-Pro is close, but full IFEval loses more than `UD-Q4_K_XL`. |
 
 Do not compare native QLIP W4 and Unsloth GGUF Q4 as if they are the same
 quantizer. Report model id, checkpoint source, quant file/config, revision,
@@ -206,6 +206,46 @@ Artifacts:
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32_fixed`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32_fixed`
 
+## Fixed IFEval And MMLU-Pro Full Results
+
+Protocol:
+
+- Shared model path: HF Gemma4 forward, including GGUF-as-HF converted checkpoints
+- Limit: none
+- Task set: `ifeval`, `leaderboard_mmlu_pro`
+- `add_bos_token: true`
+- `apply_chat_template: true`
+- `fewshot_as_multiturn: true`
+- `log_samples: false`
+- IFEval step: `enable_thinking=false`, `until=["<end_of_turn>", "<turn|>", "<eos>"]`, `max_gen_toks=768`
+- MMLU-Pro step: `enable_thinking=false`
+- MMLU-Pro task: `leaderboard_mmlu_pro`, task-default 5-shot multiple choice
+
+| Model | Task ID | IFEval prompt strict | IFEval inst strict | IFEval prompt loose | IFEval inst loose | MMLU-Pro acc | MMLU-Pro stderr |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Native BF16 HF | `task-5htzbxs0qbpl70bi` | 0.8207 | 0.8693 | 0.8429 | 0.8885 | 0.4396 | 0.0045 |
+| `UD-Q4_K_XL` GGUF-as-HF | `task-c9yinhi3zpcfgq0j` | 0.8189 | 0.8657 | 0.8466 | 0.8909 | 0.4312 | 0.0045 |
+| `Q4_K_M` GGUF-as-HF | `task-zq7a5krwb9xwadas` | 0.7911 | 0.8489 | 0.8133 | 0.8693 | 0.4300 | 0.0045 |
+
+Readout:
+
+- This is the current preferred no-limit chat-eval row for checkpoint
+  comparisons, until full MATH-500 is collected.
+- Full MMLU-Pro confirms that the `limit=32` rows were noisy: BF16 moves from
+  `0.5625` at `limit=32` to `0.4396` on the full task.
+- `UD-Q4_K_XL` is nearly tied with BF16 on IFEval strict metrics and loses
+  `0.0084` MMLU-Pro accuracy.
+- `Q4_K_M` is close to `UD-Q4_K_XL` on MMLU-Pro, but loses more on IFEval:
+  about `0.030` prompt strict and `0.020` instruction strict versus BF16.
+- The MMLU-Pro number here is the lm-eval multiple-choice protocol, not the
+  public generative CoT/extraction protocol reported on model cards.
+
+Artifacts:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_ifeval_mmlu_pro_lm_eval_full_fixed`
+- `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_ifeval_mmlu_pro_lm_eval_full_fixed`
+- `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_ifeval_mmlu_pro_lm_eval_full_fixed`
+
 ## PPL/KL Results
 
 PPL protocol:
@@ -258,6 +298,12 @@ Collected-result configs:
 - `configs/gemma4_e4b/it_bf16_instruction_reasoning_lm_eval_limit32.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32.yaml`
+- `configs/gemma4_e4b/it_bf16_instruction_reasoning_lm_eval_limit32_fixed.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_instruction_reasoning_lm_eval_limit32_fixed.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_instruction_reasoning_lm_eval_limit32_fixed.yaml`
+- `configs/gemma4_e4b/it_bf16_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
 
 Smoke and next-run configs:
 
