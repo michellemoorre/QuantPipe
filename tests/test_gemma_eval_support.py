@@ -7,7 +7,11 @@ import pytest
 import torch
 
 from pipeline.datasets import load_token_batches
-from pipeline.evaluation.lm_eval_harness import _add_hflm_kwarg_if_requested
+from pipeline.evaluation.lm_eval_harness import (
+    _add_evaluator_kwarg_if_requested,
+    _add_hflm_kwarg_if_requested,
+    _forced_chat_template_thinking,
+)
 from pipeline.selectors import (
     filter_named_modules,
     iter_named_linear_modules,
@@ -156,3 +160,37 @@ def test_lm_eval_enable_thinking_kwarg_is_forwarded_when_supported() -> None:
     )
 
     assert kwargs == {"enable_thinking": False}
+
+
+def test_lm_eval_evaluator_chat_template_kwarg_is_forwarded_when_supported() -> None:
+    def fake_simple_evaluate(model, apply_chat_template=False) -> None:
+        del model, apply_chat_template
+
+    kwargs = {"model": object()}
+    _add_evaluator_kwarg_if_requested(
+        fake_simple_evaluate,
+        kwargs,
+        "apply_chat_template",
+        True,
+    )
+
+    assert kwargs["apply_chat_template"] is True
+
+
+def test_forced_chat_template_thinking_overrides_template_kwarg() -> None:
+    class FakeTokenizer:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            del messages
+            self.calls.append(dict(kwargs))
+            return "rendered"
+
+    tokenizer = FakeTokenizer()
+    with _forced_chat_template_thinking(tokenizer, False):
+        assert tokenizer.apply_chat_template([], enable_thinking=True) == "rendered"
+
+    assert tokenizer.calls == [{"enable_thinking": False}]
+    assert tokenizer.apply_chat_template([], enable_thinking=True) == "rendered"
+    assert tokenizer.calls[-1] == {"enable_thinking": True}

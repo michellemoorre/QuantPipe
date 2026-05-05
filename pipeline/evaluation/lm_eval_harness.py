@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager
 import inspect
 from typing import Any
 
@@ -85,19 +87,6 @@ def run_lm_eval_harness(
     _add_hflm_kwarg_if_requested(
         HFLM,
         lm_kwargs,
-        "apply_chat_template",
-        bool(apply_chat_template) if apply_chat_template is not None else None,
-    )
-    _add_hflm_kwarg_if_requested(
-        HFLM,
-        lm_kwargs,
-        "fewshot_as_multiturn",
-        bool(fewshot_as_multiturn) if fewshot_as_multiturn is not None else None,
-    )
-    _add_hflm_kwarg_if_requested(HFLM, lm_kwargs, "system_instruction", system_instruction)
-    _add_hflm_kwarg_if_requested(
-        HFLM,
-        lm_kwargs,
         "enable_thinking",
         bool(enable_thinking) if enable_thinking is not None else None,
     )
@@ -105,7 +94,7 @@ def run_lm_eval_harness(
 
     lm = HFLM(**lm_kwargs)
 
-    results = evaluator.simple_evaluate(
+    simple_evaluate_kwargs: dict[str, Any] = dict(
         model=lm,
         tasks=tasks,
         num_fewshot=num_fewshot,
@@ -116,6 +105,27 @@ def run_lm_eval_harness(
         numpy_random_seed=seed,
         torch_random_seed=seed,
     )
+    _add_evaluator_kwarg_if_requested(
+        evaluator.simple_evaluate,
+        simple_evaluate_kwargs,
+        "apply_chat_template",
+        bool(apply_chat_template) if apply_chat_template is not None else None,
+    )
+    _add_evaluator_kwarg_if_requested(
+        evaluator.simple_evaluate,
+        simple_evaluate_kwargs,
+        "fewshot_as_multiturn",
+        bool(fewshot_as_multiturn) if fewshot_as_multiturn is not None else None,
+    )
+    _add_evaluator_kwarg_if_requested(
+        evaluator.simple_evaluate,
+        simple_evaluate_kwargs,
+        "system_instruction",
+        system_instruction,
+    )
+
+    with _forced_chat_template_thinking(lm.tokenizer, enable_thinking):
+        results = evaluator.simple_evaluate(**simple_evaluate_kwargs)
 
     task_results: dict[str, Any] = {}
     for task_name, task_metrics in results["results"].items():
@@ -160,7 +170,60 @@ def _supports_hflm_kwarg(hflm_cls: Any, key: str) -> bool:
         signature = inspect.signature(hflm_cls)
     except (TypeError, ValueError):
         signature = inspect.signature(hflm_cls.__init__)
-    return key in signature.parameters or any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in signature.parameters.values()
+    return key in signature.parameters
+
+
+def _add_evaluator_kwarg_if_requested(
+    evaluator_fn: Callable[..., Any],
+    kwargs: dict[str, Any],
+    key: str,
+    value: Any,
+) -> None:
+    if value is None:
+        return
+    if _supports_kwarg(evaluator_fn, key):
+        kwargs[key] = value
+        return
+    raise RuntimeError(
+        f"Installed lm-evaluation-harness evaluator does not support {key!r}. "
+        "Update lm-evaluation-harness or remove the option from the eval config."
     )
+
+
+def _supports_kwarg(fn: Callable[..., Any], key: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return key in signature.parameters
+
+
+@contextmanager
+def _forced_chat_template_thinking(tokenizer: Any, enable_thinking: Any):
+    if enable_thinking is None:
+        yield
+        return
+    apply_chat_template = getattr(tokenizer, "apply_chat_template", None)
+    if apply_chat_template is None:
+        yield
+        return
+    instance_dict = getattr(tokenizer, "__dict__", None)
+    had_instance_attr = (
+        isinstance(instance_dict, dict) and "apply_chat_template" in instance_dict
+    )
+    original_instance_attr = (
+        instance_dict.get("apply_chat_template") if had_instance_attr else None
+    )
+
+    def patched_apply_chat_template(*args: Any, **kwargs: Any) -> Any:
+        kwargs["enable_thinking"] = bool(enable_thinking)
+        return apply_chat_template(*args, **kwargs)
+
+    tokenizer.apply_chat_template = patched_apply_chat_template
+    try:
+        yield
+    finally:
+        if had_instance_attr:
+            tokenizer.apply_chat_template = original_instance_attr
+        else:
+            del tokenizer.apply_chat_template
