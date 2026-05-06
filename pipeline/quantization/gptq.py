@@ -297,6 +297,7 @@ def run_gptq_quantization(
     mse = bool(gptq_cfg.get("mse", False))
     hessian_device = str(gptq_cfg.get("hessian_device", "module"))
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
+    rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
 
     records: list[dict[str, Any]] = []
@@ -321,13 +322,12 @@ def run_gptq_quantization(
         if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
             skipped.append({"name": name, "reason": "missing_2d_weight"})
             continue
-        qweight, quant_info = _rtn_quantize_weight(
+        quant_info = _rtn_quantize_weight_inplace(
             weight=weight,
             module_config=config_by_name[name],
             mse=mse,
+            row_chunk_size=rtn_row_chunk_size,
         )
-        with torch.no_grad():
-            weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
         total_params += int(weight.numel())
         records.append(
             {
@@ -436,6 +436,7 @@ def run_gptq_quantization(
             "mse": mse,
             "hessian_device": hessian_device,
             "cache_device": cache_device,
+            "rtn_row_chunk_size": rtn_row_chunk_size,
             "sequential_groups": sequential_groups,
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
@@ -516,28 +517,40 @@ def quantize_weight_gptq(
     }
 
 
-def _rtn_quantize_weight(
+def _rtn_quantize_weight_inplace(
     *,
     weight: torch.Tensor,
     module_config: dict[str, Any],
     mse: bool,
-) -> tuple[torch.Tensor, dict[str, Any]]:
+    row_chunk_size: int,
+) -> dict[str, Any]:
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
     symmetric = bool(weights_scheme.get("symmetric", True))
     block_size = _resolve_block_size(module_config["weights_granularity"])
-    quantizer = _make_quantizer(
-        weight=weight.detach().to(torch.float32),
-        n_bit=n_bit,
-        symmetric=symmetric,
-        block_size=block_size,
-        mse=mse,
-    )
-    quantized = quantizer.fake_quantize(weight.detach().to(torch.float32))
-    return quantized.to(dtype=weight.dtype), {
+    resolved_row_chunk_size = max(1, int(row_chunk_size))
+    if n_bit < 16:
+        with torch.no_grad():
+            for row_start in range(0, int(weight.shape[0]), resolved_row_chunk_size):
+                row_end = min(int(weight.shape[0]), row_start + resolved_row_chunk_size)
+                chunk = weight[row_start:row_end].detach().to(torch.float32)
+                quantizer = _make_quantizer(
+                    weight=chunk,
+                    n_bit=n_bit,
+                    symmetric=symmetric,
+                    block_size=block_size,
+                    mse=mse,
+                )
+                quantized = quantizer.fake_quantize(chunk)
+                weight[row_start:row_end].copy_(
+                    quantized.to(device=weight.device, dtype=weight.dtype)
+                )
+                del chunk, quantized, quantizer
+    return {
         "n_bit": n_bit,
         "symmetric": symmetric,
         "block_size": block_size,
+        "row_chunk_size": resolved_row_chunk_size,
     }
 
 
