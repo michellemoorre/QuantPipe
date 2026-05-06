@@ -80,7 +80,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 | GGUF `UD-Q4_K_XL` as HF checkpoint | Collected | Converted from GGUF to BF16 torch state dict, evaluated through HF. |
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
-| Native QLIP AWQ with `UD-Q4_K_XL` weight schedule | Configured smoke | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
+| Native QLIP AWQ with `UD-Q4_K_XL` weight schedule | Materialized ultrafast smoke collected | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
 | SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
 | llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
@@ -290,6 +290,57 @@ Artifacts:
 - `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_hf_ppl_kl_chat`
 - `/workspace/logs/gemma4_e4b_it_gguf_q4_k_m_hf_ppl_kl_chat`
 
+## Native AWQ Materialization Smoke
+
+Config:
+
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
+
+Task:
+
+- `task-y418to93eli5g5f3`
+
+Protocol:
+
+- Candidate: native QLIP AWQ on `google/gemma-4-E4B-it`
+- Weight schedule: Unsloth `UD-Q4_K_XL` W4/W5/W6 allocation
+- PLE guard: `*per_layer*`, `*layer_embed*`, `*embedding_per_layer*`
+- Calibration: WikiText2 train, 8 random chat-template rows, seq_len 256
+- Materialization: dense effective HF weights from live AWQ runtime, using `W_eff = W_runtime / input_scale` for modules with active AWQ input scaling
+- Eval: distribution proxy ultrafast, 16 prompts, no LCP
+
+Result:
+
+| Metric | Value |
+|---|---:|
+| KL mean | 0.0928 |
+| KL p95 | 0.4628 |
+| EAR mean | 0.9171 |
+| Top-1 agreement | 0.9340 |
+| Confident flip rate | 0.0035 |
+| BF16-path NLL gap | 0.0571 |
+
+AWQ runtime diagnostics:
+
+| Diagnostic | Value |
+|---|---:|
+| Candidate modules with AWQ runtime state | 507 |
+| Modules with input adapters | 507 |
+| Modules with input equalization scale | 258 |
+| Modules with weight equalization scale | 507 |
+| Modules materialized to dense effective weights | 507 |
+| Input scale shape mismatches | 0 |
+| Zero input scales | 0 |
+
+Suffix counts included text, vision, and audio Linear-like modules. Text-only
+calibration therefore leaves many multimodal modules without input activation
+scales; this is acceptable for current text-only eval smoke, but multimodal
+quality needs either multimodal calibration or explicit tower exclusion.
+
+Artifact:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast`
+
 ## Useful Configs
 
 Collected-result configs:
@@ -322,6 +373,7 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_kl_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`
