@@ -460,7 +460,9 @@ def _quantize_module_groups(
     row_chunk_size = int(k_cfg.get("row_chunk_size", 128))
     n_steps = int(k_cfg.get("n_steps", 16))
     scale_quantization = bool(k_cfg.get("scale_quantization", True))
-    superblock_size = int(k_cfg.get("superblock_size", 256))
+    superblock_size = (
+        int(k_cfg.get("superblock_size", 256) or 256) if scale_quantization else None
+    )
     weight_mode = str(k_cfg.get("weight_mode", "llama"))
 
     records: list[dict[str, Any]] = []
@@ -581,7 +583,7 @@ def quantize_weight_llama_k(
     importance: torch.Tensor | None,
     n_steps: int = 16,
     scale_quantization: bool = True,
-    superblock_size: int = 256,
+    superblock_size: int | None = 256,
     row_chunk_size: int = 128,
     weight_mode: str = "llama",
 ) -> torch.Tensor:
@@ -589,13 +591,20 @@ def quantize_weight_llama_k(
         raise ValueError(f"llama_k expects 2D Linear weights, got shape {tuple(weight.shape)}.")
     if n_bit < 2 or n_bit > 8:
         raise ValueError(f"llama_k supports 2..8 bit integer weights, got {n_bit}.")
-    if superblock_size % block_size != 0:
-        raise ValueError(
-            f"superblock_size must be divisible by block_size, got {superblock_size}/{block_size}."
-        )
+    if scale_quantization:
+        resolved_superblock_size = int(superblock_size or 256)
+        if resolved_superblock_size <= 0:
+            raise ValueError(f"superblock_size must be positive, got {resolved_superblock_size}.")
+        if resolved_superblock_size % block_size != 0:
+            raise ValueError(
+                "superblock_size must be divisible by block_size, got "
+                f"{resolved_superblock_size}/{block_size}."
+            )
+    else:
+        resolved_superblock_size = block_size
 
     out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
-    padded_in = _round_up(in_features, superblock_size if scale_quantization else block_size)
+    padded_in = _round_up(in_features, resolved_superblock_size if scale_quantization else block_size)
     if importance is not None and int(importance.numel()) != in_features:
         raise ValueError(
             f"imatrix size mismatch: got {int(importance.numel())}, expected {in_features}."
@@ -633,7 +642,7 @@ def quantize_weight_llama_k(
                 importance=imp,
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
-                superblock_size=superblock_size,
+                superblock_size=resolved_superblock_size,
                 weight_mode=weight_mode,
             )
         else:
@@ -644,7 +653,7 @@ def quantize_weight_llama_k(
                 importance=imp,
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
-                superblock_size=superblock_size,
+                superblock_size=resolved_superblock_size,
                 weight_mode=weight_mode,
             )
         output_chunks.append(dequant[:, :in_features].to(dtype=weight.dtype))

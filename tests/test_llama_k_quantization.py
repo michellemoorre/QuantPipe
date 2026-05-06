@@ -68,6 +68,32 @@ def test_quantize_weight_llama_k_preserves_shape_and_dtype() -> None:
     assert torch.isfinite(quantized).all()
 
 
+def test_quantize_weight_llama_k_ignores_superblock_when_scale_quantization_disabled() -> None:
+    weight = torch.tensor(
+        [
+            [-1.0, -0.3, 0.2, 0.9, 1.5, -2.0, 0.7, 0.0],
+            [0.1, 0.2, 0.3, 0.4, -0.5, -0.6, 0.7, 0.8],
+        ],
+        dtype=torch.float16,
+    )
+
+    quantized = quantize_weight_llama_k(
+        weight,
+        n_bit=4,
+        block_size=4,
+        symmetric=False,
+        importance=None,
+        n_steps=2,
+        scale_quantization=False,
+        superblock_size=7,
+        row_chunk_size=1,
+    )
+
+    assert quantized.shape == weight.shape
+    assert quantized.dtype == weight.dtype
+    assert torch.isfinite(quantized).all()
+
+
 def test_collect_input_imatrix_accumulates_per_input_channel() -> None:
     model = _TinyModel()
     batches = [{"input_ids": torch.tensor([[0, 1, 2, 3]])}]
