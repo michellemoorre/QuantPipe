@@ -229,7 +229,10 @@ def run_qlip_quantization(
 
     observer_kwargs: dict[str, Any] = config.get("observer_kwargs") or {}
     data_cfg = config.get("data") or {}
-    calibration_iterations = int(data_cfg["n_samples"]) if data_cfg.get("n_samples") else 0
+    requested_calibration_iterations, calibration_iterations = _resolve_calibration_iterations(
+        data_cfg,
+        calibration_batches,
+    )
 
     qlip_meta: dict[str, Any] = {
         "backend": "qlip",
@@ -264,6 +267,11 @@ def run_qlip_quantization(
         qlip_meta["awq"] = dict(config["awq"])
     if calibration_iterations > 0:
         qlip_meta["calibration_iterations"] = calibration_iterations
+    if (
+        requested_calibration_iterations is not None
+        and requested_calibration_iterations != calibration_iterations
+    ):
+        qlip_meta["requested_calibration_iterations"] = requested_calibration_iterations
 
     shared_kwargs: dict[str, Any] = dict(
         model=model,
@@ -393,6 +401,18 @@ def _unpack_ptq_setup_result(
 
     param_groups = setup_result[2] if len(setup_result) >= 3 else None
     return setup_result[0], None, param_groups
+
+
+def _resolve_calibration_iterations(
+    data_cfg: dict[str, Any],
+    calibration_batches: list[dict[str, Any]],
+) -> tuple[int | None, int]:
+    requested = (
+        int(data_cfg["n_samples"])
+        if data_cfg.get("n_samples") is not None
+        else None
+    )
+    return requested, len(calibration_batches)
 
 
 def _setup_awq_module_groups(

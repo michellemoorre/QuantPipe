@@ -10,6 +10,7 @@ from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
 from pipeline.quantization.qlip import requires_qlip_calibration
 from pipeline.quantization.qlip import resolve_excluded_linear_layer_names
 from pipeline.quantization.qlip import _resolve_activation_config
+from pipeline.quantization.qlip import _resolve_calibration_iterations
 from pipeline.quantization.qlip import _resolve_down_proj_activations_granularity
 from pipeline.quantization.qlip import _unpack_ptq_setup_result
 from pipeline.context import RunContext, StepArtifacts
@@ -61,6 +62,26 @@ def test_make_manager_param_groups_accepts_mapping_shape() -> None:
     assert len(groups) == 1
     assert groups[0]["params"] == [weight]
     assert groups[0]["scales"] == [scale]
+
+
+def test_resolve_calibration_iterations_uses_actual_loaded_batches() -> None:
+    requested, actual = _resolve_calibration_iterations(
+        {"n_samples": 512},
+        [{"input_ids": torch.ones(1, 4, dtype=torch.long)} for _ in range(222)],
+    )
+
+    assert requested == 512
+    assert actual == 222
+
+
+def test_resolve_calibration_iterations_supports_all_available_chunks() -> None:
+    requested, actual = _resolve_calibration_iterations(
+        {"n_samples": None},
+        [{"input_ids": torch.ones(1, 4, dtype=torch.long)} for _ in range(7)],
+    )
+
+    assert requested is None
+    assert actual == 7
 
 
 class _DummySelfAttention(torch.nn.Module):

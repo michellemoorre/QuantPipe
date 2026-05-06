@@ -1,5 +1,5 @@
 run:
-  name: gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib512_asym_materialized_dist_proxy_fast
+  name: gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast
   seed: 42
 
 pipeline:
@@ -7,8 +7,8 @@ pipeline:
     name: load_model
     use: gemma4_e4b_it_bf16
   - step: quantize
-    name: awq_mixed_text_calib512_asym
-    use: awq_ud_q4_k_xl_text_mlx_calib512_asym
+    name: awq_mixed_text_calib_full_asym
+    use: awq_ud_q4_k_xl_text_mlx_calib_full_asym
   - step: materialize
     name: materialize_awq
     config: {}
@@ -25,7 +25,7 @@ load:
     processor: auto
 
 quantize:
-  awq_ud_q4_k_xl_text_mlx_calib512_asym:
+  awq_ud_q4_k_xl_text_mlx_calib_full_asym:
     backend: qlip
     method: awq
     quantization_mode: static
@@ -55,7 +55,7 @@ quantize:
     data:
       dataset: mlx_lm_calibration_v5
       split: train
-      n_samples: 512
+      n_samples: null
       seq_len: 512
       sample_mode: joined_chunks
       format: plain
