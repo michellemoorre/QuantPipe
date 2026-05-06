@@ -681,6 +681,7 @@ def _capture_decoder_inputs(
         hidden_state = _detach_cache_value(args[0], cache_device=cache_device)
         if not isinstance(hidden_state, torch.Tensor):
             raise RuntimeError("GPTQ could not cache first decoder layer hidden_states.")
+        kwargs = _sanitize_layer_kwargs(kwargs)
         samples.append(
             _LayerInputSample(
                 hidden_state=hidden_state,
@@ -814,6 +815,21 @@ def _propagate_layer_samples(
                 )
             )
     return next_samples
+
+
+def _sanitize_layer_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    clean: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        key_lower = key.lower()
+        if key_lower == "use_cache":
+            clean[key] = False
+        elif key_lower in {"past_key_value", "past_key_values", "layer_past"}:
+            clean[key] = None
+        elif "cache" in key_lower and key_lower != "cache_position":
+            clean[key] = None
+        else:
+            clean[key] = value
+    return clean
 
 
 def _forward_layer_sample(

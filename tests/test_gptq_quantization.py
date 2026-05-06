@@ -35,9 +35,15 @@ class _TinyLayer(torch.nn.Module):
         x: torch.Tensor,
         *,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        past_key_value: object | None = None,
+        use_cache: bool = True,
     ) -> torch.Tensor:
         if position_embeddings is None:
             raise RuntimeError("position_embeddings must be replayed")
+        if past_key_value is not None:
+            raise RuntimeError("past_key_value must not be replayed")
+        if use_cache:
+            raise RuntimeError("use_cache must be disabled for replay")
         return self.mlp(x + 0.0 * position_embeddings[0])
 
 
@@ -50,8 +56,14 @@ class _TinyLanguageModel(torch.nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids % 8)
         position = torch.ones_like(x)
+        fake_cache = {"mutable": []}
         for layer in self.layers:
-            x = layer(x, position_embeddings=(position, position))
+            x = layer(
+                x,
+                position_embeddings=(position, position),
+                past_key_value=fake_cache,
+                use_cache=True,
+            )
         return x
 
 
