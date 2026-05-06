@@ -1,0 +1,640 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+import pipeline.logging as log
+from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
+from pipeline.quantization.qlip import (
+    is_weights_only_config,
+    prepare_model_for_quantization,
+    resolve_activation_config,
+    resolve_excluded_linear_layer_names,
+)
+from pipeline.selectors import (
+    filter_named_modules,
+    iter_named_linear_modules,
+    validate_protected_module_selection,
+)
+
+
+@dataclass
+class _ImatrixEntry:
+    sum2: torch.Tensor
+    count: int = 0
+
+
+def describe_llama_k_quantization(config: dict[str, Any]) -> str:
+    schedule_cfg = config.get("weight_schedule")
+    if schedule_cfg:
+        bits = [
+            int(
+                ((schedule_cfg.get("default") or {}).get("weights") or {}).get("n_bit")
+                or config["weights"]["n_bit"]
+            )
+        ]
+        bits.extend(
+            int((group.get("weights") or {})["n_bit"])
+            for group in (schedule_cfg.get("groups") or [])
+        )
+        bit_text = "/".join(f"W{bit}" for bit in sorted(set(bits)))
+    else:
+        bit_text = f"W{int(config['weights']['n_bit'])}"
+    imatrix_cfg = config.get("imatrix") or {}
+    imatrix_text = "imatrix" if bool(imatrix_cfg.get("enabled", True)) else "no-imatrix"
+    return f"{bit_text}  |  llama-k materialized {imatrix_text}"
+
+
+def run_llama_k_quantization(
+    model: Any,
+    config: dict[str, Any],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+) -> tuple[Any, dict[str, Any]]:
+    if not is_weights_only_config(config):
+        raise ValueError("llama_k currently supports weights-only quantization.")
+
+    weights_cfg = config["weights"]
+    activations_cfg = resolve_activation_config(config)
+    except_layers = resolve_excluded_linear_layer_names(model, config)
+    selected_modules = filter_named_modules(
+        iter_named_linear_modules(model),
+        exclude=set(except_layers),
+    )
+    selection_guard = validate_protected_module_selection(
+        model,
+        selected_modules,
+        config,
+        action="quantize",
+    )
+
+    preflight_meta = prepare_model_for_quantization(model)
+    shared_kwargs = {
+        "weights_scheme": {
+            "type": weights_cfg["type"],
+            "n_bit": int(weights_cfg["n_bit"]),
+            "symmetric": bool(weights_cfg["symmetric"]),
+        },
+        "weights_granularity": weights_cfg["granularity"],
+        "activations_scheme": {
+            "type": activations_cfg["type"],
+            "n_bit": int(activations_cfg["n_bit"]),
+            "symmetric": bool(activations_cfg["symmetric"]),
+        },
+        "activations_granularity": activations_cfg["granularity"],
+        "placement": config.get("placement", "input"),
+        "quantization_mode": "static",
+        "calibration_iterations": len(calibration_batches),
+    }
+    module_groups, schedule_meta = build_weight_scheduled_module_groups(
+        model=model,
+        config=config,
+        except_layers=except_layers,
+        base_config=shared_kwargs,
+    )
+    if not module_groups:
+        module_groups = [
+            {
+                "name": "default",
+                "modules": [module for _name, module in selected_modules],
+                "config": dict(shared_kwargs),
+                "schedule": {
+                    "weights": {
+                        "type": weights_cfg["type"],
+                        "n_bit": int(weights_cfg["n_bit"]),
+                        "symmetric": bool(weights_cfg["symmetric"]),
+                        "granularity": weights_cfg["granularity"],
+                    },
+                    "module_names": [name for name, _module in selected_modules],
+                },
+            }
+        ]
+
+    name_by_module = {id(module): name for name, module in selected_modules}
+    selected_by_name = dict(selected_modules)
+    imatrix_cfg = config.get("imatrix") or {}
+    use_imatrix = bool(imatrix_cfg.get("enabled", True))
+    imatrix_data: dict[str, torch.Tensor] = {}
+    imatrix_meta: dict[str, Any] = {"enabled": use_imatrix}
+    if use_imatrix:
+        if not calibration_batches:
+            raise ValueError("llama_k imatrix quantization requires calibration batches.")
+        imatrix_data, imatrix_meta = collect_input_imatrix(
+            model=model,
+            modules=selected_by_name,
+            calibration_batches=calibration_batches,
+            device=device,
+            eps=float(imatrix_cfg.get("eps", 1.0e-8)),
+        )
+
+    k_cfg = dict(config.get("k_quant") or {})
+    quant_meta = _quantize_module_groups(
+        module_groups=module_groups,
+        name_by_module=name_by_module,
+        imatrix_data=imatrix_data,
+        use_imatrix=use_imatrix,
+        k_cfg=k_cfg,
+    )
+
+    meta: dict[str, Any] = {
+        "backend": "torch",
+        "method": "llama_k",
+        "quantization_mode": "materialized",
+        "weights_only": True,
+        "weights": {
+            "type": weights_cfg["type"],
+            "n_bit": int(weights_cfg["n_bit"]),
+            "symmetric": bool(weights_cfg["symmetric"]),
+            "granularity": weights_cfg["granularity"],
+        },
+        "activations": None,
+        "except_layers": except_layers,
+        "calibration_iterations": len(calibration_batches) if use_imatrix else 0,
+        "model_preflight": preflight_meta,
+        "imatrix": imatrix_meta,
+        "k_quant": quant_meta,
+    }
+    if schedule_meta is not None:
+        meta["weight_schedule"] = schedule_meta
+    if selection_guard["protected_module_patterns"]:
+        meta["selection_guard"] = selection_guard
+    return model, meta
+
+
+def collect_input_imatrix(
+    *,
+    model: Any,
+    modules: dict[str, torch.nn.Module],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+    eps: float = 1.0e-8,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    entries: dict[str, _ImatrixEntry] = {}
+    handles = []
+
+    def _make_hook(module_name: str):
+        def _hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
+            if not inputs:
+                return
+            x = inputs[0]
+            if not isinstance(x, torch.Tensor) or x.numel() == 0:
+                return
+            flat = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
+            entry = entries.get(module_name)
+            if entry is None:
+                entry = _ImatrixEntry(torch.zeros(flat.shape[-1], device=flat.device))
+                entries[module_name] = entry
+            entry.sum2 += flat.square().sum(dim=0)
+            entry.count += int(flat.shape[0])
+
+        return _hook
+
+    for name, module in modules.items():
+        handles.append(module.register_forward_pre_hook(_make_hook(name)))
+
+    try:
+        with torch.no_grad():
+            for batch in log.progress(
+                calibration_batches,
+                "imatrix calibration",
+                total=len(calibration_batches),
+            ):
+                batch = {key: value.to(device) for key, value in batch.items()}
+                model(**batch)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    imatrix: dict[str, torch.Tensor] = {}
+    skipped: list[str] = []
+    for name in modules:
+        entry = entries.get(name)
+        if entry is None or entry.count <= 0:
+            skipped.append(name)
+            continue
+        imatrix[name] = (entry.sum2 / float(entry.count)).clamp_min(eps).detach()
+
+    return imatrix, {
+        "enabled": True,
+        "module_count": len(modules),
+        "collected_count": len(imatrix),
+        "missing_modules": skipped[:50],
+        "missing_count": len(skipped),
+        "calibration_batches": len(calibration_batches),
+    }
+
+
+def _quantize_module_groups(
+    *,
+    module_groups: list[dict[str, Any]],
+    name_by_module: dict[int, str],
+    imatrix_data: dict[str, torch.Tensor],
+    use_imatrix: bool,
+    k_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    row_chunk_size = int(k_cfg.get("row_chunk_size", 128))
+    n_steps = int(k_cfg.get("n_steps", 16))
+    scale_quantization = bool(k_cfg.get("scale_quantization", True))
+    superblock_size = int(k_cfg.get("superblock_size", 256))
+    weight_mode = str(k_cfg.get("weight_mode", "llama"))
+
+    records: list[dict[str, Any]] = []
+    total_params = 0
+    quantized_modules = 0
+
+    for group in module_groups:
+        group_config = group["config"]
+        weights_scheme = group_config["weights_scheme"]
+        weights_granularity = group_config["weights_granularity"]
+        n_bit = int(weights_scheme["n_bit"])
+        symmetric = bool(weights_scheme.get("symmetric", False))
+        block_size = _resolve_block_size(weights_granularity)
+        module_names = list((group.get("schedule") or {}).get("module_names") or [])
+
+        for index, module in enumerate(log.progress(group["modules"], f"quantize {group['name']}")):
+            name = module_names[index] if index < len(module_names) else name_by_module.get(id(module), "")
+            weight = getattr(module, "weight", None)
+            if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                continue
+            importance = imatrix_data.get(name) if use_imatrix else None
+            quantized = quantize_weight_llama_k(
+                weight.detach(),
+                n_bit=n_bit,
+                block_size=block_size,
+                symmetric=symmetric,
+                importance=importance,
+                n_steps=n_steps,
+                scale_quantization=scale_quantization,
+                superblock_size=superblock_size,
+                row_chunk_size=row_chunk_size,
+                weight_mode=weight_mode,
+            )
+            with torch.no_grad():
+                weight.copy_(quantized.to(device=weight.device, dtype=weight.dtype))
+            quantized_modules += 1
+            total_params += int(weight.numel())
+            records.append(
+                {
+                    "name": name,
+                    "shape": list(weight.shape),
+                    "n_bit": n_bit,
+                    "symmetric": symmetric,
+                    "block_size": block_size,
+                    "used_imatrix": importance is not None,
+                }
+            )
+
+    return {
+        "fit": "qkx3" if not k_cfg.get("fit") else str(k_cfg["fit"]),
+        "weight_mode": weight_mode,
+        "n_steps": n_steps,
+        "scale_quantization": scale_quantization,
+        "superblock_size": superblock_size,
+        "row_chunk_size": row_chunk_size,
+        "quantized_modules": quantized_modules,
+        "quantized_parameters": total_params,
+        "modules": records,
+    }
+
+
+def _resolve_block_size(granularity: Any) -> int:
+    if isinstance(granularity, dict):
+        block_size = int(granularity.get("block_size", 64))
+    else:
+        block_size = int(getattr(granularity, "block_size", 64))
+    if block_size <= 0:
+        raise ValueError(f"llama_k block_size must be positive, got {block_size}.")
+    return block_size
+
+
+def quantize_weight_llama_k(
+    weight: torch.Tensor,
+    *,
+    n_bit: int,
+    block_size: int,
+    symmetric: bool,
+    importance: torch.Tensor | None,
+    n_steps: int = 16,
+    scale_quantization: bool = True,
+    superblock_size: int = 256,
+    row_chunk_size: int = 128,
+    weight_mode: str = "llama",
+) -> torch.Tensor:
+    if weight.ndim != 2:
+        raise ValueError(f"llama_k expects 2D Linear weights, got shape {tuple(weight.shape)}.")
+    if n_bit < 2 or n_bit > 8:
+        raise ValueError(f"llama_k supports 2..8 bit integer weights, got {n_bit}.")
+    if superblock_size % block_size != 0:
+        raise ValueError(
+            f"superblock_size must be divisible by block_size, got {superblock_size}/{block_size}."
+        )
+
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    padded_in = _round_up(in_features, superblock_size if scale_quantization else block_size)
+    if importance is not None and int(importance.numel()) != in_features:
+        raise ValueError(
+            f"imatrix size mismatch: got {int(importance.numel())}, expected {in_features}."
+        )
+
+    output_chunks: list[torch.Tensor] = []
+    for row_start in range(0, out_features, row_chunk_size):
+        row_end = min(out_features, row_start + row_chunk_size)
+        chunk = weight[row_start:row_end].to(torch.float32)
+        if padded_in != in_features:
+            pad = torch.zeros(
+                (chunk.shape[0], padded_in - in_features),
+                device=chunk.device,
+                dtype=chunk.dtype,
+            )
+            chunk = torch.cat([chunk, pad], dim=1)
+
+        if importance is not None:
+            imp = importance.to(device=chunk.device, dtype=torch.float32)
+            if padded_in != in_features:
+                imp = torch.cat(
+                    [
+                        imp,
+                        torch.ones(padded_in - in_features, device=chunk.device, dtype=imp.dtype),
+                    ]
+                )
+        else:
+            imp = None
+
+        if symmetric:
+            dequant = _quantize_symmetric_blocks(
+                chunk,
+                n_bit=n_bit,
+                block_size=block_size,
+                importance=imp,
+                n_steps=n_steps,
+                scale_quantization=scale_quantization,
+                superblock_size=superblock_size,
+                weight_mode=weight_mode,
+            )
+        else:
+            dequant = _quantize_affine_blocks(
+                chunk,
+                n_bit=n_bit,
+                block_size=block_size,
+                importance=imp,
+                n_steps=n_steps,
+                scale_quantization=scale_quantization,
+                superblock_size=superblock_size,
+                weight_mode=weight_mode,
+            )
+        output_chunks.append(dequant[:, :in_features].to(dtype=weight.dtype))
+    return torch.cat(output_chunks, dim=0)
+
+
+def _quantize_affine_blocks(
+    matrix: torch.Tensor,
+    *,
+    n_bit: int,
+    block_size: int,
+    importance: torch.Tensor | None,
+    n_steps: int,
+    scale_quantization: bool,
+    superblock_size: int,
+    weight_mode: str,
+) -> torch.Tensor:
+    qmax = (1 << n_bit) - 1
+    rows, in_features = matrix.shape
+    blocks = matrix.reshape(rows, in_features // block_size, block_size)
+    weights = _make_block_weights(blocks, importance, block_size=block_size, weight_mode=weight_mode)
+    codes, scales, mins = _make_qkx3_quants(
+        blocks,
+        weights,
+        qmax=qmax,
+        n_steps=n_steps,
+    )
+    if scale_quantization:
+        groups_per_super = superblock_size // block_size
+        scales, mins = _quantize_affine_scale_min(
+            scales=scales,
+            mins=mins,
+            weights=weights.sum(dim=-1),
+            groups_per_super=groups_per_super,
+        )
+    codes = torch.round((blocks + mins.unsqueeze(-1)) / scales.unsqueeze(-1).clamp_min(1.0e-30))
+    codes = codes.clamp(0, qmax)
+    return (codes * scales.unsqueeze(-1) - mins.unsqueeze(-1)).reshape_as(matrix)
+
+
+def _quantize_symmetric_blocks(
+    matrix: torch.Tensor,
+    *,
+    n_bit: int,
+    block_size: int,
+    importance: torch.Tensor | None,
+    n_steps: int,
+    scale_quantization: bool,
+    superblock_size: int,
+    weight_mode: str,
+) -> torch.Tensor:
+    qmax = 1 << (n_bit - 1)
+    rows, in_features = matrix.shape
+    blocks = matrix.reshape(rows, in_features // block_size, block_size)
+    weights = _make_block_weights(blocks, importance, block_size=block_size, weight_mode=weight_mode)
+    codes, scales = _make_qx_quants(blocks, weights, qmax=qmax, n_steps=n_steps)
+    if scale_quantization:
+        groups_per_super = superblock_size // block_size
+        scales = _quantize_symmetric_scales(
+            scales=scales,
+            groups_per_super=groups_per_super,
+        )
+    codes = torch.round(blocks / _clamp_abs_min(scales.unsqueeze(-1), 1.0e-30))
+    codes = codes.clamp(-qmax, qmax - 1)
+    return (codes * scales.unsqueeze(-1)).reshape_as(matrix)
+
+
+def _make_block_weights(
+    blocks: torch.Tensor,
+    importance: torch.Tensor | None,
+    *,
+    block_size: int,
+    weight_mode: str,
+) -> torch.Tensor:
+    if importance is None:
+        if weight_mode == "uniform":
+            return torch.ones_like(blocks)
+        sigma2 = 2.0 * blocks.square().mean(dim=-1, keepdim=True)
+        return torch.sqrt(sigma2 + blocks.square()).clamp_min(1.0e-12)
+
+    base = importance.reshape(1, -1, block_size).expand_as(blocks)
+    if weight_mode == "imatrix":
+        return base.clamp_min(1.0e-12)
+    if weight_mode == "uniform":
+        return torch.ones_like(blocks)
+    sigma2 = 2.0 * blocks.square().mean(dim=-1, keepdim=True)
+    return (base * torch.sqrt(sigma2 + blocks.square())).clamp_min(1.0e-12)
+
+
+def _make_qkx3_quants(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    qmax: int,
+    n_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x_min = torch.minimum(x.amin(dim=-1, keepdim=True), torch.zeros((), device=x.device))
+    x_max = x.amax(dim=-1, keepdim=True)
+    span = x_max - x_min
+    active = span > 1.0e-30
+    iscale = torch.where(active, float(qmax) / span.clamp_min(1.0e-30), torch.zeros_like(span))
+    codes = torch.round(iscale * (x - x_min)).clamp(0, qmax)
+    scale = torch.where(active, 1.0 / iscale.clamp_min(1.0e-30), torch.zeros_like(iscale))
+    best_min = x_min
+    best_scale = scale
+    best_codes = codes
+    best_error = (weights * (scale * codes + x_min - x).square()).sum(dim=-1, keepdim=True)
+
+    sum_w = weights.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+    sum_x = (weights * x).sum(dim=-1, keepdim=True)
+    steps = max(0, int(n_steps))
+    for idx in range(steps + 1):
+        trial_iscale = (-0.9 + 0.05 * idx + float(qmax)) / span.clamp_min(1.0e-30)
+        trial_codes = torch.round(trial_iscale * (x - x_min)).clamp(0, qmax)
+        sum_l = (weights * trial_codes).sum(dim=-1, keepdim=True)
+        sum_l2 = (weights * trial_codes.square()).sum(dim=-1, keepdim=True)
+        sum_xl = (weights * trial_codes * x).sum(dim=-1, keepdim=True)
+        denom = sum_w * sum_l2 - sum_l.square()
+        valid = active & (denom > 1.0e-30)
+        trial_scale = (sum_w * sum_xl - sum_x * sum_l) / denom.clamp_min(1.0e-30)
+        trial_min = (sum_l2 * sum_x - sum_l * sum_xl) / denom.clamp_min(1.0e-30)
+        positive_min = trial_min > 0
+        fallback_scale = sum_xl / sum_l2.clamp_min(1.0e-30)
+        trial_scale = torch.where(positive_min, fallback_scale, trial_scale)
+        trial_min = torch.where(positive_min, torch.zeros_like(trial_min), trial_min)
+        trial_error = (
+            weights * (trial_scale * trial_codes + trial_min - x).square()
+        ).sum(dim=-1, keepdim=True)
+        update = valid & (trial_error < best_error)
+        best_error = torch.where(update, trial_error, best_error)
+        best_scale = torch.where(update, trial_scale, best_scale)
+        best_min = torch.where(update, trial_min, best_min)
+        best_codes = torch.where(update, trial_codes, best_codes)
+
+    return best_codes, best_scale.squeeze(-1).clamp_min(0), (-best_min).squeeze(-1).clamp_min(0)
+
+
+def _make_qx_quants(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    qmax: int,
+    n_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    abs_x = x.abs()
+    max_idx = abs_x.argmax(dim=-1, keepdim=True)
+    signed_max = x.gather(-1, max_idx)
+    active = signed_max.abs() > 1.0e-30
+
+    def _candidate(offset: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        denom = _clamp_abs_min(signed_max, 1.0e-30)
+        iscale = -(float(qmax) + offset) / denom
+        codes = torch.round(iscale * x).clamp(-qmax, qmax - 1)
+        sum_lx = (weights * x * codes).sum(dim=-1, keepdim=True)
+        sum_l2 = (weights * codes.square()).sum(dim=-1, keepdim=True)
+        scale = sum_lx / sum_l2.clamp_min(1.0e-30)
+        score = scale * sum_lx
+        return codes, scale, score
+
+    best_codes, best_scale, best_score = _candidate(0.0)
+    steps = max(0, int(n_steps))
+    for idx in range(-steps, steps + 1):
+        if idx == 0:
+            continue
+        codes, scale, score = _candidate(0.1 * idx)
+        update = active & (score > best_score)
+        best_codes = torch.where(update, codes, best_codes)
+        best_scale = torch.where(update, scale, best_scale)
+        best_score = torch.where(update, score, best_score)
+    best_scale = torch.where(active, best_scale, torch.zeros_like(best_scale))
+    return best_codes, best_scale.squeeze(-1)
+
+
+def _quantize_affine_scale_min(
+    *,
+    scales: torch.Tensor,
+    mins: torch.Tensor,
+    weights: torch.Tensor,
+    groups_per_super: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, groups = scales.shape
+    if groups % groups_per_super != 0:
+        raise ValueError(f"group count {groups} is not divisible by {groups_per_super}.")
+    shape = (rows, groups // groups_per_super, groups_per_super)
+    scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=63)
+    min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=63)
+    return (
+        (scale_q * scale_d.unsqueeze(-1)).reshape_as(scales).clamp_min(0),
+        (min_q * min_d.unsqueeze(-1)).reshape_as(mins).clamp_min(0),
+    )
+
+
+def _make_qp_quants(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    qmax: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    max_x = x.amax(dim=-1, keepdim=True)
+    active = max_x > 1.0e-30
+    best_iscale = torch.where(active, float(qmax) / max_x.clamp_min(1.0e-30), torch.zeros_like(max_x))
+    best_codes = torch.round(best_iscale * x).clamp(0, qmax)
+    best_scale = torch.where(active, 1.0 / best_iscale.clamp_min(1.0e-30), torch.zeros_like(best_iscale))
+    best_error = (weights * (x - best_scale * best_codes).square()).sum(dim=-1, keepdim=True)
+
+    for idx in range(-4, 5):
+        if idx == 0:
+            continue
+        trial_iscale = (0.1 * idx + float(qmax)) / max_x.clamp_min(1.0e-30)
+        trial_codes = torch.round(trial_iscale * x).clamp(0, qmax)
+        trial_scale = 1.0 / trial_iscale.clamp_min(1.0e-30)
+        trial_error = (weights * (x - trial_scale * trial_codes).square()).sum(
+            dim=-1,
+            keepdim=True,
+        )
+        update = active & (trial_error < best_error)
+        best_error = torch.where(update, trial_error, best_error)
+        best_iscale = torch.where(update, trial_iscale, best_iscale)
+        best_codes = torch.where(update, trial_codes, best_codes)
+
+    codes = torch.round(best_iscale * x).clamp(0, qmax)
+    sum_lx = (weights * x * codes).sum(dim=-1)
+    sum_l2 = (weights * codes.square()).sum(dim=-1)
+    scale = torch.where(sum_l2 > 1.0e-30, sum_lx / sum_l2.clamp_min(1.0e-30), torch.zeros_like(sum_l2))
+    return codes, scale
+
+
+def _quantize_symmetric_scales(
+    *,
+    scales: torch.Tensor,
+    groups_per_super: int,
+) -> torch.Tensor:
+    rows, groups = scales.shape
+    if groups % groups_per_super != 0:
+        raise ValueError(f"group count {groups} is not divisible by {groups_per_super}.")
+    shaped = scales.reshape(rows, groups // groups_per_super, groups_per_super)
+    abs_scales = shaped.abs()
+    max_idx = abs_scales.argmax(dim=-1, keepdim=True)
+    max_scale = shaped.gather(-1, max_idx)
+    active = max_scale.abs() > 1.0e-30
+    iscale = -128.0 / _clamp_abs_min(max_scale, 1.0e-30)
+    q = torch.round(iscale * shaped).clamp(-128, 127)
+    d = torch.where(active, 1.0 / _clamp_abs_min(iscale, 1.0e-30), torch.zeros_like(iscale))
+    return (q * d).reshape_as(scales)
+
+
+def _round_up(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def _clamp_abs_min(tensor: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.where(
+        tensor >= 0,
+        tensor.clamp_min(eps),
+        tensor.clamp_max(-eps),
+    )

@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import torch
+
+from pipeline.quantization.llama_k import (
+    collect_input_imatrix,
+    quantize_weight_llama_k,
+    run_llama_k_quantization,
+)
+
+
+class _TinyModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(4, 3, bias=False)
+        self.config = type("Config", (), {"tie_word_embeddings": False})()
+
+    def forward(self, input_ids: torch.Tensor, **_kwargs):
+        x = torch.nn.functional.one_hot(input_ids % 4, num_classes=4).to(self.proj.weight.dtype)
+        return {"logits": self.proj(x)}
+
+
+def test_quantize_weight_llama_k_preserves_shape_and_dtype() -> None:
+    weight = torch.tensor(
+        [
+            [-1.0, -0.3, 0.2, 0.9, 1.5, -2.0, 0.7, 0.0],
+            [0.1, 0.2, 0.3, 0.4, -0.5, -0.6, 0.7, 0.8],
+        ],
+        dtype=torch.float16,
+    )
+    importance = torch.linspace(1.0, 2.0, weight.shape[1])
+
+    quantized = quantize_weight_llama_k(
+        weight,
+        n_bit=4,
+        block_size=4,
+        symmetric=False,
+        importance=importance,
+        n_steps=2,
+        scale_quantization=True,
+        superblock_size=8,
+        row_chunk_size=1,
+    )
+
+    assert quantized.shape == weight.shape
+    assert quantized.dtype == weight.dtype
+    assert torch.isfinite(quantized).all()
+
+
+def test_collect_input_imatrix_accumulates_per_input_channel() -> None:
+    model = _TinyModel()
+    batches = [{"input_ids": torch.tensor([[0, 1, 2, 3]])}]
+
+    imatrix, meta = collect_input_imatrix(
+        model=model,
+        modules={"proj": model.proj},
+        calibration_batches=batches,
+        device="cpu",
+    )
+
+    assert meta["collected_count"] == 1
+    assert "proj" in imatrix
+    assert imatrix["proj"].shape == (4,)
+    assert torch.allclose(imatrix["proj"], torch.ones(4) / 4)
+
+
+def test_run_llama_k_quantization_supports_materialized_no_imatrix() -> None:
+    model = _TinyModel()
+    original = model.proj.weight.detach().clone()
+
+    quantized_model, meta = run_llama_k_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "llama_k",
+            "exclude_lm_head": True,
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "imatrix": {"enabled": False},
+            "k_quant": {
+                "n_steps": 2,
+                "scale_quantization": True,
+                "superblock_size": 8,
+                "row_chunk_size": 2,
+            },
+        },
+        calibration_batches=[],
+        device="cpu",
+    )
+
+    assert quantized_model is model
+    assert meta["backend"] == "torch"
+    assert meta["method"] == "llama_k"
+    assert meta["k_quant"]["quantized_modules"] == 1
+    assert not torch.equal(model.proj.weight, original)
