@@ -65,11 +65,21 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         )
 
     calibration_batches: list[dict[str, Any]] = []
+    llama_k_cfg = config.get("imatrix") or {}
+    llama_k_preconditioner_cfg = config.get("preconditioner") or {}
+    llama_k_uses_imatrix = bool(llama_k_cfg.get("enabled", True))
+    llama_k_uses_awq_preconditioner = (
+        backend == "torch"
+        and method == "llama_k"
+        and str(llama_k_preconditioner_cfg.get("method") or "").lower() == "awq"
+        and bool(llama_k_preconditioner_cfg.get("enabled", True))
+    )
+
     if backend == "spinquant":
         log.info("spinquant ptq: calibration data is not used by this backend")
-    elif backend == "torch" and method == "llama_k" and bool((config.get("imatrix") or {}).get("enabled", True)):
+    elif backend == "torch" and method == "llama_k" and (llama_k_uses_imatrix or llama_k_uses_awq_preconditioner):
         log.info(
-            "loading llama_k imatrix calibration data ... "
+            "loading llama_k calibration data ... "
             f"({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})"
         )
         calibration_batches, snapshot = load_token_batches(

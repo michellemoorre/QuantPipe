@@ -48,7 +48,14 @@ def describe_llama_k_quantization(config: dict[str, Any]) -> str:
         bit_text = f"W{int(config['weights']['n_bit'])}"
     imatrix_cfg = config.get("imatrix") or {}
     imatrix_text = "imatrix" if bool(imatrix_cfg.get("enabled", True)) else "no-imatrix"
-    return f"{bit_text}  |  llama-k materialized {imatrix_text}"
+    preconditioner_cfg = config.get("preconditioner") or {}
+    preconditioner_text = ""
+    if (
+        str(preconditioner_cfg.get("method") or "").lower() == "awq"
+        and bool(preconditioner_cfg.get("enabled", True))
+    ):
+        preconditioner_text = "+awq-preconditioned"
+    return f"{bit_text}  |  llama-k materialized {imatrix_text}{preconditioner_text}"
 
 
 def run_llama_k_quantization(
@@ -116,6 +123,24 @@ def run_llama_k_quantization(
 
     name_by_module = {id(module): name for name, module in selected_modules}
     selected_by_name = dict(selected_modules)
+    preconditioner_cfg = config.get("preconditioner") or {}
+    awq_scales: dict[str, torch.Tensor] = {}
+    preconditioner_meta: dict[str, Any] = {"enabled": False}
+    if (
+        str(preconditioner_cfg.get("method") or "").lower() == "awq"
+        and bool(preconditioner_cfg.get("enabled", True))
+    ):
+        if not calibration_batches:
+            raise ValueError("llama_k AWQ preconditioner requires calibration batches.")
+        awq_scales, preconditioner_meta = _collect_awq_preconditioner(
+            model=model,
+            module_groups=module_groups,
+            name_by_module=name_by_module,
+            calibration_batches=calibration_batches,
+            device=device,
+            awq_cfg=preconditioner_cfg,
+        )
+
     imatrix_cfg = config.get("imatrix") or {}
     use_imatrix = bool(imatrix_cfg.get("enabled", True))
     imatrix_data: dict[str, torch.Tensor] = {}
@@ -137,6 +162,7 @@ def run_llama_k_quantization(
         name_by_module=name_by_module,
         imatrix_data=imatrix_data,
         use_imatrix=use_imatrix,
+        awq_scales=awq_scales,
         k_cfg=k_cfg,
     )
 
@@ -153,11 +179,17 @@ def run_llama_k_quantization(
         },
         "activations": None,
         "except_layers": except_layers,
-        "calibration_iterations": len(calibration_batches) if use_imatrix else 0,
+        "calibration_iterations": (
+            len(calibration_batches)
+            if use_imatrix or bool(preconditioner_meta.get("enabled"))
+            else 0
+        ),
         "model_preflight": preflight_meta,
         "imatrix": imatrix_meta,
         "k_quant": quant_meta,
     }
+    if preconditioner_meta.get("enabled"):
+        meta["preconditioner"] = preconditioner_meta
     if schedule_meta is not None:
         meta["weight_schedule"] = schedule_meta
     if selection_guard["protected_module_patterns"]:
@@ -268,12 +300,161 @@ def _select_llama_k_modules(
     return selected
 
 
+def _collect_awq_preconditioner(
+    *,
+    model: Any,
+    module_groups: list[dict[str, Any]],
+    name_by_module: dict[int, str],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+    awq_cfg: dict[str, Any],
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    try:
+        from qlip_algorithms.quantization.awq import AWQ
+    except ImportError as exc:  # pragma: no cover - exercised in container
+        raise RuntimeError("QLIP AWQ is required for llama_k AWQ preconditioning.") from exc
+    from torch.nn.utils import parametrize
+
+    linears_by_name: dict[str, torch.nn.Linear] = {}
+    skipped_non_linear: list[str] = []
+    managers: list[Any] = []
+    original_weights: dict[str, torch.Tensor] = {}
+    group_meta: list[dict[str, Any]] = []
+
+    try:
+        for group in module_groups:
+            group_modules: list[torch.nn.Linear] = []
+            module_names = list((group.get("schedule") or {}).get("module_names") or [])
+            for index, module in enumerate(group["modules"]):
+                name = module_names[index] if index < len(module_names) else name_by_module.get(id(module), "")
+                if not isinstance(module, torch.nn.Linear):
+                    if name:
+                        skipped_non_linear.append(name)
+                    continue
+                group_modules.append(module)
+                linears_by_name[name] = module
+                original_weights.setdefault(name, module.weight.detach().clone())
+
+            if not group_modules:
+                continue
+
+            group_config = group["config"]
+            setup_result = AWQ.setup_modules(
+                modules=group_modules,
+                weights_scheme=_coerce_quant_scheme(group_config["weights_scheme"]),
+                weights_granularity=_coerce_quant_granularity(group_config["weights_granularity"]),
+                activations_scheme=None,
+                activations_granularity=group_config.get("activations_granularity", "per-batch"),
+                quantization_mode="static",
+                calibration_iterations=len(calibration_batches),
+                n_grid=int(awq_cfg.get("n_grid", 20)),
+                max_cached_batches=int(awq_cfg.get("max_cached_batches", 16)),
+                need_sync=bool(awq_cfg.get("need_sync", False)),
+            )
+            managers_dict = setup_result[0]
+            if not isinstance(managers_dict, dict):
+                raise TypeError("AWQ.setup_modules must return a managers dict.")
+            for manager in managers_dict.values():
+                if manager is not None:
+                    managers.append(manager)
+            group_meta.append(
+                {
+                    "name": group["name"],
+                    "count": len(group_modules),
+                    "weights_n_bit": int(group_config["weights_scheme"]["n_bit"]),
+                }
+            )
+
+        with torch.no_grad():
+            for batch in log.progress(
+                calibration_batches,
+                "awq preconditioner calibration",
+                total=len(calibration_batches),
+            ):
+                batch = {key: value.to(device) for key, value in batch.items()}
+                model(**batch)
+
+        scales: dict[str, torch.Tensor] = {}
+        missing_scales: list[str] = []
+        for name, module in linears_by_name.items():
+            input_adapter = getattr(module, "input_adapter", None)
+            scale = getattr(input_adapter, "equalization_scale", None)
+            if not isinstance(scale, torch.Tensor):
+                missing_scales.append(name)
+                continue
+            scales[name] = scale.detach().to(torch.float32).cpu()
+    finally:
+        for manager in managers:
+            remove = getattr(manager, "remove", None)
+            if callable(remove):
+                try:
+                    remove(leave_parametrized=False)
+                except TypeError:
+                    remove()
+        for module in linears_by_name.values():
+            handle = getattr(module, "_awq_auto_hook_handle", None)
+            if handle is not None:
+                try:
+                    handle.remove()
+                except Exception:
+                    pass
+                module._awq_auto_hook_handle = None
+            if parametrize.is_parametrized(module, "weight"):
+                parametrize.remove_parametrizations(module, "weight", leave_parametrized=False)
+        for name, original in original_weights.items():
+            module = linears_by_name.get(name)
+            if module is None:
+                continue
+            with torch.no_grad():
+                module.weight.copy_(original.to(device=module.weight.device, dtype=module.weight.dtype))
+
+    return scales, {
+        "enabled": True,
+        "method": "awq",
+        "module_count": len(linears_by_name),
+        "collected_count": len(scales),
+        "missing_modules": missing_scales[:50],
+        "missing_count": len(missing_scales),
+        "skipped_non_linear_modules": skipped_non_linear[:50],
+        "skipped_non_linear_count": len(skipped_non_linear),
+        "calibration_batches": len(calibration_batches),
+        "n_grid": int(awq_cfg.get("n_grid", 20)),
+        "max_cached_batches": int(awq_cfg.get("max_cached_batches", 16)),
+        "module_groups": group_meta,
+    }
+
+
+def _coerce_quant_scheme(scheme: Any) -> Any:
+    if scheme is None or not isinstance(scheme, dict):
+        return scheme
+    from qlip.quantization.qconfigs import QuantScheme
+
+    return QuantScheme(
+        str(scheme["type"]),
+        int(scheme["n_bit"]),
+        bool(scheme["symmetric"]),
+    )
+
+
+def _coerce_quant_granularity(granularity: Any) -> Any:
+    if not isinstance(granularity, dict):
+        return granularity
+    from qlip.quantization.qconfigs import QuantGranularity
+
+    return QuantGranularity(
+        str(granularity["type"]),
+        int(granularity.get("axis", 0)),
+        int(granularity.get("block_size", 64)),
+    )
+
+
 def _quantize_module_groups(
     *,
     module_groups: list[dict[str, Any]],
     name_by_module: dict[int, str],
     imatrix_data: dict[str, torch.Tensor],
     use_imatrix: bool,
+    awq_scales: dict[str, torch.Tensor],
     k_cfg: dict[str, Any],
 ) -> dict[str, Any]:
     row_chunk_size = int(k_cfg.get("row_chunk_size", 128))
@@ -301,8 +482,19 @@ def _quantize_module_groups(
             if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
                 continue
             importance = imatrix_data.get(name) if use_imatrix else None
+            awq_scale = awq_scales.get(name)
+            quant_weight = weight.detach()
+            if awq_scale is not None:
+                quant_weight, importance, inverse_awq_scale = _apply_awq_preconditioner(
+                    module_name=name,
+                    weight=quant_weight,
+                    importance=importance,
+                    scale=awq_scale,
+                )
+            else:
+                inverse_awq_scale = None
             quantized = quantize_weight_llama_k(
-                weight.detach(),
+                quant_weight,
                 n_bit=n_bit,
                 block_size=block_size,
                 symmetric=symmetric,
@@ -313,6 +505,8 @@ def _quantize_module_groups(
                 row_chunk_size=row_chunk_size,
                 weight_mode=weight_mode,
             )
+            if inverse_awq_scale is not None:
+                quantized = quantized * inverse_awq_scale
             with torch.no_grad():
                 weight.copy_(quantized.to(device=weight.device, dtype=weight.dtype))
             quantized_modules += 1
@@ -325,6 +519,7 @@ def _quantize_module_groups(
                     "symmetric": symmetric,
                     "block_size": block_size,
                     "used_imatrix": importance is not None,
+                    "awq_preconditioned": awq_scale is not None,
                 }
             )
 
@@ -339,6 +534,32 @@ def _quantize_module_groups(
         "quantized_parameters": total_params,
         "modules": records,
     }
+
+
+def _apply_awq_preconditioner(
+    *,
+    module_name: str,
+    weight: torch.Tensor,
+    importance: torch.Tensor | None,
+    scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    if scale.ndim != 1:
+        scale = scale.reshape(-1)
+    if int(scale.numel()) != int(weight.shape[1]):
+        raise RuntimeError(
+            "AWQ preconditioner scale shape does not match Linear input dimension for "
+            f"{module_name}: scale={tuple(scale.shape)} weight={tuple(weight.shape)}"
+        )
+    if torch.any(scale == 0):
+        raise RuntimeError(f"AWQ preconditioner scale contains zeros for {module_name}.")
+    scale = scale.to(device=weight.device, dtype=torch.float32)
+    scale_view = scale.to(dtype=weight.dtype).view(1, -1)
+    scaled_weight = weight * scale_view
+    adjusted_importance = None
+    if importance is not None:
+        adjusted_importance = importance.to(device=weight.device, dtype=torch.float32) / scale.square()
+    inverse_scale = (1.0 / scale).to(device=weight.device, dtype=weight.dtype).view(1, -1)
+    return scaled_weight, adjusted_importance, inverse_scale
 
 
 def _resolve_block_size(granularity: Any) -> int:

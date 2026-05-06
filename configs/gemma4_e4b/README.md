@@ -18,6 +18,7 @@ Current assumptions:
 - `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml` keeps the same asymmetric AWQ probe but uses GGUF-like scale group sizes: W4/W5 block32 and W6 block16.
 - `it_bf16_llama_k_ud_q4_k_xl_text_no_imatrix_gguf_gs_dist_proxy_fast.yaml` uses a materialized HF-native K-like quantizer with the same text-only `UD-Q4_K_XL` schedule and GGUF-like group sizes, but no calibration imatrix.
 - `it_bf16_llama_k_ud_q4_k_xl_text_mlx_imatrix_gguf_gs_dist_proxy_fast.yaml` repeats that K-like quantizer with MLX calibration v5 imatrix weighting.
+- `it_bf16_awq_llama_k_ud_q4_k_xl_text_mlx_imatrix_exact_alloc_gguf_gs_dist_proxy_fast.yaml` first collects AWQ input scales, then applies llama-k to `W * s` and materializes `Q_K(W * s) / s`; token embeddings are still llama-k only because they have no Linear input activation.
 - Distribution proxy configs use fixed prompt sets in `/workspace/misc/gemma4_dist_proxy`. Run them through `scripts/run_gemma4_dist_proxy.sh`; it builds the prompt files once and then reuses them. Profiles are `ultrafast`, `fast`, and `standard`; `ultrafast` skips candidate greedy-path/LCP metrics and is meant for quick KL/EAR/top1 checks.
 
 Open item:
