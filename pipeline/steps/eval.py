@@ -17,7 +17,10 @@ from pipeline.evaluation.perplexity import (
     finalize_perplexity,
     resolve_perplexity_protocol,
 )
-from pipeline.evaluation.distribution_proxy import run_distribution_proxy_eval
+from pipeline.evaluation.distribution_proxy import (
+    resolve_distribution_proxy_config,
+    run_distribution_proxy_eval,
+)
 from pipeline.evaluation.kl_divergence import run_kl_divergence_eval
 import pipeline.logging as log
 
@@ -237,11 +240,12 @@ def _distribution_proxy_step(
     processor: Any | None,
     device: str,
 ) -> None:
+    resolved_config = resolve_distribution_proxy_config(config)
     results = run_distribution_proxy_eval(
         candidate_model=model,
         tokenizer=tokenizer,
         processor=processor,
-        config=config,
+        config=resolved_config,
         device=device,
         seed=context.seed,
     )
@@ -261,7 +265,10 @@ def _distribution_proxy_step(
             "step_kind": "eval",
             "method": "distribution_proxy",
             "teacher": results["teacher"],
-            "data": dict(config["data"]),
+            "profile": resolved_config.get("profile"),
+            "data": dict(resolved_config["data"]),
+            "generation": dict(resolved_config.get("generation") or {}),
+            "metrics_config": dict(resolved_config.get("metrics") or {}),
             "results": results["results"]["overall"],
             "per_prompt_summary": str(per_prompt_path),
         },

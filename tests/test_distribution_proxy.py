@@ -221,7 +221,9 @@ def test_distribution_proxy_flattened_metrics_are_headline_only() -> None:
 
 def test_distribution_proxy_eval_step_writes_artifacts(tmp_path: Path, monkeypatch) -> None:
     def fake_distribution_proxy(*args, **kwargs):
-        del args, kwargs
+        del args
+        assert kwargs["config"]["data"]["prompt_file"].endswith("/ultrafast.jsonl")
+        assert kwargs["config"]["metrics"]["compute_lcp"] is False
         return {
             "teacher": {"hf_id": "teacher"},
             "data_snapshot": {"prompt_file": "prompts.jsonl"},
@@ -241,8 +243,8 @@ def test_distribution_proxy_eval_step_writes_artifacts(tmp_path: Path, monkeypat
         context,
         {
             "method": "distribution_proxy",
+            "profile": "ultrafast",
             "teacher": {"hf_id": "teacher"},
-            "data": {"prompt_file": "prompts.jsonl"},
         },
         artifacts,
     )
