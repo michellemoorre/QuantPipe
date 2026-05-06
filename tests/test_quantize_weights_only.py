@@ -128,7 +128,7 @@ def test_build_rotate_aware_ptq_groups_adds_o_proj_special_case() -> None:
     )
 
     assert [group["name"] for group in groups] == ["default", "o_proj", "down_proj"]
-    assert len(groups[0]["modules"]) == 1
+    assert len(groups[0]["modules"]) == 3
     assert groups[1]["config"]["quantization_mode"] == "dynamic"
     assert groups[1]["config"]["activations_scheme"]["n_bit"] == 32
     assert groups[1]["runtime_activation_adapter"] == {
