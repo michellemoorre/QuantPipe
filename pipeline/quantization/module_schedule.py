@@ -15,6 +15,7 @@ def build_weight_scheduled_module_groups(
     config: dict[str, Any],
     except_layers: list[str],
     base_config: dict[str, Any],
+    named_modules: list[tuple[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     schedule_cfg = config.get("weight_schedule")
     if not schedule_cfg:
@@ -22,9 +23,13 @@ def build_weight_scheduled_module_groups(
     if not isinstance(schedule_cfg, dict):
         raise ValueError("weight_schedule must be a mapping.")
 
-    named_linears = filter_named_modules(
-        iter_named_linear_modules(model),
-        exclude=set(except_layers),
+    named_linears = (
+        list(named_modules)
+        if named_modules is not None
+        else filter_named_modules(
+            iter_named_linear_modules(model),
+            exclude=set(except_layers),
+        )
     )
     modules_by_name = {name: module for name, module in named_linears}
     if not modules_by_name:

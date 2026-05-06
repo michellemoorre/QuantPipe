@@ -16,6 +16,10 @@ from pipeline.quantization.qlip import (
 from pipeline.selectors import (
     filter_named_modules,
     iter_named_linear_modules,
+    is_excluded_module_name,
+    is_included_module_name,
+    resolve_excluded_module_names,
+    resolve_included_module_names,
     validate_protected_module_selection,
 )
 
@@ -59,10 +63,7 @@ def run_llama_k_quantization(
     weights_cfg = config["weights"]
     activations_cfg = resolve_activation_config(config)
     except_layers = resolve_excluded_linear_layer_names(model, config)
-    selected_modules = filter_named_modules(
-        iter_named_linear_modules(model),
-        exclude=set(except_layers),
-    )
+    selected_modules = _select_llama_k_modules(model, config=config, except_layers=except_layers)
     selection_guard = validate_protected_module_selection(
         model,
         selected_modules,
@@ -93,6 +94,7 @@ def run_llama_k_quantization(
         config=config,
         except_layers=except_layers,
         base_config=shared_kwargs,
+        named_modules=selected_modules,
     )
     if not module_groups:
         module_groups = [
@@ -181,6 +183,8 @@ def collect_input_imatrix(
             x = inputs[0]
             if not isinstance(x, torch.Tensor) or x.numel() == 0:
                 return
+            if not torch.is_floating_point(x):
+                return
             flat = x.detach().reshape(-1, x.shape[-1]).to(torch.float32)
             entry = entries.get(module_name)
             if entry is None:
@@ -224,6 +228,44 @@ def collect_input_imatrix(
         "missing_count": len(skipped),
         "calibration_batches": len(calibration_batches),
     }
+
+
+def _select_llama_k_modules(
+    model: Any,
+    *,
+    config: dict[str, Any],
+    except_layers: list[str],
+) -> list[tuple[str, torch.nn.Module]]:
+    selected = filter_named_modules(
+        iter_named_linear_modules(model),
+        exclude=set(except_layers),
+    )
+    selected_by_name = dict(selected)
+
+    extra_patterns = {str(pattern) for pattern in (config.get("extra_weight_module_patterns") or [])}
+    if not extra_patterns:
+        return selected
+
+    include = resolve_included_module_names(config)
+    exclude = resolve_excluded_module_names(config, exclude_lm_head_default=False)
+    for name, module in model.named_modules():
+        if not name or name in selected_by_name:
+            continue
+        if not is_included_module_name(name, include):
+            continue
+        if is_excluded_module_name(name, exclude):
+            continue
+        if not is_included_module_name(name, extra_patterns):
+            continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            weight = weight.data
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            continue
+        selected.append((name, module))
+        selected_by_name[name] = module
+
+    return selected
 
 
 def _quantize_module_groups(

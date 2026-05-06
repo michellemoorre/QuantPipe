@@ -20,6 +20,26 @@ class _TinyModel(torch.nn.Module):
         return {"logits": self.proj(x)}
 
 
+class _TinyEmbeddingLike(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(4, 4))
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.embedding(input_ids % 4, self.weight)
+
+
+class _TinyModelWithExtraWeight(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.extra = _TinyEmbeddingLike()
+        self.proj = torch.nn.Linear(4, 3, bias=False)
+        self.config = type("Config", (), {"tie_word_embeddings": False})()
+
+    def forward(self, input_ids: torch.Tensor, **_kwargs):
+        return {"logits": self.proj(self.extra(input_ids))}
+
+
 def test_quantize_weight_llama_k_preserves_shape_and_dtype() -> None:
     weight = torch.tensor(
         [
@@ -97,3 +117,38 @@ def test_run_llama_k_quantization_supports_materialized_no_imatrix() -> None:
     assert meta["method"] == "llama_k"
     assert meta["k_quant"]["quantized_modules"] == 1
     assert not torch.equal(model.proj.weight, original)
+
+
+def test_run_llama_k_quantization_can_include_extra_2d_weight_modules() -> None:
+    model = _TinyModelWithExtraWeight()
+    original_extra = model.extra.weight.detach().clone()
+
+    _quantized_model, meta = run_llama_k_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "llama_k",
+            "extra_weight_module_patterns": ["extra"],
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "imatrix": {"enabled": True},
+            "k_quant": {
+                "n_steps": 2,
+                "scale_quantization": True,
+                "superblock_size": 4,
+                "row_chunk_size": 2,
+            },
+        },
+        calibration_batches=[{"input_ids": torch.tensor([[0, 1, 2, 3]])}],
+        device="cpu",
+    )
+
+    records = {record["name"]: record for record in meta["k_quant"]["modules"]}
+    assert set(records) == {"extra", "proj"}
+    assert records["extra"]["used_imatrix"] is False
+    assert records["proj"]["used_imatrix"] is True
+    assert not torch.equal(model.extra.weight, original_extra)
