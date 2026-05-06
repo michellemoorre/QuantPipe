@@ -40,6 +40,17 @@ class _HessianStats:
     samples: int = 0
 
 
+@dataclass(frozen=True)
+class _LayerInputSample:
+    hidden_state: torch.Tensor
+    args_tail: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+
+class _StopForward(Exception):
+    pass
+
+
 class _WeightQuantizer:
     """Standalone OBR-derived groupwise weight quantizer used by GPTQ."""
 
@@ -285,6 +296,7 @@ def run_gptq_quantization(
     percdamp = float(gptq_cfg.get("percdamp", 0.01))
     mse = bool(gptq_cfg.get("mse", False))
     hessian_device = str(gptq_cfg.get("hessian_device", "module"))
+    cache_device = str(gptq_cfg.get("cache_device", "cpu"))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
 
     records: list[dict[str, Any]] = []
@@ -326,6 +338,21 @@ def run_gptq_quantization(
             }
         )
 
+    previous_use_cache = _set_model_use_cache(model, False)
+    try:
+        layer_samples = _capture_decoder_inputs(
+            model=model,
+            first_layer=layers[0],
+            calibration_batches=calibration_batches,
+            device=device,
+            cache_device=cache_device,
+        )
+    finally:
+        _restore_model_use_cache(model, previous_use_cache)
+
+    initial_capture_count = len(layer_samples)
+    hessian_forward_count = 0
+    propagation_forward_count = 0
     for layer_index, _layer in enumerate(log.progress(layers, "gptq layers")):
         layer_prefix = f"{layers_prefix}.{layer_index}"
         layer_linears = {
@@ -333,52 +360,60 @@ def run_gptq_quantization(
             for name in sorted(layer_owned_names)
             if name.startswith(layer_prefix + ".")
         }
-        if not layer_linears:
-            continue
-
-        for group_name, group_names in _ordered_layer_groups(
-            layer_prefix=layer_prefix,
-            module_names=layer_linears.keys(),
-            sequential_groups=sequential_groups,
-        ):
-            collectors = _collect_hessians(
-                model=model,
-                modules={name: layer_linears[name] for name in group_names},
-                calibration_batches=calibration_batches,
-                device=device,
-                hessian_device=hessian_device,
-                progress_label=f"gptq calibration L{layer_index} {group_name}",
-            )
-            for name in group_names:
-                module = layer_linears[name]
-                stats = collectors.get(name)
-                if stats is None or stats.hessian is None or stats.samples <= 0:
-                    skipped.append({"name": name, "reason": "missing_hessian"})
-                    continue
-                weight = module.weight
-                qweight, quant_info = quantize_weight_gptq(
-                    weight,
-                    hessian=stats.hessian,
-                    samples=stats.samples,
-                    module_config=config_by_name[name],
-                    blocksize=blocksize,
-                    percdamp=percdamp,
-                    mse=mse,
+        if layer_linears:
+            for group_name, group_names in _ordered_layer_groups(
+                layer_prefix=layer_prefix,
+                module_names=layer_linears.keys(),
+                sequential_groups=sequential_groups,
+            ):
+                collectors = _collect_layer_hessians(
+                    layer=_layer,
+                    modules={name: layer_linears[name] for name in group_names},
+                    device=device,
+                    samples=layer_samples,
+                    hessian_device=hessian_device,
+                    progress_label=f"gptq calibration L{layer_index} {group_name}",
                 )
-                with torch.no_grad():
-                    weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
-                total_params += int(weight.numel())
-                records.append(
-                    {
-                        "name": name,
-                        "shape": list(weight.shape),
-                        "method": "gptq",
-                        "group": group_name,
-                        "samples": stats.samples,
-                        **quant_info,
-                    }
-                )
-            _cleanup_memory()
+                hessian_forward_count += len(layer_samples)
+                for name in group_names:
+                    module = layer_linears[name]
+                    stats = collectors.get(name)
+                    if stats is None or stats.hessian is None or stats.samples <= 0:
+                        skipped.append({"name": name, "reason": "missing_hessian"})
+                        continue
+                    weight = module.weight
+                    qweight, quant_info = quantize_weight_gptq(
+                        weight,
+                        hessian=stats.hessian,
+                        samples=stats.samples,
+                        module_config=config_by_name[name],
+                        blocksize=blocksize,
+                        percdamp=percdamp,
+                        mse=mse,
+                    )
+                    with torch.no_grad():
+                        weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
+                    total_params += int(weight.numel())
+                    records.append(
+                        {
+                            "name": name,
+                            "shape": list(weight.shape),
+                            "method": "gptq",
+                            "group": group_name,
+                            "samples": stats.samples,
+                            **quant_info,
+                        }
+                    )
+                _cleanup_memory()
+        layer_samples = _propagate_layer_samples(
+            layer=_layer,
+            samples=layer_samples,
+            device=device,
+            cache_device=cache_device,
+            progress_label=f"gptq propagate L{layer_index}",
+        )
+        propagation_forward_count += len(layer_samples)
+        _cleanup_memory()
 
     meta: dict[str, Any] = {
         "backend": "torch",
@@ -400,7 +435,12 @@ def run_gptq_quantization(
             "percdamp": percdamp,
             "mse": mse,
             "hessian_device": hessian_device,
+            "cache_device": cache_device,
             "sequential_groups": sequential_groups,
+            "calibration_mode": "decoder_layer_cache",
+            "initial_decoder_input_captures": initial_capture_count,
+            "hessian_layer_forwards": hessian_forward_count,
+            "propagation_layer_forwards": propagation_forward_count,
             "quantized_modules": len(records),
             "quantized_parameters": total_params,
             "skipped_modules": skipped[:50],
@@ -612,12 +652,83 @@ def _column_param(param_matrix: torch.Tensor, col_idx: int) -> torch.Tensor:
     return param_matrix[:, col_idx]
 
 
-def _collect_hessians(
+def _capture_decoder_inputs(
     *,
     model: Any,
-    modules: dict[str, torch.nn.Linear],
+    first_layer: torch.nn.Module,
     calibration_batches: list[dict[str, Any]],
     device: str,
+    cache_device: str,
+) -> list[_LayerInputSample]:
+    samples: list[_LayerInputSample] = []
+
+    def _save_sample(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        if not args or not isinstance(args[0], torch.Tensor):
+            raise RuntimeError("GPTQ first decoder layer did not receive tensor hidden_states.")
+        hidden_state = _detach_cache_value(args[0], cache_device=cache_device)
+        if not isinstance(hidden_state, torch.Tensor):
+            raise RuntimeError("GPTQ could not cache first decoder layer hidden_states.")
+        samples.append(
+            _LayerInputSample(
+                hidden_state=hidden_state,
+                args_tail=tuple(
+                    _detach_cache_value(value, cache_device=cache_device)
+                    for value in args[1:]
+                ),
+                kwargs={
+                    key: _detach_cache_value(value, cache_device=cache_device)
+                    for key, value in kwargs.items()
+                },
+            )
+        )
+
+    def _hook_with_kwargs(
+        _module: torch.nn.Module,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        _save_sample(args, kwargs)
+        raise _StopForward
+
+    def _hook_without_kwargs(_module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+        _save_sample(args, {})
+        raise _StopForward
+
+    try:
+        handle = first_layer.register_forward_pre_hook(_hook_with_kwargs, with_kwargs=True)
+    except TypeError:  # pragma: no cover - older PyTorch fallback
+        handle = first_layer.register_forward_pre_hook(_hook_without_kwargs)
+
+    try:
+        with torch.no_grad():
+            for batch in log.progress(
+                calibration_batches,
+                "gptq capture decoder inputs",
+                total=len(calibration_batches),
+            ):
+                batch = {key: value.to(device) for key, value in batch.items()}
+                try:
+                    model(**batch)
+                except _StopForward:
+                    continue
+                raise RuntimeError("GPTQ first decoder layer hook was not reached.")
+    finally:
+        handle.remove()
+
+    if len(samples) != len(calibration_batches):
+        raise RuntimeError(
+            "GPTQ decoder input capture count mismatch: "
+            f"{len(samples)} / {len(calibration_batches)}."
+        )
+    return samples
+
+
+def _collect_layer_hessians(
+    *,
+    layer: torch.nn.Module,
+    modules: dict[str, torch.nn.Linear],
+    device: str,
+    samples: list[_LayerInputSample],
     hessian_device: str,
     progress_label: str,
 ) -> dict[str, _HessianStats]:
@@ -634,7 +745,7 @@ def _collect_hessians(
             if not torch.is_floating_point(x):
                 return
             flat = x.detach().reshape(-1, x.shape[-1])
-            target_device = flat.device if hessian_device == "module" else torch.device("cpu")
+            target_device = flat.device if hessian_device == "module" else torch.device(hessian_device)
             flat = flat.to(device=target_device, dtype=torch.float32)
             entry = stats[module_name]
             if entry.hessian is None:
@@ -653,17 +764,114 @@ def _collect_hessians(
 
     try:
         with torch.no_grad():
-            for batch in log.progress(
-                calibration_batches,
+            for sample in log.progress(
+                samples,
                 progress_label,
-                total=len(calibration_batches),
+                total=len(samples),
             ):
-                batch = {key: value.to(device) for key, value in batch.items()}
-                model(**batch)
+                output = _forward_layer_sample(layer, sample, device=device)
+                del output
     finally:
         for handle in handles:
             handle.remove()
     return stats
+
+
+def _propagate_layer_samples(
+    *,
+    layer: torch.nn.Module,
+    samples: list[_LayerInputSample],
+    device: str,
+    cache_device: str,
+    progress_label: str,
+) -> list[_LayerInputSample]:
+    next_samples: list[_LayerInputSample] = []
+    with torch.no_grad():
+        for sample in log.progress(samples, progress_label, total=len(samples)):
+            output = _forward_layer_sample(layer, sample, device=device)
+            hidden_state = _extract_layer_hidden_state(output)
+            cached_hidden = _detach_cache_value(hidden_state, cache_device=cache_device)
+            if not isinstance(cached_hidden, torch.Tensor):
+                raise RuntimeError("GPTQ could not cache propagated decoder hidden_states.")
+            next_samples.append(
+                _LayerInputSample(
+                    hidden_state=cached_hidden,
+                    args_tail=sample.args_tail,
+                    kwargs=sample.kwargs,
+                )
+            )
+    return next_samples
+
+
+def _forward_layer_sample(
+    layer: torch.nn.Module,
+    sample: _LayerInputSample,
+    *,
+    device: str,
+) -> Any:
+    hidden_state = sample.hidden_state.to(device)
+    args_tail = tuple(_move_cache_value(value, device=device) for value in sample.args_tail)
+    kwargs = {
+        key: _move_cache_value(value, device=device)
+        for key, value in sample.kwargs.items()
+    }
+    return layer(hidden_state, *args_tail, **kwargs)
+
+
+def _extract_layer_hidden_state(output: Any) -> torch.Tensor:
+    if isinstance(output, torch.Tensor):
+        return output
+    if isinstance(output, (tuple, list)) and output and isinstance(output[0], torch.Tensor):
+        return output[0]
+    raise RuntimeError(f"GPTQ could not extract hidden_states from layer output {type(output)!r}.")
+
+
+def _detach_cache_value(value: Any, *, cache_device: str) -> Any:
+    if isinstance(value, torch.Tensor):
+        target_device = value.device if cache_device == "module" else torch.device(cache_device)
+        return value.detach().to(device=target_device).clone()
+    if isinstance(value, tuple):
+        return tuple(_detach_cache_value(item, cache_device=cache_device) for item in value)
+    if isinstance(value, list):
+        return [_detach_cache_value(item, cache_device=cache_device) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _detach_cache_value(item, cache_device=cache_device)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _move_cache_value(value: Any, *, device: str) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, tuple):
+        return tuple(_move_cache_value(item, device=device) for item in value)
+    if isinstance(value, list):
+        return [_move_cache_value(item, device=device) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _move_cache_value(item, device=device)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _set_model_use_cache(model: Any, value: bool) -> bool | None:
+    config = getattr(model, "config", None)
+    if config is None or not hasattr(config, "use_cache"):
+        return None
+    previous = bool(getattr(config, "use_cache"))
+    setattr(config, "use_cache", bool(value))
+    return previous
+
+
+def _restore_model_use_cache(model: Any, previous: bool | None) -> None:
+    if previous is None:
+        return
+    config = getattr(model, "config", None)
+    if config is not None and hasattr(config, "use_cache"):
+        setattr(config, "use_cache", previous)
 
 
 def _select_gptq_modules(

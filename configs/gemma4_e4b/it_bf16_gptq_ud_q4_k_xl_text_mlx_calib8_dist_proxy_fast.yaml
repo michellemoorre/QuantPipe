@@ -57,6 +57,7 @@ quantize:
       percdamp: 0.01
       mse: false
       hessian_device: module
+      cache_device: cpu
       sequential_groups: true
     data:
       dataset: mlx_lm_calibration_v5

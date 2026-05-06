@@ -5,6 +5,16 @@ import torch
 from pipeline.quantization.gptq import quantize_weight_gptq, run_gptq_quantization
 
 
+class _CountingLinear(torch.nn.Linear):
+    def __init__(self, in_features: int, out_features: int, bias: bool = False) -> None:
+        super().__init__(in_features, out_features, bias=bias)
+        self.forward_count = 0
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        self.forward_count += 1
+        return super().forward(input)
+
+
 class _TinyMLP(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -42,7 +52,7 @@ class _TinyModel(torch.nn.Module):
         super().__init__()
         self.model = torch.nn.Module()
         self.model.language_model = _TinyLanguageModel()
-        self.lm_head = torch.nn.Linear(4, 8, bias=False)
+        self.lm_head = _CountingLinear(4, 8, bias=False)
         self.config = type("Config", (), {"tie_word_embeddings": False})()
 
     def forward(self, input_ids: torch.Tensor, **_kwargs):
@@ -104,6 +114,7 @@ def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
                 "blocksize": 4,
                 "percdamp": 0.01,
                 "hessian_device": "cpu",
+                "cache_device": "cpu",
                 "sequential_groups": True,
             },
         },
@@ -114,10 +125,15 @@ def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
     assert meta["backend"] == "torch"
     assert meta["method"] == "gptq"
     assert meta["gptq"]["quantized_modules"] == 3
+    assert meta["gptq"]["calibration_mode"] == "decoder_layer_cache"
+    assert meta["gptq"]["initial_decoder_input_captures"] == 1
+    assert meta["gptq"]["hessian_layer_forwards"] == 2
+    assert meta["gptq"]["propagation_layer_forwards"] == 1
     methods = {record["name"]: record["method"] for record in meta["gptq"]["modules"]}
     assert methods["model.language_model.embed_tokens"] == "rtn_fallback"
     assert methods["model.language_model.layers.0.mlp.up_proj"] == "gptq"
     assert methods["model.language_model.layers.0.mlp.down_proj"] == "gptq"
+    assert model.lm_head.forward_count == 0
     assert not torch.equal(model.model.language_model.embed_tokens.weight, embed_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.up_proj.weight, up_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.down_proj.weight, down_before)
