@@ -15,6 +15,36 @@ DEFAULT_STOP_TOKENS = ("<end_of_turn>", "<turn|>", "<eos>")
 LCP_THRESHOLDS = (1, 4, 8, 16, 32, 64)
 MARGIN_THRESHOLDS = (0.5, 1.0, 2.0)
 EPS = 1e-30
+DEFAULT_PROMPT_DIR = "/workspace/misc/gemma4_dist_proxy"
+DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
+    "ultrafast": {
+        "prompt_set": "ultrafast",
+        "path_length": 16,
+        "top_k": 32,
+        "compute_lcp": False,
+    },
+    "fast": {
+        "prompt_set": "fast",
+        "path_length": 32,
+        "top_k": 64,
+        "compute_lcp": True,
+    },
+    "standard": {
+        "prompt_set": "standard",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": True,
+    },
+}
+HEADLINE_PROXY_METRICS = (
+    "kl_mean",
+    "kl_p95",
+    "ear_mean",
+    "top1_agree",
+    "confident_flip_rate",
+    "bf16_path_nll_gap",
+    "lcp_mean",
+)
 
 
 def run_distribution_proxy_eval(
@@ -43,6 +73,7 @@ def run_distribution_proxy_eval(
         _resolve_model_loader_class,
     )
 
+    config = resolve_distribution_proxy_config(config)
     teacher_cfg = dict(config["teacher"])
     teacher_hf_id = teacher_cfg["hf_id"]
     teacher_dtype_name = str(teacher_cfg.get("dtype", config.get("dtype", "bfloat16")))
@@ -72,9 +103,9 @@ def run_distribution_proxy_eval(
     data_cfg = dict(config["data"])
     generation_cfg = dict(config.get("generation") or {})
     metric_cfg = dict(config.get("metrics") or {})
-    top_k = int(metric_cfg.get("top_k") or config.get("top_k") or 64)
-    compute_lcp = bool(metric_cfg.get("compute_lcp", config.get("compute_lcp", True)))
-    path_length = int(generation_cfg.get("path_length") or config.get("path_length") or 32)
+    top_k = int(metric_cfg["top_k"])
+    compute_lcp = bool(metric_cfg["compute_lcp"])
+    path_length = int(generation_cfg["path_length"])
     if top_k <= 0:
         raise ValueError("distribution_proxy top_k must be positive.")
     if path_length <= 0:
@@ -126,6 +157,7 @@ def run_distribution_proxy_eval(
         "overall": overall,
         "by_slice": by_slice,
         "config": {
+            "profile": config.get("profile"),
             "top_k": top_k,
             "path_length": path_length,
             "stop_token_ids": sorted(stop_token_ids),
@@ -145,6 +177,40 @@ def run_distribution_proxy_eval(
         "per_prompt": per_prompt,
         "metrics": _flatten_proxy_metrics(overall=overall, by_slice=by_slice),
     }
+
+
+def resolve_distribution_proxy_config(config: dict[str, Any]) -> dict[str, Any]:
+    resolved = dict(config)
+    profile_name = config.get("profile")
+    data_cfg = dict(config.get("data") or {})
+    generation_cfg = dict(config.get("generation") or {})
+    metric_cfg = dict(config.get("metrics") or {})
+
+    if profile_name is not None:
+        profile_name = str(profile_name)
+        profile = DIST_PROXY_PROFILES.get(profile_name)
+        if profile is None:
+            supported = ", ".join(sorted(DIST_PROXY_PROFILES))
+            raise ValueError(f"Unsupported distribution_proxy profile: {profile_name}. Supported: {supported}")
+        prompt_set = str(data_cfg.get("prompt_set") or profile["prompt_set"])
+        prompt_dir = str(data_cfg.get("prompt_dir") or DEFAULT_PROMPT_DIR)
+        data_cfg.setdefault("prompt_file", f"{prompt_dir}/{prompt_set}.jsonl")
+        data_cfg.setdefault("meta_file", f"{prompt_dir}/{prompt_set}.meta.json")
+        data_cfg["prompt_set"] = prompt_set
+        generation_cfg.setdefault("path_length", profile["path_length"])
+        metric_cfg.setdefault("top_k", profile["top_k"])
+        metric_cfg.setdefault("compute_lcp", profile["compute_lcp"])
+        resolved["profile"] = profile_name
+
+    generation_cfg.setdefault("path_length", config.get("path_length", 32))
+    metric_cfg.setdefault("top_k", config.get("top_k", 64))
+    metric_cfg.setdefault("compute_lcp", config.get("compute_lcp", True))
+    if "data" not in config and "prompt_file" in config:
+        data_cfg["prompt_file"] = config["prompt_file"]
+    resolved["data"] = data_cfg
+    resolved["generation"] = generation_cfg
+    resolved["metrics"] = metric_cfg
+    return resolved
 
 
 def load_distribution_prompt_records(
@@ -615,12 +681,14 @@ class _ProxyAccumulator:
 
 def _flatten_proxy_metrics(*, overall: dict[str, Any], by_slice: dict[str, dict[str, Any]]) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
-    for key, value in overall.items():
+    for key in HEADLINE_PROXY_METRICS:
+        value = overall.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             metrics[f"dist_proxy_{key}"] = value
     for slice_name, slice_metrics in by_slice.items():
         safe_slice = str(slice_name).replace("-", "_").replace("/", "_")
-        for key, value in slice_metrics.items():
+        for key in HEADLINE_PROXY_METRICS:
+            value = slice_metrics.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 metrics[f"dist_proxy_{safe_slice}_{key}"] = value
     return metrics

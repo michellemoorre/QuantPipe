@@ -25,18 +25,7 @@ load:
 eval:
   dist_proxy_ultrafast:
     method: distribution_proxy
+    profile: ultrafast
     teacher:
       hf_id: google/gemma-4-E4B-it
       dtype: bfloat16
-    data:
-      prompt_file: /workspace/misc/gemma4_dist_proxy/ultrafast.jsonl
-      meta_file: /workspace/misc/gemma4_dist_proxy/ultrafast.meta.json
-    generation:
-      path_length: 16
-      stop_tokens:
-        - "<end_of_turn>"
-        - "<turn|>"
-        - "<eos>"
-    metrics:
-      top_k: 32
-      compute_lcp: false

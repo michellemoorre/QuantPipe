@@ -12,11 +12,11 @@ from typing import Any
 
 MODEL_ID = "google/gemma-4-E4B-it"
 SLICE_QUOTAS = {
-    "ifeval": {"ultrafast": 4, "fast": 16, "main": 64},
-    "synthetic": {"ultrafast": 4, "fast": 16, "main": 64},
-    "mcq": {"ultrafast": 4, "fast": 16, "main": 64},
-    "code": {"ultrafast": 2, "fast": 8, "main": 32},
-    "general": {"ultrafast": 2, "fast": 8, "main": 32},
+    "ifeval": {"ultrafast": 4, "fast": 16, "standard": 64},
+    "synthetic": {"ultrafast": 4, "fast": 16, "standard": 64},
+    "mcq": {"ultrafast": 4, "fast": 16, "standard": 64},
+    "code": {"ultrafast": 2, "fast": 8, "standard": 32},
+    "general": {"ultrafast": 2, "fast": 8, "standard": 32},
 }
 
 
@@ -42,10 +42,10 @@ def main() -> None:
     records = _with_token_ids(records, tokenizer)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    main_records = _select_records(records, "main")
+    standard_records = _select_records(records, "standard")
     fast_records = _select_records(records, "fast")
     ultrafast_records = _select_records(records, "ultrafast")
-    _write_jsonl(args.output_dir / "main.jsonl", main_records)
+    _write_jsonl(args.output_dir / "standard.jsonl", standard_records)
     _write_jsonl(args.output_dir / "fast.jsonl", fast_records)
     _write_jsonl(args.output_dir / "ultrafast.jsonl", ultrafast_records)
     common_meta = {
@@ -62,7 +62,10 @@ def main() -> None:
         },
         "slice_quotas": SLICE_QUOTAS,
     }
-    _write_json(args.output_dir / "main.meta.json", {**common_meta, "size": "main", "n": len(main_records)})
+    _write_json(
+        args.output_dir / "standard.meta.json",
+        {**common_meta, "size": "standard", "n": len(standard_records)},
+    )
     _write_json(args.output_dir / "fast.meta.json", {**common_meta, "size": "fast", "n": len(fast_records)})
     _write_json(
         args.output_dir / "ultrafast.meta.json",
@@ -72,7 +75,7 @@ def main() -> None:
         "Wrote "
         f"{len(ultrafast_records)} ultrafast prompts, "
         f"{len(fast_records)} fast prompts, "
-        f"and {len(main_records)} main prompts to {args.output_dir}"
+        f"and {len(standard_records)} standard prompts to {args.output_dir}"
     )
 
 
@@ -80,7 +83,7 @@ def _ifeval_records(load_dataset: Any, rng: random.Random) -> list[dict[str, Any
     dataset = list(load_dataset("google/IFEval", split="train"))
     rng.shuffle(dataset)
     records = []
-    for index, row in enumerate(dataset[: SLICE_QUOTAS["ifeval"]["main"]]):
+    for index, row in enumerate(dataset[: SLICE_QUOTAS["ifeval"]["standard"]]):
         records.append(
             _record(
                 slice_name="ifeval",
@@ -97,7 +100,7 @@ def _mcq_records(load_dataset: Any, rng: random.Random) -> list[dict[str, Any]]:
     dataset = list(load_dataset("TIGER-Lab/MMLU-Pro", split="validation"))
     rng.shuffle(dataset)
     records = []
-    for index, row in enumerate(dataset[: SLICE_QUOTAS["mcq"]["main"]]):
+    for index, row in enumerate(dataset[: SLICE_QUOTAS["mcq"]["standard"]]):
         options = list(row["options"])
         prompt = _format_mcq_prompt(str(row["question"]), options)
         records.append(
@@ -140,7 +143,7 @@ def _synthetic_records() -> list[dict[str, Any]]:
     prompts = [template.format(topic=topic) for topic in topics for template in templates]
     return [
         _record("synthetic", "in_repo_synthetic", f"synthetic-{index:03d}", prompt, index)
-        for index, prompt in enumerate(prompts[: SLICE_QUOTAS["synthetic"]["main"]])
+        for index, prompt in enumerate(prompts[: SLICE_QUOTAS["synthetic"]["standard"]])
     ]
 
 

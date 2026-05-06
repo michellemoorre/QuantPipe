@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import fnmatch
 from typing import Any
 
 import torch
 
 import pipeline.logging as log
+from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.spinquant_ptq import ActQuantizer
 from pipeline.selectors import (
     filter_named_modules,
@@ -125,17 +125,16 @@ class CompositeQuantizationManager:
 
 
 def describe_qlip_quantization(config: dict[str, Any]) -> str:
-    schedule_cfg = config.get("bitwidth_schedule")
+    schedule_cfg = config.get("weight_schedule")
     if schedule_cfg:
         bits = [
             int(
-                schedule_cfg.get("default_n_bit")
-                or schedule_cfg.get("default_bits")
+                ((schedule_cfg.get("default") or {}).get("weights") or {}).get("n_bit")
                 or config["weights"]["n_bit"]
             )
         ]
         bits.extend(
-            int(group.get("n_bit") or group.get("bits"))
+            int((group.get("weights") or {})["n_bit"])
             for group in (schedule_cfg.get("groups") or [])
         )
         bit_text = "/".join(f"W{bit}" for bit in sorted(set(bits)))
@@ -279,15 +278,14 @@ def run_qlip_quantization(
 
     preflight_meta = prepare_model_for_quantization(model)
     materialize_parameters_for_qlip(model)
-    module_groups = build_qlip_module_groups(
+    module_groups, schedule_meta = build_qlip_module_groups(
         model=model,
         config=config,
         except_layers=except_layers,
         shared_kwargs=shared_kwargs,
     )
-    resolved_schedule = config.pop("_resolved_bitwidth_schedule", None)
-    if resolved_schedule is not None:
-        qlip_meta["bitwidth_schedule"] = resolved_schedule
+    if schedule_meta is not None:
+        qlip_meta["weight_schedule"] = schedule_meta
     if module_groups:
         if method == "awq":
             quantization_manager, param_groups = _setup_awq_module_groups(
@@ -400,6 +398,8 @@ def _setup_awq_module_groups(
     param_groups: list[Any] = []
     awq_cfg = dict(config.get("awq") or {})
     for group in module_groups:
+        # AWQ equalization lives in adapter managers. Keep them attached until
+        # scale fusion/materialization is implemented explicitly.
         group_config = dict(group["config"])
         setup_result = awq_cls.setup_modules(
             modules=group["modules"],
@@ -634,160 +634,24 @@ def build_qlip_module_groups(
     config: dict[str, Any],
     except_layers: list[str],
     shared_kwargs: dict[str, Any],
-) -> list[dict[str, Any]]:
-    schedule_cfg = config.get("bitwidth_schedule")
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    schedule_cfg = config.get("weight_schedule")
     if schedule_cfg:
-        return build_bitwidth_scheduled_module_groups(
+        return build_weight_scheduled_module_groups(
+            model=model,
+            config=config,
+            except_layers=except_layers,
+            base_config=_make_ptq_group_config(shared_kwargs),
+        )
+    return (
+        build_rotate_aware_ptq_groups(
             model=model,
             config=config,
             except_layers=except_layers,
             shared_kwargs=shared_kwargs,
-        )
-    return build_rotate_aware_ptq_groups(
-        model=model,
-        config=config,
-        except_layers=except_layers,
-        shared_kwargs=shared_kwargs,
+        ),
+        None,
     )
-
-
-def build_bitwidth_scheduled_module_groups(
-    *,
-    model: Any,
-    config: dict[str, Any],
-    except_layers: list[str],
-    shared_kwargs: dict[str, Any],
-) -> list[dict[str, Any]]:
-    schedule_cfg = dict(config.get("bitwidth_schedule") or {})
-    default_n_bit = int(
-        schedule_cfg.get("default_n_bit")
-        or schedule_cfg.get("default_bits")
-        or config["weights"]["n_bit"]
-    )
-    base_cfg = _make_ptq_group_config(shared_kwargs)
-    named_linears = filter_named_modules(
-        iter_named_linear_modules(model),
-        exclude=set(except_layers),
-    )
-    modules_by_name = {name: module for name, module in named_linears}
-    if not modules_by_name:
-        return []
-
-    bit_by_name = {name: default_n_bit for name in modules_by_name}
-    assigned_by_name: dict[str, str] = {}
-    groups_meta: list[dict[str, Any]] = []
-    for index, group_cfg in enumerate(schedule_cfg.get("groups") or []):
-        group = dict(group_cfg)
-        group_name = str(group.get("name") or f"group_{index}")
-        group_n_bit = int(group.get("n_bit") or group.get("bits"))
-        matched_names = _resolve_schedule_group_names(group, modules_by_name)
-        if not matched_names and not bool(group.get("allow_empty", False)):
-            raise ValueError(f"bitwidth_schedule group {group_name!r} matched no modules.")
-        for module_name in matched_names:
-            previous_group = assigned_by_name.get(module_name)
-            if previous_group is not None and bit_by_name[module_name] != group_n_bit:
-                raise ValueError(
-                    "bitwidth_schedule assigns conflicting bits to "
-                    f"{module_name}: {bit_by_name[module_name]} via {previous_group}, "
-                    f"{group_n_bit} via {group_name}"
-                )
-            bit_by_name[module_name] = group_n_bit
-            assigned_by_name[module_name] = group_name
-        groups_meta.append(
-            {
-                "name": group_name,
-                "n_bit": group_n_bit,
-                "matched_count": len(matched_names),
-            }
-        )
-
-    modules_by_bit: dict[int, list[tuple[str, Any]]] = {}
-    for module_name, n_bit in bit_by_name.items():
-        modules_by_bit.setdefault(n_bit, []).append((module_name, modules_by_name[module_name]))
-
-    module_groups: list[dict[str, Any]] = []
-    for n_bit in sorted(modules_by_bit):
-        bit_modules = modules_by_bit[n_bit]
-        group_config = dict(base_cfg)
-        group_config["weights_scheme"] = {
-            **dict(base_cfg["weights_scheme"]),
-            "n_bit": int(n_bit),
-        }
-        module_groups.append(
-            {
-                "name": f"w{n_bit}",
-                "modules": [module for _name, module in bit_modules],
-                "config": group_config,
-                "schedule": {
-                    "n_bit": int(n_bit),
-                    "module_names": [name for name, _module in bit_modules],
-                },
-            }
-        )
-
-    config["_resolved_bitwidth_schedule"] = {
-        "default_n_bit": default_n_bit,
-        "groups": groups_meta,
-        "counts": {
-            f"w{n_bit}": len(bit_modules)
-            for n_bit, bit_modules in sorted(modules_by_bit.items())
-        },
-    }
-    return module_groups
-
-
-def _resolve_schedule_group_names(
-    group: dict[str, Any],
-    modules_by_name: dict[str, Any],
-) -> list[str]:
-    names: set[str] = set()
-    for module_name in group.get("modules") or []:
-        module_name = str(module_name)
-        if module_name not in modules_by_name:
-            raise ValueError(
-                f"bitwidth_schedule group {group.get('name')!r} references missing module: "
-                f"{module_name}"
-            )
-        names.add(module_name)
-
-    for pattern in group.get("patterns") or []:
-        pattern = str(pattern)
-        names.update(
-            name
-            for name in modules_by_name
-            if fnmatch.fnmatchcase(name.lower(), pattern.lower())
-        )
-
-    suffixes = [str(suffix) for suffix in group.get("suffixes") or []]
-    if suffixes:
-        for layer_index in _resolve_schedule_layers(group):
-            for suffix in suffixes:
-                module_name = f"{_schedule_layer_prefix(group)}.{layer_index}.{suffix}"
-                if module_name not in modules_by_name:
-                    if bool(group.get("allow_missing", False)):
-                        continue
-                    raise ValueError(
-                        f"bitwidth_schedule group {group.get('name')!r} references "
-                        f"missing module: {module_name}"
-                    )
-                names.add(module_name)
-
-    return sorted(names)
-
-
-def _resolve_schedule_layers(group: dict[str, Any]) -> list[int]:
-    layers = [int(layer) for layer in group.get("layers") or []]
-    if "layer_range" in group:
-        raw_range = list(group["layer_range"])
-        if len(raw_range) != 2:
-            raise ValueError("bitwidth_schedule.layer_range must have [start, end].")
-        start, end = int(raw_range[0]), int(raw_range[1])
-        layers.extend(range(start, end + 1))
-    return sorted(set(layers))
-
-
-def _schedule_layer_prefix(group: dict[str, Any]) -> str:
-    return str(group.get("layer_prefix") or "model.language_model.layers")
 
 
 def _make_ptq_group_config(shared_kwargs: dict[str, Any]) -> dict[str, Any]:

@@ -124,16 +124,21 @@ def test_stage_configs_do_not_use_legacy_prepare_entries() -> None:
 
 def test_stage_configs_do_not_use_legacy_load_profile_or_tokenizer_overrides() -> None:
     repo_root = Path(__file__).resolve().parents[1]
+    yaml = pytest.importorskip("yaml")
 
     legacy_hits: list[str] = []
     for config_path in repo_root.joinpath("configs").rglob("*.yaml"):
-        text = config_path.read_text(encoding="utf-8")
-        if (
-            "profile:" in text
-            or "\n    tokenizer:\n" in text
-            or '"tokenizer": {' in text
-        ):
-            legacy_hits.append(str(config_path.relative_to(repo_root)))
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        relative = str(config_path.relative_to(repo_root))
+        for name, cfg in (raw.get("load") or {}).items():
+            if isinstance(cfg, dict) and ("profile" in cfg or "tokenizer" in cfg):
+                legacy_hits.append(f"{relative}:load.{name}")
+        for index, step in enumerate(raw.get("pipeline") or []):
+            if not isinstance(step, dict) or step.get("step") != "load":
+                continue
+            cfg = step.get("config")
+            if isinstance(cfg, dict) and ("profile" in cfg or "tokenizer" in cfg):
+                legacy_hits.append(f"{relative}:pipeline[{index}]")
 
     assert legacy_hits == []
 

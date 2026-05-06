@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import torch
 
-from pipeline.quantization.qlip import build_bitwidth_scheduled_module_groups
+from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
 from pipeline.quantization.qlip import requires_qlip_calibration
 from pipeline.quantization.qlip import _resolve_activation_config
@@ -152,33 +153,37 @@ def test_down_proj_block_granularity_keeps_exact_divisor() -> None:
     assert granularity == {"type": "block", "block_size": 4}
 
 
-def test_bitwidth_schedule_builds_mixed_module_groups() -> None:
+def test_weight_schedule_builds_mixed_module_groups_without_mutating_config() -> None:
     model = _DummyLlama()
-
-    groups = build_bitwidth_scheduled_module_groups(
-        model=model,
-        config={
-            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
-            "bitwidth_schedule": {
-                "default_n_bit": 4,
-                "groups": [
-                    {
-                        "name": "kv_w6",
-                        "n_bit": 6,
+    config = {
+        "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+        "weight_schedule": {
+            "default": {"weights": {"n_bit": 4}},
+            "groups": [
+                {
+                    "name": "kv_w6",
+                    "weights": {"n_bit": 6},
+                    "match": {
                         "layer_range": [0, 0],
                         "layer_prefix": "model.layers",
                         "suffixes": ["self_attn.k_proj", "self_attn.v_proj"],
                     },
-                    {
-                        "name": "down_w5",
-                        "n_bit": 5,
-                        "modules": ["model.layers.0.mlp.down_proj"],
-                    },
-                ],
-            },
+                },
+                {
+                    "name": "down_w5",
+                    "weights": {"n_bit": 5},
+                    "match": {"modules": ["model.layers.0.mlp.down_proj"]},
+                },
+            ],
         },
+    }
+    original_config = copy.deepcopy(config)
+
+    groups, meta = build_weight_scheduled_module_groups(
+        model=model,
+        config=config,
         except_layers=["lm_head"],
-        shared_kwargs={
+        base_config={
             "weights_scheme": {"type": "int", "n_bit": 4, "symmetric": True},
             "weights_granularity": "per-channel",
             "activations_scheme": {"type": "int", "n_bit": 32, "symmetric": True},
@@ -194,6 +199,8 @@ def test_bitwidth_schedule_builds_mixed_module_groups() -> None:
     assert counts == {"w4": 2, "w5": 1, "w6": 2}
     assert groups[1]["config"]["weights_scheme"]["n_bit"] == 5
     assert groups[2]["config"]["weights_scheme"]["n_bit"] == 6
+    assert meta["counts"] == counts
+    assert config == original_config
 
 
 def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:

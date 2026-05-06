@@ -1,5 +1,5 @@
 run:
-  name: gemma4_e4b_it_bf16_dist_proxy_main
+  name: gemma4_e4b_it_bf16_dist_proxy_standard
   seed: 42
 
 pipeline:
@@ -8,7 +8,7 @@ pipeline:
     use: gemma4_e4b_it_bf16
   - step: eval
     name: eval_dist_proxy
-    use: dist_proxy_main
+    use: dist_proxy_standard
 
 load:
   gemma4_e4b_it_bf16:
@@ -19,19 +19,9 @@ load:
     processor: auto
 
 eval:
-  dist_proxy_main:
+  dist_proxy_standard:
     method: distribution_proxy
+    profile: standard
     teacher:
       hf_id: google/gemma-4-E4B-it
       dtype: bfloat16
-    data:
-      prompt_file: /workspace/misc/gemma4_dist_proxy/main.jsonl
-      meta_file: /workspace/misc/gemma4_dist_proxy/main.meta.json
-    generation:
-      path_length: 64
-      stop_tokens:
-        - "<end_of_turn>"
-        - "<turn|>"
-        - "<eos>"
-    metrics:
-      top_k: 128

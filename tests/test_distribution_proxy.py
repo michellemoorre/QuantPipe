@@ -10,9 +10,11 @@ import torch
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.evaluation.distribution_proxy import (
     _evaluate_prompt,
+    _flatten_proxy_metrics,
     _longest_common_prefix,
     compute_position_metrics,
     load_distribution_prompt_records,
+    resolve_distribution_proxy_config,
 )
 from pipeline.steps.eval import eval_step
 
@@ -165,6 +167,56 @@ def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> Non
 
     assert [record["input_ids"] for record in records] == [[1, 2, 3], [11, 12, 13]]
     assert snapshot["slice_counts"] == {"synthetic": 1, "general": 1}
+
+
+def test_distribution_proxy_profile_expands_defaults_and_honors_overrides() -> None:
+    resolved = resolve_distribution_proxy_config(
+        {
+            "method": "distribution_proxy",
+            "profile": "standard",
+            "teacher": {"hf_id": "teacher"},
+            "data": {"prompt_dir": "/tmp/prompts"},
+            "metrics": {"top_k": 96},
+        }
+    )
+
+    assert resolved["data"]["prompt_file"] == "/tmp/prompts/standard.jsonl"
+    assert resolved["data"]["meta_file"] == "/tmp/prompts/standard.meta.json"
+    assert resolved["generation"]["path_length"] == 64
+    assert resolved["metrics"]["top_k"] == 96
+    assert resolved["metrics"]["compute_lcp"] is True
+
+
+def test_distribution_proxy_flattened_metrics_are_headline_only() -> None:
+    flattened = _flatten_proxy_metrics(
+        overall={
+            "kl_mean": 0.1,
+            "kl_p95": 0.2,
+            "ear_mean": 0.9,
+            "top1_agree": 0.8,
+            "confident_flip_rate": 0.01,
+            "bf16_path_nll_gap": 0.03,
+            "n_prompts": 10,
+            "q_rank_of_bf16_top1_mean": 1.2,
+        },
+        by_slice={
+            "mcq": {
+                "kl_mean": 0.2,
+                "n_prompts": 4,
+                "q_rank_of_bf16_top1_mean": 2.0,
+            }
+        },
+    )
+
+    assert flattened == {
+        "dist_proxy_kl_mean": 0.1,
+        "dist_proxy_kl_p95": 0.2,
+        "dist_proxy_ear_mean": 0.9,
+        "dist_proxy_top1_agree": 0.8,
+        "dist_proxy_confident_flip_rate": 0.01,
+        "dist_proxy_bf16_path_nll_gap": 0.03,
+        "dist_proxy_mcq_kl_mean": 0.2,
+    }
 
 
 def test_distribution_proxy_eval_step_writes_artifacts(tmp_path: Path, monkeypatch) -> None:
