@@ -47,6 +47,37 @@ class _TinyLayer(torch.nn.Module):
         return self.mlp(x + 0.0 * position_embeddings[0])
 
 
+class _SharedKvLayer(torch.nn.Module):
+    def __init__(self, layer_idx: int, read_from: int | None = None) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.read_from = read_from
+        self.mlp = _TinyMLP()
+        self.saw_shared = False
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        shared_kv_states: dict[int, torch.Tensor] | None = None,
+        use_cache: bool = True,
+    ) -> torch.Tensor:
+        if position_embeddings is None:
+            raise RuntimeError("position_embeddings must be replayed")
+        if shared_kv_states is None:
+            raise RuntimeError("shared_kv_states must be replayed")
+        if use_cache:
+            raise RuntimeError("use_cache must be disabled for replay")
+        if self.read_from is not None:
+            if self.read_from not in shared_kv_states:
+                raise RuntimeError("shared_kv_states mutation was not carried across layers")
+            x = x + 0.0 * shared_kv_states[self.read_from]
+            self.saw_shared = True
+        shared_kv_states[self.layer_idx] = x.detach()
+        return self.mlp(x + 0.0 * position_embeddings[0])
+
+
 class _TinyLanguageModel(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -67,6 +98,31 @@ class _TinyLanguageModel(torch.nn.Module):
         return x
 
 
+class _SharedKvLanguageModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(8, 4)
+        self.layers = torch.nn.ModuleList(
+            [
+                _SharedKvLayer(0),
+                _SharedKvLayer(1, read_from=0),
+            ]
+        )
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed_tokens(input_ids % 8)
+        position = torch.ones_like(x)
+        shared_kv_states: dict[int, torch.Tensor] = {}
+        for layer in self.layers:
+            x = layer(
+                x,
+                position_embeddings=(position, position),
+                shared_kv_states=shared_kv_states,
+                use_cache=True,
+            )
+        return x
+
+
 class _TinyModel(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -78,6 +134,12 @@ class _TinyModel(torch.nn.Module):
     def forward(self, input_ids: torch.Tensor, **_kwargs):
         hidden = self.model.language_model(input_ids)
         return {"logits": self.lm_head(hidden)}
+
+
+class _SharedKvModel(_TinyModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model.language_model = _SharedKvLanguageModel()
 
 
 def test_quantize_weight_gptq_preserves_shape_and_dtype() -> None:
@@ -158,3 +220,36 @@ def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
     assert not torch.equal(model.model.language_model.embed_tokens.weight, embed_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.up_proj.weight, up_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.down_proj.weight, down_before)
+
+
+def test_run_gptq_quantization_carries_mutable_shared_kv_between_layers() -> None:
+    model = _SharedKvModel()
+
+    _quantized_model, meta = run_gptq_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "gptq",
+            "exclude_lm_head": True,
+            "include_module_patterns": ["model.language_model.*"],
+            "extra_weight_module_patterns": ["model.language_model.embed_tokens"],
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "gptq": {
+                "blocksize": 4,
+                "percdamp": 0.01,
+                "hessian_device": "cpu",
+                "cache_device": "cpu",
+                "sequential_groups": True,
+            },
+        },
+        calibration_batches=[{"input_ids": torch.tensor([[0, 1, 2, 3]])}],
+        device="cpu",
+    )
+
+    assert meta["gptq"]["quantized_modules"] == 5
+    assert model.model.language_model.layers[1].saw_shared is True
