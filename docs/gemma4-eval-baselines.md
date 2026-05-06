@@ -81,7 +81,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
 | Native QLIP AWQ with `UD-Q4_K_XL` weight schedule | Materialized ultrafast smoke collected | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
-| Native QLIP AWQ text-only with `UD-Q4_K_XL` schedule + MLX calibration | Materialized ultrafast smoke collected | Closest current Unsloth-reproduction smoke; excludes vision/audio towers and uses `mlx-community/mlx_lm_calibration_v5`. |
+| Native QLIP AWQ text-only with `UD-Q4_K_XL` schedule + MLX calibration | Materialized ultrafast and fast proxy collected | Closest current Unsloth-reproduction path; excludes vision/audio towers and uses `mlx-community/mlx_lm_calibration_v5`. |
 | SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
 | llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
@@ -415,9 +415,68 @@ Artifact:
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast`
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast`
 
+Fast follow-up configs:
+
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml`
+
+Fast follow-up tasks:
+
+- GGUF `UD-Q4_K_XL`: `task-s1w31my9d7yyimw5`
+- AWQ text MLX symmetric: `task-49w2o9gdnniixk6m`
+- AWQ text MLX asymmetric: `task-80dc7cqv60pe9z1i`
+
+Fast follow-up artifacts:
+
+- `/workspace/logs/gemma4_e4b_it_gguf_ud_q4_k_xl_dist_proxy_fast`
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast`
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast`
+
+Fast follow-up protocol:
+
+- Eval: distribution proxy fast
+- Prompts: 160 total, 32 prompts per slice
+- Slices: code, general, ifeval, mcq, synthetic
+- LCP: enabled
+
+Fast follow-up result:
+
+| Model | KL mean | KL p95 | EAR mean | Top-1 agree | Confident flip rate | BF16-path NLL gap | LCP mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unsloth `UD-Q4_K_XL` GGUF-as-HF | 0.0299 | 0.1494 | 0.9461 | 0.9413 | 0.0010 | 0.0353 | 11.8594 |
+| AWQ text MLX symmetric | 0.1283 | 0.5997 | 0.8937 | 0.8934 | 0.0221 | 0.1088 | 8.2188 |
+| AWQ text MLX asymmetric | 0.0904 | 0.4043 | 0.9112 | 0.8941 | 0.0164 | 0.0892 | 9.1250 |
+
+Fast asymmetric readout versus symmetric:
+
+- KL mean improves by `0.0379` absolute, about `30%` relative.
+- KL p95 improves by `0.1954` absolute, about `33%` relative.
+- EAR improves by `0.0175`.
+- Top-1 agreement is effectively tied, with asymmetric ahead by `0.0007`.
+- Confident flip rate improves by `0.0057`.
+- BF16-path NLL gap improves by `0.0196`.
+- LCP improves by `0.9063` tokens.
+
+Fast asymmetric gap versus Unsloth `UD-Q4_K_XL`:
+
+- KL mean is still `+0.0604` absolute, about `3.0x` the GGUF KL.
+- KL p95 is still `+0.2549` absolute, about `2.7x` the GGUF p95.
+- EAR is `-0.0349`.
+- Top-1 agreement is `-0.0473`.
+- Confident flip rate is `+0.0154`.
+- BF16-path NLL gap is `+0.0539`.
+- LCP is `-2.7344` tokens.
+
+The fast prompt set removes the main ambiguity from the ultrafast result:
+asymmetric QLIP AWQ is the better current QLIP approximation to the Unsloth
+schedule. It still remains materially worse than the converted Unsloth GGUF,
+so the remaining gap is likely dominated by quantizer math and calibration
+details rather than by text-only module scope or AWQ materialization.
+
 This is still not a bit-exact GGUF reproduction. The remaining major gap is
-GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP symmetric block int
-fake-quant. It is intended as the closest current HF-native AWQ reproduction
+GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP block fake-quant math.
+It is intended as the closest current HF-native AWQ reproduction
 path for quality and distribution-metric comparison.
 
 ## Useful Configs
@@ -453,7 +512,9 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
