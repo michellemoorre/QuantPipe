@@ -1,0 +1,31 @@
+run:
+  name: gemma4_e4b_it_gguf_iq4_xs_dist_proxy_fast
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_gguf_iq4_xs_hf
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_fast
+
+load:
+  gemma4_e4b_it_gguf_iq4_xs_hf:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-IQ4_XS.bfloat16.pt
+      key: state_dict
+      strict: false
+
+eval:
+  dist_proxy_fast:
+    method: distribution_proxy
+    profile: fast
+    teacher:
+      hf_id: google/gemma-4-E4B-it
+      dtype: bfloat16
