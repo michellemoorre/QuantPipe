@@ -6,6 +6,7 @@ import types
 import torch
 
 from pipeline.datasets import load_joined_text_encoding, load_token_batches
+from pipeline.datasets import resolve_dataset_name
 
 
 class FakeTokenizer:
@@ -69,3 +70,10 @@ def test_load_joined_text_encoding_returns_joined_snapshot(monkeypatch) -> None:
     assert snapshot["split"] == "test"
     assert snapshot["source_row_count"] == 3
     assert snapshot["total_token_count"] == 8
+
+
+def test_resolve_mlx_lm_calibration_v5_alias() -> None:
+    assert resolve_dataset_name("mlx_lm_calibration_v5") == (
+        "mlx-community/mlx_lm_calibration_v5",
+        None,
+    )

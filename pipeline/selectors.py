@@ -25,12 +25,28 @@ def resolve_excluded_module_names(
     return exclude
 
 
+def resolve_included_module_names(config: dict[str, Any]) -> set[str]:
+    include = {str(name) for name in (config.get("include_modules") or [])}
+    include.update(str(name) for name in (config.get("include_module_patterns") or []))
+    return include
+
+
+def is_included_module_name(name: str, include: set[str]) -> bool:
+    if not include:
+        return True
+    return _module_name_matches(name, include)
+
+
 def is_excluded_module_name(name: str, exclude: set[str]) -> bool:
-    if _matches_any_pattern(name, exclude):
+    return _module_name_matches(name, exclude)
+
+
+def _module_name_matches(name: str, candidates: set[str]) -> bool:
+    if _matches_any_pattern(name, candidates):
         return True
 
     name_parts = name.split(".")
-    for candidate in exclude:
+    for candidate in candidates:
         if name == candidate:
             return True
         candidate_parts = candidate.split(".")
@@ -46,8 +62,15 @@ def filter_named_modules(
     named_modules: Iterable[tuple[str, Any]],
     *,
     exclude: set[str],
+    include: set[str] | None = None,
 ) -> list[tuple[str, Any]]:
-    return [(name, module) for name, module in named_modules if not is_excluded_module_name(name, exclude)]
+    include = include or set()
+    return [
+        (name, module)
+        for name, module in named_modules
+        if is_included_module_name(name, include)
+        and not is_excluded_module_name(name, exclude)
+    ]
 
 
 def get_named_module(module: Any, name: str) -> Any:

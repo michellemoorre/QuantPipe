@@ -8,6 +8,8 @@ from typing import Any
 
 
 DATASET_ALIASES = {
+    "mlx_lm_calibration_v5": ("mlx-community/mlx_lm_calibration_v5", None),
+    "mlx-lm-calibration-v5": ("mlx-community/mlx_lm_calibration_v5", None),
     "wikitext2": ("wikitext", "wikitext-2-v1"),
     "wikitext2-raw": ("wikitext", "wikitext-2-raw-v1"),
 }

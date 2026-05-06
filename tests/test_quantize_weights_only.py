@@ -8,6 +8,7 @@ import torch
 from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
 from pipeline.quantization.qlip import requires_qlip_calibration
+from pipeline.quantization.qlip import resolve_excluded_linear_layer_names
 from pipeline.quantization.qlip import _resolve_activation_config
 from pipeline.quantization.qlip import _resolve_down_proj_activations_granularity
 from pipeline.quantization.qlip import _unpack_ptq_setup_result
@@ -201,6 +202,22 @@ def test_weight_schedule_builds_mixed_module_groups_without_mutating_config() ->
     assert groups[2]["config"]["weights_scheme"]["n_bit"] == 6
     assert meta["counts"] == counts
     assert config == original_config
+
+
+def test_include_module_patterns_turn_non_matching_linears_into_except_layers() -> None:
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.language_model = torch.nn.Module()
+    model.model.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+    model.model.audio_tower = torch.nn.Module()
+    model.model.audio_tower.proj = torch.nn.Linear(4, 4)
+
+    except_layers = resolve_excluded_linear_layer_names(
+        model,
+        {"include_module_patterns": ["model.language_model.*"]},
+    )
+
+    assert except_layers == ["model.audio_tower.proj"]
 
 
 def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:

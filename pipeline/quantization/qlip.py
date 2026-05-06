@@ -10,9 +10,11 @@ from pipeline.quantization.module_schedule import build_weight_scheduled_module_
 from pipeline.quantization.spinquant_ptq import ActQuantizer
 from pipeline.selectors import (
     filter_named_modules,
+    is_included_module_name,
     is_excluded_module_name,
     iter_named_linear_modules,
     resolve_excluded_module_names,
+    resolve_included_module_names,
     validate_protected_module_selection,
 )
 
@@ -242,6 +244,9 @@ def run_qlip_quantization(
         ),
         "except_layers": except_layers,
     }
+    include_layers = resolve_included_module_names(config)
+    if include_layers:
+        qlip_meta["include_layers"] = sorted(include_layers)
     selection_guard = validate_protected_module_selection(
         model,
         filter_named_modules(
@@ -545,12 +550,12 @@ def prepare_model_for_quantization(model: Any) -> dict[str, Any]:
 
 def resolve_excluded_linear_layer_names(model: Any, config: dict[str, Any]) -> list[str]:
     exclude = resolve_excluded_module_names(config, exclude_lm_head_default=False)
-    if not exclude:
-        return []
+    include = resolve_included_module_names(config)
     return [
         name
         for name, _module in iter_named_linear_modules(model)
         if is_excluded_module_name(name, exclude)
+        or not is_included_module_name(name, include)
     ]
 
 

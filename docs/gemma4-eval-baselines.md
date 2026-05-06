@@ -81,6 +81,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
 | Native QLIP AWQ with `UD-Q4_K_XL` weight schedule | Materialized ultrafast smoke collected | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
+| Native QLIP AWQ text-only with `UD-Q4_K_XL` schedule + MLX calibration | Configured | Closest current Unsloth-reproduction smoke; excludes vision/audio towers and uses `mlx-community/mlx_lm_calibration_v5`. |
 | SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
 | llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
@@ -341,6 +342,27 @@ Artifact:
 
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast`
 
+## Unsloth Reproduction Path
+
+Current config:
+
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
+
+Protocol:
+
+- Candidate: native QLIP AWQ on `google/gemma-4-E4B-it`
+- Module scope: text-only, `include_module_patterns: ["model.language_model.*"]`
+- Excluded/protected: PLE-style `*per_layer*`, `*layer_embed*`, `*embedding_per_layer*`
+- Calibration: `mlx-community/mlx_lm_calibration_v5` via alias `mlx_lm_calibration_v5`, `joined_chunks`, 32 chunks, seq_len 512, plain text
+- Weight schedule: Unsloth `UD-Q4_K_XL` text W4/W5/W6 allocation
+- Materialization: dense effective HF weights from live AWQ runtime
+- Eval: distribution proxy ultrafast
+
+This is still not a bit-exact GGUF reproduction. The remaining major gap is
+GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP symmetric block int
+fake-quant. It is intended as the closest current HF-native AWQ reproduction
+path for quality and distribution-metric comparison.
+
 ## Useful Configs
 
 Collected-result configs:
@@ -374,6 +396,7 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`

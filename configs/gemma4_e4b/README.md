@@ -11,10 +11,11 @@ Current assumptions:
 - PLE-like modules must be excluded from quantization and sparsity. Gemma configs use `*per_layer*`-style wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model. Avoid broad `*ple*`: it also matches unrelated names like `subsample`.
 - Native HF/QLIP W4 and Unsloth GGUF quants are separate baselines. Do not report them as the same quantizer.
 - `it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml` uses QLIP AWQ with the Unsloth `UD-Q4_K_XL` W4/W5/W6 weight schedule. It is not a GGUF-format reproduction; it is an AWQ mixed-bit baseline with matching layer bit allocation.
+- `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml` is the current closest Unsloth-reproduction smoke: text-only QLIP AWQ, Unsloth `UD-Q4_K_XL` text weight schedule, `mlx-community/mlx_lm_calibration_v5` calibration, dense AWQ materialization, and ultrafast distribution proxy.
 - Distribution proxy configs use fixed prompt sets in `/workspace/misc/gemma4_dist_proxy`. Run them through `scripts/run_gemma4_dist_proxy.sh`; it builds the prompt files once and then reuses them. Profiles are `ultrafast`, `fast`, and `standard`; `ultrafast` skips candidate greedy-path/LCP metrics and is meant for quick KL/EAR/top1 checks.
 
 Open item:
-- After `it_bf16_inspect_modules.yaml`, keep the PLE wildcard patterns precise enough that they do not match unrelated audio/tower modules.
+- For Unsloth reproduction, keep `include_module_patterns: ["model.language_model.*"]` so vision/audio towers are not quantized by the text GGUF path.
 - GGUF eval needs an exact `GGUF_REVISION` because Unsloth has been updating Gemma 4 chat-template assets.
 
 Suggested validation order:
