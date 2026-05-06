@@ -81,7 +81,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
 | Native QLIP AWQ with `UD-Q4_K_XL` weight schedule | Materialized ultrafast smoke collected | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
-| Native QLIP AWQ text-only with `UD-Q4_K_XL` schedule + MLX calibration | Configured | Closest current Unsloth-reproduction smoke; excludes vision/audio towers and uses `mlx-community/mlx_lm_calibration_v5`. |
+| Native QLIP AWQ text-only with `UD-Q4_K_XL` schedule + MLX calibration | Materialized ultrafast smoke collected | Closest current Unsloth-reproduction smoke; excludes vision/audio towers and uses `mlx-community/mlx_lm_calibration_v5`. |
 | SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
 | llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
@@ -348,6 +348,10 @@ Current config:
 
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
 
+Task:
+
+- `task-e29rv8pns42y3f31`
+
 Protocol:
 
 - Candidate: native QLIP AWQ on `google/gemma-4-E4B-it`
@@ -357,6 +361,45 @@ Protocol:
 - Weight schedule: Unsloth `UD-Q4_K_XL` text W4/W5/W6 allocation
 - Materialization: dense effective HF weights from live AWQ runtime
 - Eval: distribution proxy ultrafast
+
+Result:
+
+| Metric | Value |
+|---|---:|
+| KL mean | 0.1063 |
+| KL p95 | 0.5326 |
+| EAR mean | 0.9123 |
+| Top-1 agreement | 0.9410 |
+| Confident flip rate | 0.0035 |
+| BF16-path NLL gap | 0.0706 |
+
+AWQ runtime diagnostics:
+
+| Diagnostic | Value |
+|---|---:|
+| Candidate modules with AWQ runtime state | 258 |
+| Modules with input adapters | 258 |
+| Modules with input equalization scale | 258 |
+| Modules with weight equalization scale | 258 |
+| Modules materialized to dense effective weights | 258 |
+| Input scale shape mismatches | 0 |
+| Zero input scales | 0 |
+
+Module groups:
+
+| Group | Modules |
+|---|---:|
+| W4 | 171 |
+| W5 | 20 |
+| W6 | 67 |
+
+Suffix counts are now text-decoder only: `q_proj`, `k_proj`, `v_proj`,
+`o_proj`, `gate_proj`, `up_proj`, and `down_proj`. Vision/audio towers are no
+longer selected by the text GGUF reproduction config.
+
+Artifact:
+
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast`
 
 This is still not a bit-exact GGUF reproduction. The remaining major gap is
 GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP symmetric block int
