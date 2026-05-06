@@ -420,6 +420,7 @@ Fast follow-up configs:
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml`
 
 Fast follow-up tasks:
@@ -428,6 +429,8 @@ Fast follow-up tasks:
 - AWQ text MLX symmetric: `task-49w2o9gdnniixk6m`
 - AWQ text MLX asymmetric: `task-80dc7cqv60pe9z1i`
 - AWQ text MLX asymmetric full calibration: `task-wcv0om376lgc7u7q`
+- AWQ text MLX asymmetric full calibration with GGUF-like group sizes:
+  `task-0oeb5yhs8u6icfs6`
 
 Fast follow-up artifacts:
 
@@ -435,6 +438,7 @@ Fast follow-up artifacts:
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast`
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast`
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast`
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast`
 
 Fast follow-up protocol:
 
@@ -451,6 +455,7 @@ Fast follow-up result:
 | AWQ text MLX symmetric | 0.1283 | 0.5997 | 0.8937 | 0.8934 | 0.0221 | 0.1088 | 8.2188 |
 | AWQ text MLX asymmetric | 0.0904 | 0.4043 | 0.9112 | 0.8941 | 0.0164 | 0.0892 | 9.1250 |
 | AWQ text MLX asymmetric full calibration | 0.0882 | 0.3882 | 0.9121 | 0.8994 | 0.0154 | 0.0877 | 8.9375 |
+| AWQ text MLX asymmetric full calibration + GGUF-like group sizes | 0.0609 | 0.2896 | 0.9234 | 0.9175 | 0.0131 | 0.0549 | 10.0156 |
 
 Fast asymmetric readout versus symmetric:
 
@@ -494,6 +499,29 @@ Full-calibration asymmetric gap versus Unsloth `UD-Q4_K_XL`:
 - BF16-path NLL gap is `+0.0524`.
 - LCP is `-2.9219` tokens.
 
+GGUF-like group-size readout versus full-calibration block64:
+
+- Current block64 QLIP AWQ used `block_size=64` for W4, W5, and W6 groups.
+- The GGUF-like group-size ablation uses W4/W5 block32 and W6 block16. This
+  matches the K-quant scale sub-block sizes, not the full GGUF K-quant lattice.
+- KL mean improves by `0.0272` absolute, about `31%` relative.
+- KL p95 improves by `0.0986` absolute, about `25%` relative.
+- EAR improves by `0.0113`.
+- Top-1 agreement improves by `0.0181`.
+- Confident flip rate improves by `0.0023`.
+- BF16-path NLL gap improves by `0.0328`.
+- LCP improves by `1.0781` tokens.
+
+GGUF-like group-size gap versus Unsloth `UD-Q4_K_XL`:
+
+- KL mean is now `+0.0310` absolute, about `2.0x` the GGUF KL.
+- KL p95 is now `+0.1403` absolute, about `1.9x` the GGUF p95.
+- EAR is `-0.0227`.
+- Top-1 agreement is `-0.0238`.
+- Confident flip rate is `+0.0121`.
+- BF16-path NLL gap is `+0.0196`.
+- LCP is `-1.8438` tokens.
+
 Discarded row:
 
 - `task-r1j88iofc9xm8uwx` used the first `calib512` config before the
@@ -503,10 +531,10 @@ Discarded row:
 
 The fast prompt set removes the main ambiguity from the ultrafast result:
 asymmetric QLIP AWQ is the better current QLIP approximation to the Unsloth
-schedule. Larger calibration gives only a small additional improvement, so it
-does not explain the remaining gap. The gap is likely dominated by quantizer
-math and calibration/objective details rather than by text-only module scope or
-AWQ materialization.
+schedule. Larger calibration gives only a small additional improvement, while
+GGUF-like group sizes give a large improvement. The remaining gap is likely
+dominated by the rest of the GGUF K-quant lattice and AWQ calibration/objective
+details rather than by text-only module scope or AWQ materialization.
 
 This is still not a bit-exact GGUF reproduction. The remaining major gap is
 GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP block fake-quant math.
@@ -547,6 +575,7 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml`
