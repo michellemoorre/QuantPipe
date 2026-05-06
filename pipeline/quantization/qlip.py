@@ -5,6 +5,7 @@ from typing import Any
 import torch
 
 import pipeline.logging as log
+from pipeline.quantization.awq_runtime import collect_awq_runtime_diagnostics
 from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.spinquant_ptq import ActQuantizer
 from pipeline.selectors import (
@@ -354,6 +355,8 @@ def run_qlip_quantization(
                 batch = {k: v.to(device) for k, v in batch.items()}
                 model(**batch)
 
+    if method == "awq":
+        qlip_meta["awq_runtime"] = collect_awq_runtime_diagnostics(model)
     qlip_meta["model_preflight"] = preflight_meta
     return model, quantization_manager, param_groups, qlip_meta
 

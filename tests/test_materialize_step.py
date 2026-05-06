@@ -78,6 +78,28 @@ class HalfWeightParametrization(torch.nn.Module):
         return weight * 0.5
 
 
+class ColumnAffineParametrization(torch.nn.Module):
+    def __init__(self, scale: torch.Tensor, delta: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("scale", scale.reshape(1, -1).clone())
+        self.register_buffer("delta", delta.clone())
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        return weight * self.scale.to(device=weight.device, dtype=weight.dtype) + self.delta.to(
+            device=weight.device,
+            dtype=weight.dtype,
+        )
+
+
+class DivideInputAdapter(torch.nn.Module):
+    enabled = True
+    multiply = False
+
+    def __init__(self, scale: torch.Tensor) -> None:
+        super().__init__()
+        self.register_buffer("equalization_scale", scale.clone())
+
+
 def _artifacts(tmp_path: Path) -> StepArtifacts:
     step_dir = tmp_path / "run" / "steps" / "materialize"
     step_dir.mkdir(parents=True, exist_ok=True)
@@ -219,6 +241,89 @@ def test_materialize_quantized_model_bakes_weight_parametrizations(tmp_path: Pat
     assert torch.allclose(model.weight, original_weight * 0.5)
     assert meta["quantization_manager_removed"] is True
     assert meta["weight_parametrizations_removed"] == 1
+
+
+def test_materialize_quantized_model_bakes_awq_input_scale_into_dense_weight(
+    tmp_path: Path,
+) -> None:
+    model = torch.nn.Linear(2, 3, bias=False)
+    with torch.no_grad():
+        model.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 2.0],
+                    [3.0, 4.0],
+                    [5.0, 6.0],
+                ]
+            )
+        )
+
+    input_scale = torch.tensor([2.0, 4.0])
+    model.input_adapter = DivideInputAdapter(input_scale)
+    hook = model.register_forward_pre_hook(
+        lambda _module, inputs: (
+            inputs[0] / input_scale.to(device=inputs[0].device, dtype=inputs[0].dtype),
+        )
+    )
+    delta = torch.tensor(
+        [
+            [0.125, -0.25],
+            [0.5, -0.75],
+            [1.0, -1.25],
+        ]
+    )
+    parametrize.register_parametrization(
+        model,
+        "weight",
+        ColumnAffineParametrization(input_scale, delta),
+    )
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.calls: list[bool] = []
+
+        def remove(self, leave_parametrized: bool = False) -> None:
+            self.calls.append(leave_parametrized)
+            hook.remove()
+
+    manager = FakeManager()
+    x = torch.tensor([[1.0, 2.0], [-1.0, 3.0]])
+    expected = model(x).detach()
+
+    meta = materialize_quantized_model(
+        model,
+        {"manager": manager, "method": "awq"},
+        tmp_path / "qlip",
+    )
+
+    assert manager.calls == [False]
+    assert not parametrize.is_parametrized(model, "weight")
+    assert torch.allclose(model(x), expected)
+    assert torch.allclose(
+        model.weight,
+        (torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]) * input_scale + delta)
+        / input_scale,
+    )
+    assert meta["awq_materialized"] is True
+    assert meta["awq_runtime"]["materialization"]["modules_materialized"] == 1
+    assert meta["awq_runtime"]["summary"]["with_input_scale"] == 1
+    assert meta["quantization_manager_removed"] is True
+
+
+def test_materialize_quantized_model_rejects_awq_scale_shape_mismatch(tmp_path: Path) -> None:
+    model = torch.nn.Linear(2, 3, bias=False)
+    model.input_adapter = DivideInputAdapter(torch.ones(3))
+
+    try:
+        materialize_quantized_model(
+            model,
+            {"manager": None, "method": "awq"},
+            tmp_path / "qlip",
+        )
+    except RuntimeError as exc:
+        assert "input scale shape does not match" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
 
 
 def test_materialize_step_rejects_full_state_after_post_quantize_rewrite(tmp_path: Path) -> None:
