@@ -30,8 +30,15 @@ class _TinyLayer(torch.nn.Module):
         super().__init__()
         self.mlp = _TinyMLP()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.mlp(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        if position_embeddings is None:
+            raise RuntimeError("position_embeddings must be replayed")
+        return self.mlp(x + 0.0 * position_embeddings[0])
 
 
 class _TinyLanguageModel(torch.nn.Module):
@@ -42,8 +49,9 @@ class _TinyLanguageModel(torch.nn.Module):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids % 8)
+        position = torch.ones_like(x)
         for layer in self.layers:
-            x = layer(x)
+            x = layer(x, position_embeddings=(position, position))
         return x
 
 
@@ -53,7 +61,7 @@ class _TinyModel(torch.nn.Module):
         self.model = torch.nn.Module()
         self.model.language_model = _TinyLanguageModel()
         self.lm_head = _CountingLinear(4, 8, bias=False)
-        self.config = type("Config", (), {"tie_word_embeddings": False})()
+        self.config = type("Config", (), {"tie_word_embeddings": False, "use_cache": True})()
 
     def forward(self, input_ids: torch.Tensor, **_kwargs):
         hidden = self.model.language_model(input_ids)
@@ -129,6 +137,7 @@ def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
     assert meta["gptq"]["initial_decoder_input_captures"] == 1
     assert meta["gptq"]["hessian_layer_forwards"] == 2
     assert meta["gptq"]["propagation_layer_forwards"] == 1
+    assert model.config.use_cache is True
     methods = {record["name"]: record["method"] for record in meta["gptq"]["modules"]}
     assert methods["model.language_model.embed_tokens"] == "rtn_fallback"
     assert methods["model.language_model.layers.0.mlp.up_proj"] == "gptq"
