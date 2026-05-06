@@ -352,6 +352,7 @@ def test_materialize_step_bakes_trainable_rotate_into_plain_weights(tmp_path: Pa
         {"method": "rotate", "fuse_norms": True, "apply_r4": True},
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         artifacts,
+        detached_lm_head_pre_fusion=False,
     )
     activate_optimization_runtime(context)
 
@@ -426,6 +427,7 @@ def test_materialize_step_handles_rotate_plus_runtime_sparsity(tmp_path: Path) -
         {"method": "rotate", "fuse_norms": True, "apply_r4": True},
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         artifacts,
+        detached_lm_head_pre_fusion=False,
     )
     activate_optimization_runtime(context)
     sparsify_step(
