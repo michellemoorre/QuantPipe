@@ -9,6 +9,7 @@ import torch
 
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.evaluation.distribution_proxy import (
+    _evaluate_prompt,
     _longest_common_prefix,
     compute_position_metrics,
     load_distribution_prompt_records,
@@ -22,6 +23,16 @@ class TinyProxyLM(torch.nn.Module):
         vocab = 5
         logits = torch.nn.functional.one_hot(input_ids % vocab, num_classes=vocab).to(torch.float32)
         return SimpleNamespace(logits=logits)
+
+
+class CountingTinyProxyLM(TinyProxyLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.forward_calls = 0
+
+    def forward(self, *args, **kwargs):
+        self.forward_calls += 1
+        return super().forward(*args, **kwargs)
 
 
 class RenderingTokenizer:
@@ -108,6 +119,28 @@ def test_top1_agreement_uses_stable_argmax_for_ties() -> None:
     )
 
     assert metrics["top1_agree"] == [1.0]
+
+
+def test_evaluate_prompt_can_skip_lcp_candidate_greedy_path() -> None:
+    teacher = CountingTinyProxyLM()
+    candidate = CountingTinyProxyLM()
+
+    result = _evaluate_prompt(
+        record={"id": "p0", "slice": "synthetic", "input_ids": [1, 2]},
+        teacher_model=teacher,
+        candidate_model=candidate,
+        teacher_device="cpu",
+        candidate_device="cpu",
+        top_k=3,
+        path_length=2,
+        stop_token_ids=set(),
+        compute_lcp=False,
+    )
+
+    assert "lcp" not in result["summary"]
+    assert result["lcp"] is None
+    assert candidate.forward_calls == 1
+    assert teacher.forward_calls == 3
 
 
 def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> None:

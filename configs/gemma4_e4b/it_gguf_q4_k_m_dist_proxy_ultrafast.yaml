@@ -1,0 +1,42 @@
+run:
+  name: gemma4_e4b_it_gguf_q4_k_m_dist_proxy_ultrafast
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_gguf_q4_k_m_hf
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_ultrafast
+
+load:
+  gemma4_e4b_it_gguf_q4_k_m_hf:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-Q4_K_M.bfloat16.pt
+      key: state_dict
+      strict: false
+
+eval:
+  dist_proxy_ultrafast:
+    method: distribution_proxy
+    teacher:
+      hf_id: google/gemma-4-E4B-it
+      dtype: bfloat16
+    data:
+      prompt_file: /workspace/misc/gemma4_dist_proxy/ultrafast.jsonl
+      meta_file: /workspace/misc/gemma4_dist_proxy/ultrafast.meta.json
+    generation:
+      path_length: 16
+      stop_tokens:
+        - "<end_of_turn>"
+        - "<turn|>"
+        - "<eos>"
+    metrics:
+      top_k: 32
+      compute_lcp: false

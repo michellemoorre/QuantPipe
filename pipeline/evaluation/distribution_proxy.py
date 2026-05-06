@@ -73,6 +73,7 @@ def run_distribution_proxy_eval(
     generation_cfg = dict(config.get("generation") or {})
     metric_cfg = dict(config.get("metrics") or {})
     top_k = int(metric_cfg.get("top_k") or config.get("top_k") or 64)
+    compute_lcp = bool(metric_cfg.get("compute_lcp", config.get("compute_lcp", True)))
     path_length = int(generation_cfg.get("path_length") or config.get("path_length") or 32)
     if top_k <= 0:
         raise ValueError("distribution_proxy top_k must be positive.")
@@ -88,7 +89,7 @@ def run_distribution_proxy_eval(
     stop_token_ids = _resolve_stop_token_ids(tokenizer=tokenizer, generation_cfg=generation_cfg)
 
     log.info(f"dist prompts: {len(prompt_records)} from {data_snapshot['prompt_file']}")
-    log.info(f"dist proxy:   top_k={top_k}  path_length={path_length}")
+    log.info(f"dist proxy:   top_k={top_k}  path_length={path_length}  compute_lcp={compute_lcp}")
 
     was_training = bool(candidate_model.training)
     candidate_model.eval()
@@ -106,6 +107,7 @@ def run_distribution_proxy_eval(
                 top_k=top_k,
                 path_length=path_length,
                 stop_token_ids=stop_token_ids,
+                compute_lcp=compute_lcp,
             )
             slice_name = str(record.get("slice") or "unknown")
             accumulators["all"].add(prompt_result)
@@ -127,6 +129,7 @@ def run_distribution_proxy_eval(
             "top_k": top_k,
             "path_length": path_length,
             "stop_token_ids": sorted(stop_token_ids),
+            "compute_lcp": compute_lcp,
         },
     }
     return {
@@ -262,6 +265,7 @@ def _evaluate_prompt(
     top_k: int,
     path_length: int,
     stop_token_ids: set[int],
+    compute_lcp: bool,
 ) -> dict[str, Any]:
     import torch
 
@@ -275,12 +279,16 @@ def _evaluate_prompt(
         stop_token_ids=stop_token_ids,
         device=teacher_device,
     )
-    candidate_tokens = _greedy_tokens(
-        model=candidate_model,
-        input_ids=candidate_prompt,
-        max_new_tokens=path_length,
-        stop_token_ids=stop_token_ids,
-        device=candidate_device,
+    candidate_tokens = (
+        _greedy_tokens(
+            model=candidate_model,
+            input_ids=candidate_prompt,
+            max_new_tokens=path_length,
+            stop_token_ids=stop_token_ids,
+            device=candidate_device,
+        )
+        if compute_lcp
+        else None
     )
     if not bf16_tokens:
         raise RuntimeError(f"Prompt {record.get('id')} produced an empty BF16 greedy path.")
@@ -316,13 +324,17 @@ def _evaluate_prompt(
         top_k=top_k,
     )
     weights = [_position_weight(index) for index in range(len(bf16_tokens))]
-    lcp = _longest_common_prefix(bf16_tokens, candidate_tokens)
+    lcp = (
+        _longest_common_prefix(bf16_tokens, candidate_tokens)
+        if candidate_tokens is not None
+        else None
+    )
     summary = _prompt_summary(
         record=record,
         position_stats=position_stats,
         lcp=lcp,
         path_length=len(bf16_tokens),
-        candidate_path_length=len(candidate_tokens),
+        candidate_path_length=len(candidate_tokens) if candidate_tokens is not None else None,
     )
     return {
         "slice": str(record.get("slice") or "unknown"),
@@ -486,24 +498,27 @@ def _prompt_summary(
     *,
     record: dict[str, Any],
     position_stats: dict[str, list[float]],
-    lcp: int,
+    lcp: int | None,
     path_length: int,
-    candidate_path_length: int,
+    candidate_path_length: int | None,
 ) -> dict[str, Any]:
-    return {
+    summary = {
         "id": record.get("id"),
         "slice": record.get("slice", "unknown"),
         "source": record.get("source"),
         "source_id": record.get("source_id"),
         "prompt_token_count": len(record["input_ids"]),
         "path_length": path_length,
-        "candidate_path_length": candidate_path_length,
-        "lcp": lcp,
         "kl_mean": _mean(position_stats["kl"]),
         "ear_mean": _mean(position_stats["ear"]),
         "top1_agree_mean": _mean(position_stats["top1_agree"]),
         "bf16_path_nll_gap_mean": _mean(position_stats["bf16_path_nll_gap"]),
     }
+    if candidate_path_length is not None:
+        summary["candidate_path_length"] = candidate_path_length
+    if lcp is not None:
+        summary["lcp"] = lcp
+    return summary
 
 
 class _ProxyAccumulator:
@@ -525,7 +540,9 @@ class _ProxyAccumulator:
             self.path_values[key].extend(values)
             if values:
                 self.frontier_values[key].append(values[0])
-        self.lcp_values.append(int(prompt_result["lcp"]))
+        lcp = prompt_result.get("lcp")
+        if lcp is not None:
+            self.lcp_values.append(int(lcp))
 
     def finalize(self, *, slice_name: str) -> dict[str, Any]:
         metrics: dict[str, Any] = {
@@ -575,9 +592,10 @@ class _ProxyAccumulator:
                 self.weights,
                 0.95,
             ),
-            "lcp_mean": _mean(self.lcp_values),
-            "lcp_median": _median(self.lcp_values),
         }
+        if self.lcp_values:
+            metrics["lcp_mean"] = _mean(self.lcp_values)
+            metrics["lcp_median"] = _median(self.lcp_values)
         metrics["ear_drop"] = (
             1.0 - metrics["ear_mean"] if metrics["ear_mean"] is not None else None
         )
@@ -589,8 +607,9 @@ class _ProxyAccumulator:
                 weights=self.weights,
                 threshold=threshold,
             )
-        for threshold in LCP_THRESHOLDS:
-            metrics[f"p_lcp_ge_{threshold}"] = _rate_at_least(self.lcp_values, threshold)
+        if self.lcp_values:
+            for threshold in LCP_THRESHOLDS:
+                metrics[f"p_lcp_ge_{threshold}"] = _rate_at_least(self.lcp_values, threshold)
         return metrics
 
 

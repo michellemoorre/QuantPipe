@@ -39,7 +39,9 @@ fi
 
 cd "${REPO_ROOT}"
 
-if [ ! -f "${PROMPT_DIR}/fast.jsonl" ] || [ ! -f "${PROMPT_DIR}/main.jsonl" ]; then
+if [ ! -f "${PROMPT_DIR}/ultrafast.jsonl" ] \
+  || [ ! -f "${PROMPT_DIR}/fast.jsonl" ] \
+  || [ ! -f "${PROMPT_DIR}/main.jsonl" ]; then
   mkdir -p "${PROMPT_DIR}"
   build_args=(
     scripts/build_gemma4_dist_proxy_prompts.py

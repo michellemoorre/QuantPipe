@@ -12,11 +12,11 @@ from typing import Any
 
 MODEL_ID = "google/gemma-4-E4B-it"
 SLICE_QUOTAS = {
-    "ifeval": {"fast": 16, "main": 64},
-    "synthetic": {"fast": 16, "main": 64},
-    "mcq": {"fast": 16, "main": 64},
-    "code": {"fast": 8, "main": 32},
-    "general": {"fast": 8, "main": 32},
+    "ifeval": {"ultrafast": 4, "fast": 16, "main": 64},
+    "synthetic": {"ultrafast": 4, "fast": 16, "main": 64},
+    "mcq": {"ultrafast": 4, "fast": 16, "main": 64},
+    "code": {"ultrafast": 2, "fast": 8, "main": 32},
+    "general": {"ultrafast": 2, "fast": 8, "main": 32},
 }
 
 
@@ -44,8 +44,10 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     main_records = _select_records(records, "main")
     fast_records = _select_records(records, "fast")
+    ultrafast_records = _select_records(records, "ultrafast")
     _write_jsonl(args.output_dir / "main.jsonl", main_records)
     _write_jsonl(args.output_dir / "fast.jsonl", fast_records)
+    _write_jsonl(args.output_dir / "ultrafast.jsonl", ultrafast_records)
     common_meta = {
         "bf16_model_id": args.model_id,
         "tokenizer_revision": args.revision,
@@ -62,7 +64,16 @@ def main() -> None:
     }
     _write_json(args.output_dir / "main.meta.json", {**common_meta, "size": "main", "n": len(main_records)})
     _write_json(args.output_dir / "fast.meta.json", {**common_meta, "size": "fast", "n": len(fast_records)})
-    print(f"Wrote {len(fast_records)} fast prompts and {len(main_records)} main prompts to {args.output_dir}")
+    _write_json(
+        args.output_dir / "ultrafast.meta.json",
+        {**common_meta, "size": "ultrafast", "n": len(ultrafast_records)},
+    )
+    print(
+        "Wrote "
+        f"{len(ultrafast_records)} ultrafast prompts, "
+        f"{len(fast_records)} fast prompts, "
+        f"and {len(main_records)} main prompts to {args.output_dir}"
+    )
 
 
 def _ifeval_records(load_dataset: Any, rng: random.Random) -> list[dict[str, Any]]:

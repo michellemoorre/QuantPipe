@@ -307,10 +307,13 @@ Collected-result configs:
 - `configs/gemma4_e4b/it_gguf_q4_k_m_ifeval_mmlu_pro_lm_eval_full_fixed.yaml`
 - `configs/gemma4_e4b/it_bf16_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_dist_proxy_main.yaml`
+- `configs/gemma4_e4b/it_bf16_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_main.yaml`
+- `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_main.yaml`
+- `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_ultrafast.yaml`
 
 Smoke and next-run configs:
 
