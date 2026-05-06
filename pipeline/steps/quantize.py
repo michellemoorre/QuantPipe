@@ -17,6 +17,10 @@ from pipeline.quantization.llama_k import (
     describe_llama_k_quantization,
     run_llama_k_quantization,
 )
+from pipeline.quantization.gptq import (
+    describe_gptq_quantization,
+    run_gptq_quantization,
+)
 from pipeline.quantization.spinquant_ptq import (
     describe_spinquant_ptq,
     run_spinquant_ptq,
@@ -58,6 +62,11 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             f"method: {backend}/{method}  |  "
             f"{describe_llama_k_quantization(config)}"
         )
+    elif backend == "torch" and method == "gptq":
+        log.info(
+            f"method: {backend}/{method}  |  "
+            f"{describe_gptq_quantization(config)}"
+        )
     else:
         log.info(
             f"method: {backend}/{method}  |  "
@@ -77,6 +86,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 
     if backend == "spinquant":
         log.info("spinquant ptq: calibration data is not used by this backend")
+    elif backend == "torch" and method == "gptq":
+        log.info(
+            "loading GPTQ calibration data ... "
+            f"({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})"
+        )
+        calibration_batches, snapshot = load_token_batches(
+            data_cfg=data_cfg,
+            tokenizer=tokenizer,
+            seed=context.seed,
+            processor=context.state.get("processor"),
+        )
+        context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
     elif backend == "torch" and method == "llama_k" and (llama_k_uses_imatrix or llama_k_uses_awq_preconditioner):
         log.info(
             "loading llama_k calibration data ... "
@@ -241,6 +262,46 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "model_preflight": quant_meta.get("model_preflight"),
                 "imatrix": quant_meta.get("imatrix"),
                 "k_quant": quant_meta.get("k_quant"),
+                "weight_schedule": quant_meta.get("weight_schedule"),
+                "artifacts_dir": quant_dir,
+                "state_path": None,
+            },
+        )
+    elif backend == "torch" and method == "gptq":
+        quantized_model, quant_meta = run_gptq_quantization(
+            model=model,
+            config=config,
+            calibration_batches=calibration_batches,
+            device=context.state["device"],
+        )
+        context.state["model"] = quantized_model
+        quant_dir = artifacts.step_dir / "gptq"
+        quant_dir.mkdir(parents=True, exist_ok=True)
+        context.write_json(quant_dir / "config.json", quant_meta)
+        step_meta = {
+            "step_kind": "quantize",
+            **quant_meta,
+            "materialized": True,
+            "artifacts_dir": str(quant_dir),
+        }
+        context.write_json(artifacts.step_dir / "meta.json", step_meta)
+        context.replace_runtime_namespace(
+            "quantization",
+            {
+                "backend": backend,
+                "method": method,
+                "weights_only": weights_only,
+                "manager": None,
+                "param_groups": [],
+                "materialized": True,
+                "weights": quant_meta["weights"],
+                "activations": None,
+                "quantization_mode": quant_meta["quantization_mode"],
+                "except_layers": list(quant_meta.get("except_layers") or []),
+                "observer_kwargs": None,
+                "calibration_iterations": int(quant_meta.get("calibration_iterations", 0)),
+                "model_preflight": quant_meta.get("model_preflight"),
+                "gptq": quant_meta.get("gptq"),
                 "weight_schedule": quant_meta.get("weight_schedule"),
                 "artifacts_dir": quant_dir,
                 "state_path": None,
