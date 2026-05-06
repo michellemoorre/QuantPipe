@@ -13,6 +13,7 @@ Current assumptions:
 - `it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml` uses QLIP AWQ with the Unsloth `UD-Q4_K_XL` W4/W5/W6 weight schedule. It is not a GGUF-format reproduction; it is an AWQ mixed-bit baseline with matching layer bit allocation.
 - `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml` is the current closest Unsloth-reproduction smoke: text-only QLIP AWQ, Unsloth `UD-Q4_K_XL` text weight schedule, `mlx-community/mlx_lm_calibration_v5` calibration, dense AWQ materialization, and ultrafast distribution proxy.
 - `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast.yaml` repeats that smoke with asymmetric QLIP weight quantization (`weights.symmetric=false`) as a closer affine approximation to GGUF K-quant behavior.
+- Matching `*_dist_proxy_fast.yaml` variants exist for sym/asym text-only AWQ when ultrafast top-1 or KL signals need a less noisy prompt set without running full downstream benchmarks.
 - Distribution proxy configs use fixed prompt sets in `/workspace/misc/gemma4_dist_proxy`. Run them through `scripts/run_gemma4_dist_proxy.sh`; it builds the prompt files once and then reuses them. Profiles are `ultrafast`, `fast`, and `standard`; `ultrafast` skips candidate greedy-path/LCP metrics and is meant for quick KL/EAR/top1 checks.
 
 Open item:
