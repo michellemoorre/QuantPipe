@@ -449,7 +449,7 @@ Fast follow-up artifacts:
 Fast follow-up protocol:
 
 - Eval: distribution proxy fast
-- Prompts: 160 total, 32 prompts per slice
+- Prompts: 64 total: ifeval/synthetic/mcq 16 each, code/general 8 each
 - Slices: code, general, ifeval, mcq, synthetic
 - LCP: enabled
 
