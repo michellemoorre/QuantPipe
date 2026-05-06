@@ -835,7 +835,7 @@ def _propagate_layer_samples(
     next_samples: list[_LayerInputSample] = []
     with torch.no_grad():
         for sample in log.progress(samples, progress_label, total=len(samples)):
-            output = _forward_layer_sample(
+            output, updated_kwargs = _forward_layer_sample_with_kwargs(
                 layer,
                 sample,
                 decoder_parent=decoder_parent,
@@ -850,7 +850,11 @@ def _propagate_layer_samples(
                 _LayerInputSample(
                     hidden_state=cached_hidden,
                     args_tail=sample.args_tail,
-                    kwargs=sample.kwargs,
+                    kwargs=_cache_updated_layer_kwargs(
+                        original=sample.kwargs,
+                        updated=updated_kwargs,
+                        cache_device=cache_device,
+                    ),
                     position_embeddings_by_type=sample.position_embeddings_by_type,
                     attention_mask_by_type=sample.attention_mask_by_type,
                     per_layer_inputs=sample.per_layer_inputs,
@@ -983,6 +987,24 @@ def _forward_layer_sample(
     layer_index: int,
     device: str,
 ) -> Any:
+    output, _kwargs = _forward_layer_sample_with_kwargs(
+        layer,
+        sample,
+        decoder_parent=decoder_parent,
+        layer_index=layer_index,
+        device=device,
+    )
+    return output
+
+
+def _forward_layer_sample_with_kwargs(
+    layer: torch.nn.Module,
+    sample: _LayerInputSample,
+    *,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
+    device: str,
+) -> tuple[Any, dict[str, Any]]:
     hidden_state = sample.hidden_state.to(device)
     args_tail, kwargs = _layer_replay_call_args(
         layer=layer,
@@ -991,7 +1013,8 @@ def _forward_layer_sample(
         sample=sample,
         device=device,
     )
-    return layer(hidden_state, *args_tail, **kwargs)
+    output = layer(hidden_state, *args_tail, **kwargs)
+    return output, kwargs
 
 
 def _layer_replay_call_args(
@@ -1032,6 +1055,25 @@ def _layer_replay_call_args(
         else:
             kwargs["per_layer_input"] = per_layer_input
     return args_tail, kwargs
+
+
+def _cache_updated_layer_kwargs(
+    *,
+    original: dict[str, Any],
+    updated: dict[str, Any],
+    cache_device: str,
+) -> dict[str, Any]:
+    cached: dict[str, Any] = {}
+    derived_keys = {"attention_mask", "position_embeddings", "per_layer_input"}
+    for key, value in updated.items():
+        if key in derived_keys:
+            continue
+        if key in original or key == "shared_kv_states":
+            cached[key] = _detach_cache_value(value, cache_device=cache_device)
+    for key, value in original.items():
+        if key not in cached:
+            cached[key] = value
+    return cached
 
 
 def _resolve_layer_type(
