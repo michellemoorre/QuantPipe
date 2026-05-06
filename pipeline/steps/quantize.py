@@ -13,6 +13,10 @@ from pipeline.quantization.qlip import (
     run_qlip_quantization,
     save_qlip_config,
 )
+from pipeline.quantization.llama_k import (
+    describe_llama_k_quantization,
+    run_llama_k_quantization,
+)
 from pipeline.quantization.spinquant_ptq import (
     describe_spinquant_ptq,
     run_spinquant_ptq,
@@ -23,7 +27,7 @@ from pipeline.transforms.spinquant_runtime import get_optimization_runtime
 def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
     backend = config.get("backend")
     method = config.get("method")
-    if backend not in {"qlip", "spinquant"}:
+    if backend not in {"qlip", "spinquant", "torch"}:
         raise ValueError(f"Unsupported quantize.backend: {backend}")
 
     model = context.state.get("model")
@@ -49,6 +53,11 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             f"method: {backend}/{method}  |  "
             f"{describe_qlip_quantization(config)}"
         )
+    elif backend == "torch" and method == "llama_k":
+        log.info(
+            f"method: {backend}/{method}  |  "
+            f"{describe_llama_k_quantization(config)}"
+        )
     else:
         log.info(
             f"method: {backend}/{method}  |  "
@@ -58,6 +67,20 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     calibration_batches: list[dict[str, Any]] = []
     if backend == "spinquant":
         log.info("spinquant ptq: calibration data is not used by this backend")
+    elif backend == "torch" and method == "llama_k" and bool((config.get("imatrix") or {}).get("enabled", True)):
+        log.info(
+            "loading llama_k imatrix calibration data ... "
+            f"({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})"
+        )
+        calibration_batches, snapshot = load_token_batches(
+            data_cfg=data_cfg,
+            tokenizer=tokenizer,
+            seed=context.seed,
+            processor=context.state.get("processor"),
+        )
+        context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
+    elif backend == "torch" and method == "llama_k":
+        log.info("llama_k imatrix disabled: skipping calibration data")
     elif backend == "qlip" and method == "awq":
         log.info(
             "loading AWQ calibration data ... "
@@ -136,7 +159,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "state_path": state_path,
             },
         )
-    else:
+    elif backend == "spinquant":
         quantized_model, quant_meta = run_spinquant_ptq(
             model=model,
             config=config,
@@ -172,6 +195,49 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "state_path": None,
             },
         )
+    elif backend == "torch" and method == "llama_k":
+        quantized_model, quant_meta = run_llama_k_quantization(
+            model=model,
+            config=config,
+            calibration_batches=calibration_batches,
+            device=context.state["device"],
+        )
+        context.state["model"] = quantized_model
+        quant_dir = artifacts.step_dir / "llama_k"
+        quant_dir.mkdir(parents=True, exist_ok=True)
+        context.write_json(quant_dir / "config.json", quant_meta)
+        step_meta = {
+            "step_kind": "quantize",
+            **quant_meta,
+            "materialized": True,
+            "artifacts_dir": str(quant_dir),
+        }
+        context.write_json(artifacts.step_dir / "meta.json", step_meta)
+        context.replace_runtime_namespace(
+            "quantization",
+            {
+                "backend": backend,
+                "method": method,
+                "weights_only": weights_only,
+                "manager": None,
+                "param_groups": [],
+                "materialized": True,
+                "weights": quant_meta["weights"],
+                "activations": None,
+                "quantization_mode": quant_meta["quantization_mode"],
+                "except_layers": list(quant_meta.get("except_layers") or []),
+                "observer_kwargs": None,
+                "calibration_iterations": int(quant_meta.get("calibration_iterations", 0)),
+                "model_preflight": quant_meta.get("model_preflight"),
+                "imatrix": quant_meta.get("imatrix"),
+                "k_quant": quant_meta.get("k_quant"),
+                "weight_schedule": quant_meta.get("weight_schedule"),
+                "artifacts_dir": quant_dir,
+                "state_path": None,
+            },
+        )
+    else:
+        raise ValueError(f"Unsupported quantize method: {backend}/{method}")
     artifacts.metrics["weight_bits"] = float(config["weights"]["n_bit"])
     artifacts.metrics["activation_bits"] = (
         float(resolve_activation_config(config)["n_bit"])
