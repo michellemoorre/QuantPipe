@@ -45,6 +45,9 @@ class _LayerInputSample:
     hidden_state: torch.Tensor
     args_tail: tuple[Any, ...]
     kwargs: dict[str, Any]
+    position_embeddings_by_type: dict[str, Any]
+    attention_mask_by_type: dict[str, Any]
+    per_layer_inputs: torch.Tensor | None
 
 
 class _StopForward(Exception):
@@ -284,6 +287,7 @@ def run_gptq_quantization(
     )
 
     layers_prefix, layers = _resolve_decoder_layers(model)
+    decoder_parent = _resolve_decoder_parent(model, layers_prefix)
     selected_by_name = dict(selected_modules)
     linears_by_name = {
         name: module
@@ -342,6 +346,7 @@ def run_gptq_quantization(
     try:
         layer_samples = _capture_decoder_inputs(
             model=model,
+            decoder_parent=decoder_parent,
             first_layer=layers[0],
             calibration_batches=calibration_batches,
             device=device,
@@ -368,6 +373,8 @@ def run_gptq_quantization(
             ):
                 collectors = _collect_layer_hessians(
                     layer=_layer,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
                     modules={name: layer_linears[name] for name in group_names},
                     device=device,
                     samples=layer_samples,
@@ -407,6 +414,8 @@ def run_gptq_quantization(
                 _cleanup_memory()
         layer_samples = _propagate_layer_samples(
             layer=_layer,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
             samples=layer_samples,
             device=device,
             cache_device=cache_device,
@@ -668,12 +677,14 @@ def _column_param(param_matrix: torch.Tensor, col_idx: int) -> torch.Tensor:
 def _capture_decoder_inputs(
     *,
     model: Any,
+    decoder_parent: torch.nn.Module,
     first_layer: torch.nn.Module,
     calibration_batches: list[dict[str, Any]],
     device: str,
     cache_device: str,
 ) -> list[_LayerInputSample]:
     samples: list[_LayerInputSample] = []
+    current_extras: dict[str, Any] = {}
 
     def _save_sample(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         if not args or not isinstance(args[0], torch.Tensor):
@@ -693,6 +704,13 @@ def _capture_decoder_inputs(
                     key: _detach_cache_value(value, cache_device=cache_device)
                     for key, value in kwargs.items()
                 },
+                position_embeddings_by_type=dict(
+                    current_extras.get("position_embeddings_by_type") or {}
+                ),
+                attention_mask_by_type=dict(
+                    current_extras.get("attention_mask_by_type") or {}
+                ),
+                per_layer_inputs=current_extras.get("per_layer_inputs"),
             )
         )
 
@@ -721,6 +739,11 @@ def _capture_decoder_inputs(
                 total=len(calibration_batches),
             ):
                 batch = {key: value.to(device) for key, value in batch.items()}
+                current_extras = _make_decoder_replay_extras(
+                    decoder_parent=decoder_parent,
+                    batch=batch,
+                    cache_device=cache_device,
+                )
                 try:
                     model(**batch)
                 except _StopForward:
@@ -740,6 +763,8 @@ def _capture_decoder_inputs(
 def _collect_layer_hessians(
     *,
     layer: torch.nn.Module,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
     modules: dict[str, torch.nn.Linear],
     device: str,
     samples: list[_LayerInputSample],
@@ -783,7 +808,13 @@ def _collect_layer_hessians(
                 progress_label,
                 total=len(samples),
             ):
-                output = _forward_layer_sample(layer, sample, device=device)
+                output = _forward_layer_sample(
+                    layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
                 del output
     finally:
         for handle in handles:
@@ -794,6 +825,8 @@ def _collect_layer_hessians(
 def _propagate_layer_samples(
     *,
     layer: torch.nn.Module,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
     samples: list[_LayerInputSample],
     device: str,
     cache_device: str,
@@ -802,7 +835,13 @@ def _propagate_layer_samples(
     next_samples: list[_LayerInputSample] = []
     with torch.no_grad():
         for sample in log.progress(samples, progress_label, total=len(samples)):
-            output = _forward_layer_sample(layer, sample, device=device)
+            output = _forward_layer_sample(
+                layer,
+                sample,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+            )
             hidden_state = _extract_layer_hidden_state(output)
             cached_hidden = _detach_cache_value(hidden_state, cache_device=cache_device)
             if not isinstance(cached_hidden, torch.Tensor):
@@ -812,6 +851,9 @@ def _propagate_layer_samples(
                     hidden_state=cached_hidden,
                     args_tail=sample.args_tail,
                     kwargs=sample.kwargs,
+                    position_embeddings_by_type=sample.position_embeddings_by_type,
+                    attention_mask_by_type=sample.attention_mask_by_type,
+                    per_layer_inputs=sample.per_layer_inputs,
                 )
             )
     return next_samples
@@ -832,19 +874,181 @@ def _sanitize_layer_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _make_decoder_replay_extras(
+    *,
+    decoder_parent: torch.nn.Module,
+    batch: dict[str, torch.Tensor],
+    cache_device: str,
+) -> dict[str, Any]:
+    if not hasattr(decoder_parent, "config"):
+        return {}
+    config = getattr(decoder_parent, "config")
+    input_ids = batch.get("input_ids")
+    if input_ids is None or not hasattr(decoder_parent, "embed_tokens"):
+        return {}
+
+    with torch.no_grad():
+        inputs_embeds = decoder_parent.embed_tokens(input_ids)
+        position_ids = batch.get("position_ids")
+        if position_ids is None:
+            position_ids = torch.arange(
+                inputs_embeds.shape[1],
+                device=inputs_embeds.device,
+                dtype=torch.long,
+            ).unsqueeze(0)
+
+        per_layer_inputs = None
+        if bool(getattr(config, "hidden_size_per_layer_input", 0)):
+            get_per_layer_inputs = getattr(decoder_parent, "get_per_layer_inputs", None)
+            project_per_layer_inputs = getattr(decoder_parent, "project_per_layer_inputs", None)
+            if callable(get_per_layer_inputs) and callable(project_per_layer_inputs):
+                per_layer_inputs = get_per_layer_inputs(input_ids, inputs_embeds)
+                per_layer_inputs = project_per_layer_inputs(inputs_embeds, per_layer_inputs)
+
+        layer_types = {
+            str(layer_type)
+            for layer_type in getattr(config, "layer_types", [])
+            if layer_type is not None
+        }
+        position_embeddings_by_type: dict[str, Any] = {}
+        rotary_emb = getattr(decoder_parent, "rotary_emb", None)
+        if callable(rotary_emb):
+            for layer_type in layer_types:
+                position_embeddings_by_type[layer_type] = _detach_cache_value(
+                    rotary_emb(inputs_embeds, position_ids, layer_type),
+                    cache_device=cache_device,
+                )
+
+        attention_mask_by_type = _make_attention_mask_by_type(
+            decoder_parent=decoder_parent,
+            inputs_embeds=inputs_embeds,
+            attention_mask=batch.get("attention_mask"),
+            position_ids=position_ids,
+            layer_types=layer_types,
+            cache_device=cache_device,
+        )
+
+    return {
+        "position_embeddings_by_type": position_embeddings_by_type,
+        "attention_mask_by_type": attention_mask_by_type,
+        "per_layer_inputs": _detach_cache_value(per_layer_inputs, cache_device=cache_device),
+    }
+
+
+def _make_attention_mask_by_type(
+    *,
+    decoder_parent: torch.nn.Module,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    layer_types: set[str],
+    cache_device: str,
+) -> dict[str, Any]:
+    if not layer_types:
+        return {}
+    try:
+        from transformers.models.gemma4.modeling_gemma4 import (
+            create_causal_mask,
+            create_sliding_window_causal_mask,
+        )
+    except ImportError:
+        return {}
+
+    mask_kwargs = {
+        "config": getattr(decoder_parent, "config"),
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "past_key_values": None,
+        "position_ids": position_ids,
+    }
+    masks: dict[str, Any] = {}
+    if "full_attention" in layer_types:
+        masks["full_attention"] = _detach_cache_value(
+            create_causal_mask(**mask_kwargs),
+            cache_device=cache_device,
+        )
+    if "sliding_attention" in layer_types:
+        masks["sliding_attention"] = _detach_cache_value(
+            create_sliding_window_causal_mask(**mask_kwargs),
+            cache_device=cache_device,
+        )
+    return masks
+
+
 def _forward_layer_sample(
     layer: torch.nn.Module,
     sample: _LayerInputSample,
     *,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
     device: str,
 ) -> Any:
     hidden_state = sample.hidden_state.to(device)
+    args_tail, kwargs = _layer_replay_call_args(
+        layer=layer,
+        decoder_parent=decoder_parent,
+        layer_index=layer_index,
+        sample=sample,
+        device=device,
+    )
+    return layer(hidden_state, *args_tail, **kwargs)
+
+
+def _layer_replay_call_args(
+    *,
+    layer: torch.nn.Module,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
+    sample: _LayerInputSample,
+    device: str,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
     args_tail = tuple(_move_cache_value(value, device=device) for value in sample.args_tail)
     kwargs = {
         key: _move_cache_value(value, device=device)
         for key, value in sample.kwargs.items()
     }
-    return layer(hidden_state, *args_tail, **kwargs)
+    layer_type = _resolve_layer_type(
+        layer=layer,
+        decoder_parent=decoder_parent,
+        layer_index=layer_index,
+    )
+    if layer_type:
+        if layer_type in sample.position_embeddings_by_type:
+            kwargs["position_embeddings"] = _move_cache_value(
+                sample.position_embeddings_by_type[layer_type],
+                device=device,
+            )
+        if layer_type in sample.attention_mask_by_type:
+            kwargs["attention_mask"] = _move_cache_value(
+                sample.attention_mask_by_type[layer_type],
+                device=device,
+            )
+
+    if sample.per_layer_inputs is not None:
+        per_layer_input = sample.per_layer_inputs[:, :, layer_index, :]
+        per_layer_input = _move_cache_value(per_layer_input, device=device)
+        if args_tail:
+            args_tail = (per_layer_input, *args_tail[1:])
+        else:
+            kwargs["per_layer_input"] = per_layer_input
+    return args_tail, kwargs
+
+
+def _resolve_layer_type(
+    *,
+    layer: torch.nn.Module,
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
+) -> str | None:
+    config = getattr(decoder_parent, "config", None)
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is not None and layer_index < len(layer_types):
+        return str(layer_types[layer_index])
+    self_attn = getattr(layer, "self_attn", None)
+    layer_type = getattr(self_attn, "layer_type", None)
+    if layer_type is not None:
+        return str(layer_type)
+    return None
 
 
 def _extract_layer_hidden_state(output: Any) -> torch.Tensor:
@@ -975,6 +1179,16 @@ def _resolve_decoder_layers(model: Any) -> tuple[str, list[torch.nn.Module]]:
         "torch/gptq could not find decoder layers. Tried model.language_model.layers, "
         "language_model.layers, model.layers, layers."
     )
+
+
+def _resolve_decoder_parent(model: Any, layers_prefix: str) -> torch.nn.Module:
+    if not layers_prefix.endswith(".layers"):
+        return model
+    parent_name = layers_prefix[: -len(".layers")]
+    parent = get_named_module(model, parent_name)
+    if not isinstance(parent, torch.nn.Module):
+        raise ValueError(f"GPTQ decoder parent is not a torch module: {parent_name}")
+    return parent
 
 
 def _is_under_decoder_layers(name: str, layers_prefix: str) -> bool:
