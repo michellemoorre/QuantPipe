@@ -421,6 +421,8 @@ Fast follow-up configs:
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_llama_k_ud_q4_k_xl_text_no_imatrix_gguf_gs_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_llama_k_ud_q4_k_xl_text_mlx_imatrix_gguf_gs_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml`
 
 Fast follow-up tasks:
@@ -431,6 +433,8 @@ Fast follow-up tasks:
 - AWQ text MLX asymmetric full calibration: `task-wcv0om376lgc7u7q`
 - AWQ text MLX asymmetric full calibration with GGUF-like group sizes:
   `task-0oeb5yhs8u6icfs6`
+- Llama-K text no imatrix with GGUF-like group sizes: `task-5g74xuf51rd2pgjk`
+- Llama-K text MLX imatrix with GGUF-like group sizes: `task-bj1tsrfzrokioxyt`
 
 Fast follow-up artifacts:
 
@@ -439,6 +443,8 @@ Fast follow-up artifacts:
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast`
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast`
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast`
+- `/workspace/logs/gemma4_e4b_it_bf16_llama_k_ud_q4_k_xl_text_no_imatrix_gguf_gs_dist_proxy_fast`
+- `/workspace/logs/gemma4_e4b_it_bf16_llama_k_ud_q4_k_xl_text_mlx_imatrix_gguf_gs_dist_proxy_fast`
 
 Fast follow-up protocol:
 
@@ -456,8 +462,10 @@ Fast follow-up result:
 | AWQ text MLX asymmetric | 0.0904 | 0.4043 | 0.9112 | 0.8941 | 0.0164 | 0.0892 | 9.1250 |
 | AWQ text MLX asymmetric full calibration | 0.0882 | 0.3882 | 0.9121 | 0.8994 | 0.0154 | 0.0877 | 8.9375 |
 | AWQ text MLX asymmetric full calibration + GGUF-like group sizes | 0.0609 | 0.2896 | 0.9234 | 0.9175 | 0.0131 | 0.0549 | 10.0156 |
+| Llama-K text no imatrix + GGUF-like group sizes | 0.0432 | 0.2022 | 0.9382 | 0.9346 | 0.0057 | 0.0353 | 11.0156 |
+| Llama-K text MLX imatrix + GGUF-like group sizes | 0.0348 | 0.1652 | 0.9416 | 0.9333 | 0.0027 | 0.0437 | 8.8281 |
 
-Consolidated AWQ reproduction steps:
+Consolidated reproduction steps:
 
 | Step | Config / task | Scope | Calibration | Quant settings | Proxy | KL mean | KL p95 | Top-1 | Readout |
 |---|---|---|---|---|---|---:|---:|---:|---|
@@ -467,6 +475,8 @@ Consolidated AWQ reproduction steps:
 | Asymmetric weights | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml` / `task-80dc7cqv60pe9z1i` | Text decoder only | MLX calibration v5, 32 chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5/W6 schedule, block64 | fast | 0.0904 | 0.4043 | 0.8941 | Big improvement over symmetric; affine quantization is closer to K-quant behavior. |
 | Full available MLX calibration | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast.yaml` / `task-wcv0om376lgc7u7q` | Text decoder only | MLX calibration v5, all 222 available chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5/W6 schedule, block64, `n_grid=20`, cache4 | fast | 0.0882 | 0.3882 | 0.8994 | Larger calibration helped only slightly; calibration volume is not the main remaining gap. |
 | GGUF-like scale group sizes | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml` / `task-0oeb5yhs8u6icfs6` | Text decoder only | MLX calibration v5, all 222 available chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5 block32, W6 block16 | fast | 0.0609 | 0.2896 | 0.9175 | Largest improvement so far; group size closed roughly half the KL gap to GGUF. |
+| Llama-K no imatrix | `it_bf16_llama_k_ud_q4_k_xl_text_no_imatrix_gguf_gs_dist_proxy_fast.yaml` / `task-5g74xuf51rd2pgjk` | Text decoder only | None | Materialized HF-native K-like qkx3 affine quantizer, W4/W5 block32, W6 block16, scale/min quantized per 256 superblock | fast | 0.0432 | 0.2022 | 0.9346 | K-like quant math is a much larger win than AWQ equalization in this proxy. |
+| Llama-K MLX imatrix | `it_bf16_llama_k_ud_q4_k_xl_text_mlx_imatrix_gguf_gs_dist_proxy_fast.yaml` / `task-bj1tsrfzrokioxyt` | Text decoder only | MLX calibration v5, all 222 available chunks, seq_len 512 | Same K-like quantizer, with per-input activation-square imatrix and llama-style `importance * sqrt(sigma2 + w^2)` weighting | fast | 0.0348 | 0.1652 | 0.9333 | Imatrix closes most of the remaining KL/p95 gap to GGUF, but LCP and BF16-path NLL regress. |
 | Discarded no-op row | first `calib512` config / `task-r1j88iofc9xm8uwx` | Text decoder only | Requested 512 chunks, dataset had 222 | AWQ never switched into quantized phase | fast | 0.0000 | 0.0000 | 1.0000 | Invalid BF16-like row; fixed by using actual loaded batch count for calibration iterations. |
 
 Fast asymmetric readout versus symmetric:
@@ -534,6 +544,42 @@ GGUF-like group-size gap versus Unsloth `UD-Q4_K_XL`:
 - BF16-path NLL gap is `+0.0196`.
 - LCP is `-1.8438` tokens.
 
+Llama-K no-imatrix readout versus AWQ GGUF-like group sizes:
+
+- This replaces QLIP AWQ fake-quant math with a materialized HF-native
+  K-like quantizer: qkx3-style affine block fitting, W4/W5 block32, W6
+  block16, and 6-bit scale/min quantization inside 256-weight superblocks.
+- KL mean improves by `0.0177` absolute versus the best AWQ row, about `29%`
+  relative.
+- KL p95 improves by `0.0874` absolute, about `30%` relative.
+- Top-1 agreement improves by `0.0171`; confident flip rate improves by
+  `0.0074`.
+- BF16-path NLL gap matches the GGUF reference row at `0.0353`, while LCP is
+  still `0.8438` tokens below GGUF.
+
+Llama-K imatrix readout versus no-imatrix:
+
+- Imatrix collection uses the same MLX calibration v5 data as the AWQ full
+  calibration runs, all 222 available chunks at seq_len 512.
+- The imatrix path weights qkx3 fitting by per-input activation square means
+  and llama-style `sqrt(sigma2 + w^2)` magnitude shaping.
+- KL mean improves by `0.0084` absolute, about `19%` relative.
+- KL p95 improves by `0.0370` absolute, about `18%` relative.
+- EAR improves by `0.0034`; confident flip rate improves by `0.0030`.
+- Top-1 agreement is effectively flat but slightly lower (`-0.0013`).
+- BF16-path NLL gap regresses by `0.0084`; LCP regresses by `2.1875` tokens.
+
+Llama-K imatrix gap versus Unsloth `UD-Q4_K_XL`:
+
+- KL mean is now only `+0.0049` absolute, about `1.16x` the GGUF KL.
+- KL p95 is now `+0.0158` absolute, about `1.11x` the GGUF p95.
+- EAR is `-0.0045`.
+- Top-1 agreement is `-0.0080`.
+- Confident flip rate is `+0.0017`.
+- BF16-path NLL gap is `+0.0084`.
+- LCP is `-3.0313` tokens, so the greedy-path metric does not agree with KL
+  on this ablation.
+
 Discarded row:
 
 - `task-r1j88iofc9xm8uwx` used the first `calib512` config before the
@@ -542,16 +588,17 @@ Discarded row:
   and the resulting KL was BF16-like zero. Do not use this row.
 
 The fast prompt set removes the main ambiguity from the ultrafast result:
-asymmetric QLIP AWQ is the better current QLIP approximation to the Unsloth
-schedule. Larger calibration gives only a small additional improvement, while
-GGUF-like group sizes give a large improvement. The remaining gap is likely
-dominated by the rest of the GGUF K-quant lattice and AWQ calibration/objective
-details rather than by text-only module scope or AWQ materialization.
+asymmetric QLIP AWQ is the better QLIP approximation to the Unsloth schedule,
+but K-like quant math is the larger lever. Larger AWQ calibration gives only a
+small additional improvement, GGUF-like group sizes give a large improvement,
+and replacing QLIP block fake-quant math with K-like qkx3 fitting closes most
+of the KL gap. Imatrix then closes most of the remaining KL/p95 gap, but does
+not improve every proxy metric.
 
-This is still not a bit-exact GGUF reproduction. The remaining major gap is
-GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP block fake-quant math.
-It is intended as the closest current HF-native AWQ reproduction
-path for quality and distribution-metric comparison.
+This is still not a bit-exact GGUF reproduction. The Llama-K path materializes
+dequantized dense HF weights and does not write GGUF packed tensors. It also
+keeps the quality-oriented asymmetric W4/W5/W6 schedule rather than forcing
+exact GGUF Q6 signed math everywhere.
 
 ## Useful Configs
 
@@ -578,6 +625,8 @@ Collected-result configs:
 - `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_fast.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_standard.yaml`
 - `configs/gemma4_e4b/it_gguf_q4_k_m_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_llama_k_ud_q4_k_xl_text_no_imatrix_gguf_gs_dist_proxy_fast.yaml`
+- `configs/gemma4_e4b/it_bf16_llama_k_ud_q4_k_xl_text_mlx_imatrix_gguf_gs_dist_proxy_fast.yaml`
 
 Smoke and next-run configs:
 
