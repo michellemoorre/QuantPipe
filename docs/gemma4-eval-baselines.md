@@ -80,6 +80,7 @@ sanity anchors for the pipeline, not as Gemma evidence:
 | GGUF `UD-Q4_K_XL` as HF checkpoint | Collected | Converted from GGUF to BF16 torch state dict, evaluated through HF. |
 | GGUF `Q4_K_M` as HF checkpoint | Collected | Same conversion/eval protocol as `UD-Q4_K_XL`. |
 | Native QLIP W4 with PLE guard | Configured smoke | Needs full downstream/KL row after dense and GGUF baselines are stable. |
+| Native QLIP AWQ with `UD-Q4_K_XL` bitwidth schedule | Configured smoke | QLIP AWQ W4/W5/W6 by Unsloth layer allocation; not GGUF quant math. |
 | SparseGPT 2:4 + QLIP W4 | Configured smoke | Run only after dense W4 is sane. |
 | llama.cpp runtime GGUF | Diagnostic path only | Useful for runtime checks, but not the equalized HF eval protocol. |
 
@@ -320,6 +321,7 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_inspect_modules.yaml`
 - `configs/gemma4_e4b/it_bf16_kl_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_qlip_w4_kl_smoke.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`

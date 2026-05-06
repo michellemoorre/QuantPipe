@@ -55,6 +55,11 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     qlip_dir: Path | None = None
 
     if quantization_payload.get("backend") == "qlip":
+        if quantization_payload.get("method") == "awq":
+            raise RuntimeError(
+                "materialize is not supported for AWQ yet; keep AWQ equalization and "
+                "quantization managers live for eval until scale fusion is wired."
+            )
         if (
             bool(config.get("save_full_state", False))
             and bool(quantization_payload.get("post_quantize_weights_materialized", False))

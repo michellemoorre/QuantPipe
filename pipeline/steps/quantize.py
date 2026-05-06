@@ -32,7 +32,14 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         raise RuntimeError("quantize step requires model and tokenizer in runtime state.")
 
     weights_only = is_weights_only_config(config)
-    quantization_mode = config.get("quantization_mode", "dynamic" if weights_only else "static")
+    quantization_mode = config.get(
+        "quantization_mode",
+        (
+            "static"
+            if backend == "qlip" and method == "awq"
+            else ("dynamic" if weights_only else "static")
+        ),
+    )
     data_cfg = config.get("data") or {}
 
     _activate_pre_quant_runtime_if_needed(context)
@@ -51,6 +58,18 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     calibration_batches: list[dict[str, Any]] = []
     if backend == "spinquant":
         log.info("spinquant ptq: calibration data is not used by this backend")
+    elif backend == "qlip" and method == "awq":
+        log.info(
+            "loading AWQ calibration data ... "
+            f"({data_cfg.get('n_samples')}×{data_cfg.get('seq_len')})"
+        )
+        calibration_batches, snapshot = load_token_batches(
+            data_cfg=data_cfg,
+            tokenizer=tokenizer,
+            seed=context.seed,
+            processor=context.state.get("processor"),
+        )
+        context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
     elif weights_only:
         log.info("weight-only mode: skipping activation calibration")
     elif quantization_mode == "dynamic" and not requires_qlip_calibration(model, config):

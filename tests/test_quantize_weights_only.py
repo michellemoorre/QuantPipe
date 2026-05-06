@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from pipeline.quantization.qlip import build_bitwidth_scheduled_module_groups
 from pipeline.quantization.qlip import build_rotate_aware_ptq_groups
 from pipeline.quantization.qlip import requires_qlip_calibration
 from pipeline.quantization.qlip import _resolve_activation_config
@@ -64,6 +65,8 @@ class _DummySelfAttention(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.q_proj = torch.nn.Linear(8, 8, bias=False)
+        self.k_proj = torch.nn.Linear(8, 8, bias=False)
+        self.v_proj = torch.nn.Linear(8, 8, bias=False)
         self.o_proj = torch.nn.Linear(8, 8, bias=False)
 
 
@@ -149,6 +152,50 @@ def test_down_proj_block_granularity_keeps_exact_divisor() -> None:
     assert granularity == {"type": "block", "block_size": 4}
 
 
+def test_bitwidth_schedule_builds_mixed_module_groups() -> None:
+    model = _DummyLlama()
+
+    groups = build_bitwidth_scheduled_module_groups(
+        model=model,
+        config={
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "bitwidth_schedule": {
+                "default_n_bit": 4,
+                "groups": [
+                    {
+                        "name": "kv_w6",
+                        "n_bit": 6,
+                        "layer_range": [0, 0],
+                        "layer_prefix": "model.layers",
+                        "suffixes": ["self_attn.k_proj", "self_attn.v_proj"],
+                    },
+                    {
+                        "name": "down_w5",
+                        "n_bit": 5,
+                        "modules": ["model.layers.0.mlp.down_proj"],
+                    },
+                ],
+            },
+        },
+        except_layers=["lm_head"],
+        shared_kwargs={
+            "weights_scheme": {"type": "int", "n_bit": 4, "symmetric": True},
+            "weights_granularity": "per-channel",
+            "activations_scheme": {"type": "int", "n_bit": 32, "symmetric": True},
+            "activations_granularity": "per-batch",
+            "placement": "input",
+            "quantization_mode": "static",
+            "calibration_iterations": 8,
+        },
+    )
+
+    assert [group["name"] for group in groups] == ["w4", "w5", "w6"]
+    counts = {group["name"]: len(group["modules"]) for group in groups}
+    assert counts == {"w4": 2, "w5": 1, "w6": 2}
+    assert groups[1]["config"]["weights_scheme"]["n_bit"] == 5
+    assert groups[2]["config"]["weights_scheme"]["n_bit"] == 6
+
+
 def test_rotated_dynamic_activations_no_longer_require_calibration() -> None:
     model = _DummyLlama()
     model._rotate_meta = {"method": "rotate", "baseline_only": False}
@@ -221,3 +268,61 @@ def test_quantize_step_activates_pre_quant_runtime(monkeypatch, tmp_path: Path) 
     )
 
     assert call_order == ["activate", "setup"]
+
+
+def test_awq_weight_only_quantize_step_loads_calibration(monkeypatch, tmp_path: Path) -> None:
+    model = _DummyLlama()
+    calls: list[str] = []
+    context = RunContext(
+        run_name="awq-quantize-test",
+        seed=7,
+        root_dir=tmp_path / "run",
+        state={
+            "model": model,
+            "tokenizer": object(),
+            "processor": object(),
+            "device": "cpu",
+            "objects": {},
+        },
+    )
+    artifacts = StepArtifacts(step_name="quantize", step_dir=tmp_path / "run" / "steps" / "quantize")
+    artifacts.step_dir.mkdir(parents=True, exist_ok=True)
+
+    def fake_load_token_batches(*, data_cfg, tokenizer, seed, processor):
+        calls.append("load_data")
+        assert data_cfg["n_samples"] == 4
+        assert tokenizer is context.state["tokenizer"]
+        assert processor is context.state["processor"]
+        return [{"input_ids": torch.ones(1, 4, dtype=torch.long)}], {"actual_n_samples": 1}
+
+    def fake_run_qlip_quantization(*, model, config, calibration_batches, device):
+        calls.append("setup")
+        assert len(calibration_batches) == 1
+        quant_manager = type("QuantizationManager", (), {"make_param_groups": lambda self, model: []})()
+        return model, quant_manager, [], {
+            "backend": "qlip",
+            "method": "awq",
+            "quantization_mode": "static",
+            "weights_only": True,
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "activations": None,
+            "except_layers": [],
+            "calibration_iterations": 4,
+        }
+
+    monkeypatch.setattr("pipeline.steps.quantize.load_token_batches", fake_load_token_batches)
+    monkeypatch.setattr("pipeline.steps.quantize.run_qlip_quantization", fake_run_qlip_quantization)
+    monkeypatch.setattr("pipeline.steps.quantize.save_qlip_config", lambda model, path: None)
+
+    quantize_step(
+        context,
+        {
+            "backend": "qlip",
+            "method": "awq",
+            "weights": {"type": "int", "n_bit": 4, "symmetric": True, "granularity": "per-channel"},
+            "data": {"dataset": "wikitext2-raw", "split": "train", "n_samples": 4, "seq_len": 128},
+        },
+        artifacts,
+    )
+
+    assert calls == ["load_data", "setup"]

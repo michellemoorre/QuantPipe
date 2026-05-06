@@ -10,6 +10,7 @@ Current assumptions:
 - For Gemma-style hybrid/local attention, use `sliding_window` perplexity rather than the older blockwise Llama-style configs.
 - PLE-like modules must be excluded from quantization and sparsity. Gemma configs use `*per_layer*`-style wildcard exclusions plus protected-module guards so a run fails if the PLE patterns do not match the loaded model. Avoid broad `*ple*`: it also matches unrelated names like `subsample`.
 - Native HF/QLIP W4 and Unsloth GGUF quants are separate baselines. Do not report them as the same quantizer.
+- `it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml` uses QLIP AWQ with the Unsloth `UD-Q4_K_XL` W4/W5/W6 bitwidth schedule. It is not a GGUF-format reproduction; it is an AWQ mixed-bit baseline with matching layer bit allocation.
 - Distribution proxy configs use fixed prompt sets in `/workspace/misc/gemma4_dist_proxy`. Run them through `scripts/run_gemma4_dist_proxy.sh`; it builds the prompt files once and then reuses them. `ultrafast` skips candidate greedy-path/LCP metrics and is meant for quick KL/EAR/top1 checks.
 
 Open item:
