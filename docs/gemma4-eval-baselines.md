@@ -347,10 +347,12 @@ Artifact:
 Current config:
 
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast.yaml`
 
 Task:
 
 - `task-e29rv8pns42y3f31`
+- asymmetric variant: `task-54auo2pa1hl78tng`
 
 Protocol:
 
@@ -364,14 +366,25 @@ Protocol:
 
 Result:
 
-| Metric | Value |
-|---|---:|
-| KL mean | 0.1063 |
-| KL p95 | 0.5326 |
-| EAR mean | 0.9123 |
-| Top-1 agreement | 0.9410 |
-| Confident flip rate | 0.0035 |
-| BF16-path NLL gap | 0.0706 |
+| Model | KL mean | KL p95 | EAR mean | Top-1 agree | Confident flip rate | BF16-path NLL gap |
+|---|---:|---:|---:|---:|---:|---:|
+| Unsloth `UD-Q4_K_XL` GGUF-as-HF | 0.0235 | 0.1372 | 0.9566 | 0.9549 | 0.0000 | 0.0247 |
+| AWQ text MLX symmetric | 0.1063 | 0.5326 | 0.9123 | 0.9410 | 0.0035 | 0.0706 |
+| AWQ text MLX asymmetric | 0.0783 | 0.4759 | 0.9255 | 0.8958 | 0.0069 | 0.0619 |
+
+Asymmetric readout versus symmetric:
+
+- KL mean improves by `0.0280` absolute, about `26%` relative.
+- KL p95 improves by `0.0568` absolute, about `11%` relative.
+- EAR improves by `0.0132`.
+- Top-1 agreement regresses by `0.0451`; confident flips double from `0.0035` to `0.0069`.
+
+Asymmetric gap versus Unsloth `UD-Q4_K_XL`:
+
+- KL mean is still `+0.0547` absolute, about `3.3x` the GGUF KL.
+- KL p95 is still `+0.3387` absolute, about `3.5x` the GGUF p95.
+- EAR is `-0.0311`.
+- Top-1 agreement is `-0.0590`.
 
 AWQ runtime diagnostics:
 
@@ -400,6 +413,7 @@ longer selected by the text GGUF reproduction config.
 Artifact:
 
 - `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast`
+- `/workspace/logs/gemma4_e4b_it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast`
 
 This is still not a bit-exact GGUF reproduction. The remaining major gap is
 GGUF K-quant math (`Q4_K`, `Q5_K`, `Q6_K`) versus QLIP symmetric block int
@@ -440,6 +454,7 @@ Smoke and next-run configs:
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_ultrafast.yaml`
+- `configs/gemma4_e4b/it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_ultrafast.yaml`
 - `configs/gemma4_e4b/it_bf16_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_rtn_w4_lm_eval_smoke.yaml`
 - `configs/gemma4_e4b/it_bf16_sparsegpt_2_4_qlip_w4_kl_smoke.yaml`
