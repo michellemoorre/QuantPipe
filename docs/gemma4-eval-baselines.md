@@ -457,6 +457,18 @@ Fast follow-up result:
 | AWQ text MLX asymmetric full calibration | 0.0882 | 0.3882 | 0.9121 | 0.8994 | 0.0154 | 0.0877 | 8.9375 |
 | AWQ text MLX asymmetric full calibration + GGUF-like group sizes | 0.0609 | 0.2896 | 0.9234 | 0.9175 | 0.0131 | 0.0549 | 10.0156 |
 
+Consolidated AWQ reproduction steps:
+
+| Step | Config / task | Scope | Calibration | Quant settings | Proxy | KL mean | KL p95 | Top-1 | Readout |
+|---|---|---|---|---|---|---:|---:|---:|---|
+| Target reference | `it_gguf_ud_q4_k_xl_dist_proxy_fast.yaml` / `task-s1w31my9d7yyimw5` | Unsloth GGUF-as-HF | Unsloth checkpoint | GGUF `UD-Q4_K_XL`; text tensors loaded as dequantized BF16 | fast | 0.0299 | 0.1494 | 0.9413 | Current target row for proxy matching. |
+| Initial AWQ schedule smoke | `it_bf16_awq_ud_q4_k_xl_schedule_materialized_dist_proxy_ultrafast.yaml` / `task-y418to93eli5g5f3` | Text + vision/audio selected | WikiText2 train, 8 rows, seq_len 256 | Symmetric QLIP AWQ, W4/W5/W6 schedule, block64 | ultrafast | 0.0928 | 0.4628 | 0.9340 | Historical smoke; multimodal modules were selected from text-only calibration. |
+| Text-only + MLX calibration | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_materialized_dist_proxy_fast.yaml` / `task-49w2o9gdnniixk6m` | Text decoder only | MLX calibration v5, 32 chunks, seq_len 512 | Symmetric QLIP AWQ, W4/W5/W6 schedule, block64 | fast | 0.1283 | 0.5997 | 0.8934 | Replaced WikiText2/scope with the Unsloth-style text calibration path; symmetric was weak on fast proxy. |
+| Asymmetric weights | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_asym_materialized_dist_proxy_fast.yaml` / `task-80dc7cqv60pe9z1i` | Text decoder only | MLX calibration v5, 32 chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5/W6 schedule, block64 | fast | 0.0904 | 0.4043 | 0.8941 | Big improvement over symmetric; affine quantization is closer to K-quant behavior. |
+| Full available MLX calibration | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_materialized_dist_proxy_fast.yaml` / `task-wcv0om376lgc7u7q` | Text decoder only | MLX calibration v5, all 222 available chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5/W6 schedule, block64, `n_grid=20`, cache4 | fast | 0.0882 | 0.3882 | 0.8994 | Larger calibration helped only slightly; calibration volume is not the main remaining gap. |
+| GGUF-like scale group sizes | `it_bf16_awq_ud_q4_k_xl_text_mlx_calib_full_asym_gguf_gs_materialized_dist_proxy_fast.yaml` / `task-0oeb5yhs8u6icfs6` | Text decoder only | MLX calibration v5, all 222 available chunks, seq_len 512 | Asymmetric QLIP AWQ, W4/W5 block32, W6 block16 | fast | 0.0609 | 0.2896 | 0.9175 | Largest improvement so far; group size closed roughly half the KL gap to GGUF. |
+| Discarded no-op row | first `calib512` config / `task-r1j88iofc9xm8uwx` | Text decoder only | Requested 512 chunks, dataset had 222 | AWQ never switched into quantized phase | fast | 0.0000 | 0.0000 | 1.0000 | Invalid BF16-like row; fixed by using actual loaded batch count for calibration iterations. |
+
 Fast asymmetric readout versus symmetric:
 
 - KL mean improves by `0.0379` absolute, about `30%` relative.
