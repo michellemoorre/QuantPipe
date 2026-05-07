@@ -1,0 +1,1002 @@
+from __future__ import annotations
+
+import fnmatch
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+import pipeline.logging as log
+from pipeline.datasets import load_token_batches
+from pipeline.selectors import (
+    get_named_module,
+    is_excluded_module_name,
+    is_included_module_name,
+    resolve_excluded_module_names,
+    resolve_included_module_names,
+)
+
+
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+_SITE_BY_SUFFIX = {
+    "self_attn.q_proj": "attn_in",
+    "self_attn.k_proj": "attn_in",
+    "self_attn.v_proj": "attn_in",
+    "self_attn.o_proj": "o_proj_in",
+    "mlp.gate_proj": "mlp_in",
+    "mlp.up_proj": "mlp_in",
+    "mlp.down_proj": "down_proj_in",
+}
+_CAPTURE_SUFFIX_BY_SITE = {
+    "attn_in": "self_attn.q_proj",
+    "o_proj_in": "self_attn.o_proj",
+    "mlp_in": "mlp.gate_proj",
+    "down_proj_in": "mlp.down_proj",
+}
+
+
+def run_gemma4_internal_diagnostics(
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    config: dict[str, Any],
+    device: str,
+    seed: int,
+    output_dir: Path,
+) -> dict[str, Any]:
+    import torch
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+
+    assignment_maps, assignment_meta = _load_assignment_maps(model=model, config=config)
+    base_rows = _collect_base_weight_rows(
+        model=model,
+        config=config,
+        assignment_maps=assignment_maps,
+    )
+    data_sources = list(config.get("data_sources") or [])
+    if not data_sources:
+        data_sources = [{"name": "default", "kind": "token_batches", "data": dict(config["data"])}]
+
+    tensor_rows_path = output_dir / "tensor_features.jsonl"
+    hessian_rows_path = output_dir / "input_site_hessian.jsonl"
+    tensor_rows: list[dict[str, Any]] = []
+    hessian_rows: list[dict[str, Any]] = []
+    data_snapshots: dict[str, Any] = {}
+
+    layer_cfg = config.get("layers")
+    requested_layers = [int(item) for item in layer_cfg] if layer_cfg is not None else None
+    max_sources = int(config.get("max_sources") or len(data_sources))
+
+    for source_cfg in data_sources[:max_sources]:
+        source_name = str(source_cfg.get("name") or source_cfg.get("kind") or "source")
+        log.info(f"diagnostic data source: {source_name}")
+        batches, snapshot = _load_source_batches(
+            source_cfg=source_cfg,
+            tokenizer=tokenizer,
+            processor=processor,
+            seed=seed,
+        )
+        data_snapshots[source_name] = snapshot
+        if not batches:
+            raise ValueError(f"Diagnostic data source {source_name!r} produced no batches.")
+
+        damage_by_module, source_hessian_rows = _run_layerwise_source_diagnostics(
+            model=model,
+            config=config,
+            batches=batches,
+            source_name=source_name,
+            device=device,
+            requested_layers=requested_layers,
+        )
+        hessian_rows.extend(source_hessian_rows)
+        for row in base_rows.values():
+            merged = dict(row)
+            merged["data_source"] = source_name
+            merged.update(damage_by_module.get(row["module_name"], {}))
+            tensor_rows.append(merged)
+
+    _write_jsonl(tensor_rows_path, tensor_rows)
+    _write_jsonl(hessian_rows_path, hessian_rows)
+    top_offenders = _build_top_offenders(tensor_rows=tensor_rows, hessian_rows=hessian_rows)
+    _write_json(output_dir / "top_offenders.json", top_offenders)
+    _write_top_offenders_markdown(output_dir / "top_offenders.md", top_offenders)
+    _write_json(
+        output_dir / "data_snapshots.json",
+        {
+            "data_sources": data_snapshots,
+            "assignments": assignment_meta,
+        },
+    )
+
+    return {
+        "tensor_features": str(tensor_rows_path),
+        "input_site_hessian": str(hessian_rows_path),
+        "top_offenders": str(output_dir / "top_offenders.json"),
+        "top_offenders_markdown": str(output_dir / "top_offenders.md"),
+        "data_sources": sorted(data_snapshots),
+        "metrics": {
+            "diagnostic_tensor_rows": float(len(tensor_rows)),
+            "diagnostic_hessian_rows": float(len(hessian_rows)),
+            "diagnostic_data_sources": float(len(data_snapshots)),
+        },
+    }
+
+
+def _load_source_batches(
+    *,
+    source_cfg: dict[str, Any],
+    tokenizer: Any,
+    processor: Any | None,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    kind = str(source_cfg.get("kind") or "token_batches")
+    if kind == "dist_proxy_prompts":
+        return _load_dist_proxy_prompt_batches(source_cfg=source_cfg)
+    if kind != "token_batches":
+        raise ValueError(f"Unsupported diagnostic data source kind: {kind!r}")
+    data_cfg = dict(source_cfg.get("data") or {})
+    batches, snapshot = load_token_batches(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        seed=seed,
+        processor=processor,
+    )
+    max_batches = source_cfg.get("max_batches")
+    if max_batches is not None:
+        max_batches = int(max_batches)
+        batches = batches[:max_batches]
+        snapshot = {**snapshot, "diagnostic_max_batches": max_batches}
+    return batches, snapshot
+
+
+def _load_dist_proxy_prompt_batches(
+    *,
+    source_cfg: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    import torch
+
+    prompt_file = Path(
+        str(
+            source_cfg.get("prompt_file")
+            or f"/workspace/misc/gemma4_dist_proxy/{source_cfg.get('prompt_set', 'standard')}.jsonl"
+        )
+    )
+    if not prompt_file.exists():
+        raise FileNotFoundError(f"Diagnostic dist-proxy prompt file does not exist: {prompt_file}")
+    max_prompts = source_cfg.get("max_prompts")
+    max_prompts = int(max_prompts) if max_prompts is not None else None
+    batches: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    with prompt_file.open("r", encoding="utf-8") as handle:
+        for line_index, line in enumerate(handle):
+            if max_prompts is not None and len(batches) >= max_prompts:
+                break
+            record = json.loads(line)
+            input_ids = record.get("input_ids")
+            if not input_ids:
+                continue
+            ids = torch.tensor([int(token) for token in input_ids], dtype=torch.long).unsqueeze(0)
+            batches.append(
+                {
+                    "input_ids": ids,
+                    "attention_mask": torch.ones_like(ids),
+                }
+            )
+            rows.append(
+                {
+                    "line_index": line_index,
+                    "id": record.get("id"),
+                    "slice": record.get("slice"),
+                    "token_count": int(ids.shape[1]),
+                }
+            )
+    return batches, {
+        "kind": "dist_proxy_prompts",
+        "prompt_file": str(prompt_file),
+        "actual_n_samples": len(batches),
+        "rows": rows,
+    }
+
+
+def _collect_base_weight_rows(
+    *,
+    model: Any,
+    config: dict[str, Any],
+    assignment_maps: dict[str, dict[str, int | None]],
+) -> dict[str, dict[str, Any]]:
+    include = resolve_included_module_names(config)
+    exclude = resolve_excluded_module_names(config, exclude_lm_head_default=True)
+    max_stat_values = int(config.get("max_stat_values", 262144))
+    rows: dict[str, dict[str, Any]] = {}
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        if not is_included_module_name(name, include):
+            continue
+        if is_excluded_module_name(name, exclude):
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None:
+            continue
+        data = getattr(weight, "data", weight)
+        if not hasattr(data, "ndim") or int(data.ndim) != 2:
+            continue
+        row = {
+            "module_name": name,
+            "tensor_name": f"{name}.weight",
+            "class": module.__class__.__name__,
+            "module_family": _module_family(name),
+            "module_short_name": _module_short_name(name),
+            "layer_index": _layer_index(name),
+            "attention_type": _attention_type(model=model, module_name=name),
+            "shape": [int(dim) for dim in data.shape],
+            "num_params": int(data.numel()),
+        }
+        row.update(_weight_stats(data, max_values=max_stat_values))
+        for label, assignments in assignment_maps.items():
+            row[f"assigned_bit_{label}"] = assignments.get(name)
+        rows[name] = _json_sanitize(row)
+    return rows
+
+
+def _run_layerwise_source_diagnostics(
+    *,
+    model: Any,
+    config: dict[str, Any],
+    batches: list[dict[str, Any]],
+    source_name: str,
+    device: str,
+    requested_layers: list[int] | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    import torch
+    from pipeline.quantization.gptq import (
+        _capture_decoder_inputs,
+        _forward_layer_sample,
+        _propagate_layer_samples,
+        _resolve_decoder_layers,
+        _resolve_decoder_parent,
+    )
+
+    layers_prefix, layers = _resolve_decoder_layers(model)
+    decoder_parent = _resolve_decoder_parent(model, layers_prefix)
+    layer_indices = requested_layers or list(range(len(layers)))
+    layer_indices = sorted({idx for idx in layer_indices if 0 <= idx < len(layers)})
+    if not layer_indices:
+        raise ValueError("Diagnostic layer selection is empty.")
+    last_needed_layer = max(layer_indices)
+    selected_set = set(layer_indices)
+    cache_device = str(config.get("cache_device") or "cpu")
+
+    samples = _capture_decoder_inputs(
+        model=model,
+        decoder_parent=decoder_parent,
+        first_layer=layers[0],
+        calibration_batches=batches,
+        device=device,
+        cache_device=cache_device,
+    )
+
+    damage_by_module: dict[str, dict[str, Any]] = {}
+    hessian_rows: list[dict[str, Any]] = []
+    for layer_index, layer in enumerate(layers[: last_needed_layer + 1]):
+        if layer_index in selected_set:
+            log.info(f"diagnose layer {layer_index}")
+            captures = _capture_layer_sites(
+                layer=layer,
+                samples=samples,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+                config=config,
+            )
+            for site_name, x_cpu in captures.items():
+                hessian_rows.append(
+                    _json_sanitize(
+                        {
+                            "data_source": source_name,
+                            "layer_index": layer_index,
+                            "input_site_name": f"layers.{layer_index}.{site_name}",
+                            "site_family": site_name,
+                            "attention_type": _attention_type_by_layer(
+                                model=model,
+                                layer_index=layer_index,
+                            ),
+                            **_hessian_summary(x_cpu, config=config),
+                        }
+                    )
+                )
+            layer_damage = _compute_layer_damage(
+                model=model,
+                layer=layer,
+                layer_prefix=f"{layers_prefix}.{layer_index}",
+                layer_index=layer_index,
+                captures=captures,
+                config=config,
+                device=device,
+            )
+            damage_by_module.update(layer_damage)
+        if layer_index < last_needed_layer:
+            samples = _propagate_layer_samples(
+                layer=layer,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                samples=samples,
+                device=device,
+                cache_device=cache_device,
+                progress_label=f"diagnose propagate L{layer_index}",
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    return damage_by_module, hessian_rows
+
+
+def _capture_layer_sites(
+    *,
+    layer: Any,
+    samples: list[Any],
+    decoder_parent: Any,
+    layer_index: int,
+    device: str,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    import torch
+    from pipeline.quantization.gptq import _flatten_module_input, _forward_layer_sample
+
+    max_tokens = int(config.get("max_tokens_per_site", 8192))
+    stores = {
+        site: {"count": 0, "chunks": []}
+        for site in _CAPTURE_SUFFIX_BY_SITE
+    }
+    handles = []
+
+    def make_hook(site: str):
+        def hook(_module: Any, inputs: tuple[Any, ...]) -> None:
+            flat = _flatten_module_input(inputs)
+            if flat is None:
+                return
+            store = stores[site]
+            remaining = max_tokens - int(store["count"])
+            if remaining <= 0:
+                return
+            flat = flat.detach().reshape(-1, flat.shape[-1])
+            if flat.shape[0] > remaining:
+                idx = torch.linspace(
+                    0,
+                    flat.shape[0] - 1,
+                    steps=remaining,
+                    device=flat.device,
+                ).round().long()
+                flat = flat.index_select(0, idx)
+            store["chunks"].append(flat.to(device="cpu", dtype=torch.float32).contiguous())
+            store["count"] += int(flat.shape[0])
+
+        return hook
+
+    for site, suffix in _CAPTURE_SUFFIX_BY_SITE.items():
+        try:
+            module = get_named_module(layer, suffix)
+        except AttributeError:
+            continue
+        handles.append(module.register_forward_pre_hook(make_hook(site)))
+
+    try:
+        with torch.no_grad():
+            for sample in log.progress(samples, f"diagnose capture L{layer_index}", total=len(samples)):
+                _forward_layer_sample(
+                    layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    captures = {}
+    for site, store in stores.items():
+        chunks = list(store["chunks"])
+        if chunks:
+            captures[site] = torch.cat(chunks, dim=0)
+    return captures
+
+
+def _compute_layer_damage(
+    *,
+    model: Any,
+    layer: Any,
+    layer_prefix: str,
+    layer_index: int,
+    captures: dict[str, Any],
+    config: dict[str, Any],
+    device: str,
+) -> dict[str, dict[str, Any]]:
+    import torch
+
+    bits = [int(bit) for bit in (config.get("damage_bits") or [3, 4, 5, 6])]
+    max_tokens = int(config.get("damage_max_tokens", min(int(config.get("max_tokens_per_site", 8192)), 1024)))
+    row_chunk_size = int(config.get("damage_row_chunk_size", 128))
+    results: dict[str, dict[str, Any]] = {}
+    for suffix, site in _SITE_BY_SUFFIX.items():
+        x_cpu = captures.get(site)
+        if x_cpu is None:
+            continue
+        try:
+            module = get_named_module(layer, suffix)
+        except AttributeError:
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None:
+            continue
+        weight_tensor = getattr(weight, "data", weight)
+        if int(weight_tensor.ndim) != 2 or int(weight_tensor.shape[1]) != int(x_cpu.shape[1]):
+            continue
+        x = x_cpu[:max_tokens].to(device=device, dtype=torch.float32)
+        damage = _quant_damage(
+            weight=weight_tensor.detach(),
+            x=x,
+            bits=bits,
+            config=config,
+            row_chunk_size=row_chunk_size,
+        )
+        results[f"{layer_prefix}.{suffix}"] = _json_sanitize(
+            {
+                "damage_data_tokens": int(x.shape[0]),
+                "damage_input_site": site,
+                "damage_layer_index": layer_index,
+                **damage,
+            }
+        )
+        del x
+    return results
+
+
+def _quant_damage(
+    *,
+    weight: Any,
+    x: Any,
+    bits: list[int],
+    config: dict[str, Any],
+    row_chunk_size: int,
+) -> dict[str, Any]:
+    import torch
+
+    device = x.device
+    w = weight.to(device=device, dtype=torch.float32)
+    diag = x.square().mean(dim=0)
+    symmetric = bool(config.get("damage_symmetric", False))
+    default_group_size = int(config.get("damage_group_size", 32))
+    group_size_by_bit = {int(k): int(v) for k, v in dict(config.get("damage_group_size_by_bit") or {}).items()}
+
+    plain_signal = 0.0
+    diag_signal = 0.0
+    act_signal = 0.0
+    accum = {
+        bit: {"plain": 0.0, "diag": 0.0, "act": 0.0}
+        for bit in bits
+    }
+    for start in range(0, int(w.shape[0]), row_chunk_size):
+        w_chunk = w[start : start + row_chunk_size]
+        plain_signal += float(w_chunk.square().sum().item())
+        diag_signal += float((w_chunk.square() * diag).sum().item())
+        y = x.matmul(w_chunk.t())
+        act_signal += float(y.square().sum().item())
+        del y
+        for bit in bits:
+            group_size = group_size_by_bit.get(bit, default_group_size)
+            q = _dequantize_groupwise(
+                w_chunk,
+                bits=bit,
+                group_size=group_size,
+                symmetric=symmetric,
+            )
+            err = w_chunk - q
+            accum[bit]["plain"] += float(err.square().sum().item())
+            accum[bit]["diag"] += float((err.square() * diag).sum().item())
+            err_y = x.matmul(err.t())
+            accum[bit]["act"] += float(err_y.square().sum().item())
+            del q, err, err_y
+
+    out: dict[str, Any] = {}
+    for bit in bits:
+        plain = accum[bit]["plain"] / max(plain_signal, 1.0e-30)
+        diag_rel = accum[bit]["diag"] / max(diag_signal, 1.0e-30)
+        act_rel = accum[bit]["act"] / max(act_signal, 1.0e-30)
+        out[f"plain_rel_error_q{bit}"] = plain
+        out[f"diag_hessian_rel_error_q{bit}"] = diag_rel
+        out[f"activation_rel_error_q{bit}"] = act_rel
+        out[f"hessian_rel_error_q{bit}"] = act_rel
+        out[f"full_diag_H_error_gap_q{bit}"] = act_rel / max(diag_rel, 1.0e-30)
+    if 4 in bits and 5 in bits:
+        out["error_reduction_q4_to_q5"] = out["hessian_rel_error_q4"] - out["hessian_rel_error_q5"]
+        out["byte_efficiency_q4_to_q5"] = out["error_reduction_q4_to_q5"]
+    if 5 in bits and 6 in bits:
+        out["error_reduction_q5_to_q6"] = out["hessian_rel_error_q5"] - out["hessian_rel_error_q6"]
+        out["byte_efficiency_q5_to_q6"] = out["error_reduction_q5_to_q6"]
+    return out
+
+
+def _dequantize_groupwise(weight: Any, *, bits: int, group_size: int, symmetric: bool) -> Any:
+    import torch
+
+    if group_size <= 0 or group_size >= int(weight.shape[1]):
+        group_size = int(weight.shape[1])
+    cols = int(weight.shape[1])
+    pad = (-cols) % group_size
+    if pad:
+        padded = torch.nn.functional.pad(weight, (0, pad))
+    else:
+        padded = weight
+    grouped = padded.reshape(padded.shape[0], -1, group_size)
+    if symmetric:
+        qmax = float((1 << (bits - 1)) - 1)
+        scale = grouped.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / qmax
+        q = torch.round(grouped / scale).clamp(-qmax, qmax)
+        out = q * scale
+    else:
+        qmax = float((1 << bits) - 1)
+        min_v = grouped.amin(dim=-1, keepdim=True)
+        max_v = grouped.amax(dim=-1, keepdim=True)
+        scale = (max_v - min_v).clamp_min(1.0e-8) / qmax
+        q = torch.round((grouped - min_v) / scale).clamp(0, qmax)
+        out = q * scale + min_v
+    out = out.reshape(padded.shape[0], padded.shape[1])
+    return out[:, :cols]
+
+
+def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
+    import torch
+
+    x = x_cpu.to(dtype=torch.float32)
+    tokens = int(x.shape[0])
+    dim = int(x.shape[1])
+    diag = x.square().mean(dim=0)
+    trace = float(diag.sum().item())
+    median_diag = float(torch.median(diag).item()) if diag.numel() else 0.0
+    out: dict[str, Any] = {
+        "dim": dim,
+        "num_tokens_used": tokens,
+        "trace": trace,
+        "trace_per_dim": trace / max(dim, 1),
+        "diag_mean": float(diag.mean().item()),
+        "diag_std": float(diag.std(unbiased=False).item()),
+        "diag_cv": float(diag.std(unbiased=False).item() / diag.mean().clamp_min(1.0e-30).item()),
+        "min_diag": float(diag.min().item()),
+        "max_diag": float(diag.max().item()),
+        "max_diag_over_median_diag": float(diag.max().item() / max(median_diag, 1.0e-30)),
+        "finite_check": bool(torch.isfinite(x).all().item() and torch.isfinite(diag).all().item()),
+    }
+    svd_tokens = min(int(config.get("hessian_svd_tokens", 256)), tokens)
+    top_k = int(config.get("hessian_top_k", 8))
+    if svd_tokens > 1 and top_k > 0:
+        try:
+            xs = x[:svd_tokens]
+            singular = torch.linalg.svdvals(xs)
+            eigs = singular.square() / max(svd_tokens, 1)
+            eigs = eigs[:top_k]
+            eig_sum = eigs.sum().clamp_min(1.0e-30)
+            probs = eigs / eig_sum
+            entropy = -(probs * probs.clamp_min(1.0e-30).log()).sum()
+            lambda_1 = float(eigs[0].item()) if eigs.numel() else 0.0
+            lambda_2 = float(eigs[1].item()) if eigs.numel() > 1 else 0.0
+            for idx in (1, 2, 4, 8, 16):
+                out[f"lambda_{idx}"] = float(eigs[idx - 1].item()) if eigs.numel() >= idx else None
+            out.update(
+                {
+                    "anisotropy": lambda_1 * dim / max(trace, 1.0e-30),
+                    "stable_rank_H": trace / max(lambda_1, 1.0e-30),
+                    "effective_rank_H": float(torch.exp(entropy).item()),
+                    "spectral_gap_H": lambda_1 / max(lambda_2, 1.0e-30),
+                    "condition_proxy_k": lambda_1 / max(float(eigs[-1].item()), 1.0e-30),
+                    "eigen_tokens_used": svd_tokens,
+                    "eigen_count": int(eigs.numel()),
+                }
+            )
+        except Exception as exc:
+            out["eigen_error"] = repr(exc)
+    sample_dim = min(int(config.get("hessian_dim_sample", 512)), dim)
+    sample_tokens = min(int(config.get("hessian_structure_tokens", 512)), tokens)
+    if sample_dim > 1 and sample_tokens > 1:
+        try:
+            dim_idx = torch.linspace(0, dim - 1, steps=sample_dim).round().long()
+            xs = x[:sample_tokens].index_select(1, dim_idx)
+            h = xs.t().matmul(xs) / max(sample_tokens, 1)
+            h = 0.5 * (h + h.t())
+            norm = h.norm().clamp_min(1.0e-30)
+            diag_h = torch.diag(torch.diag(h))
+            out["symmetry_error"] = float((h - h.t()).norm().item() / norm.item())
+            out["offdiag_energy"] = float((h - diag_h).norm().item() / norm.item())
+            for block in (64, 128):
+                out[f"blockdiag_energy_ratio_{block}"] = _blockdiag_energy_ratio(h, block)
+            out["structure_dim_sample"] = sample_dim
+            out["structure_tokens_used"] = sample_tokens
+        except Exception as exc:
+            out["structure_error"] = repr(exc)
+    return out
+
+
+def _blockdiag_energy_ratio(h: Any, block_size: int) -> float:
+    import torch
+
+    pieces = []
+    for start in range(0, int(h.shape[0]), block_size):
+        block = h[start : start + block_size, start : start + block_size]
+        pieces.append(block.square().sum())
+    block_energy = torch.stack(pieces).sum().sqrt()
+    return float(block_energy.item() / max(float(h.norm().item()), 1.0e-30))
+
+
+def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
+    import torch
+
+    sample = _sample_flat(weight.detach().to(dtype=torch.float32), max_values=max_values)
+    abs_sample = sample.abs()
+    mean = sample.mean()
+    std = sample.std(unbiased=False).clamp_min(1.0e-30)
+    centered = sample - mean
+    p50 = torch.quantile(abs_sample, 0.50).clamp_min(1.0e-30)
+    p99 = torch.quantile(abs_sample, 0.99)
+    p999 = torch.quantile(abs_sample, 0.999)
+    median_abs = torch.median(abs_sample).clamp_min(1.0e-30)
+    row_norms = weight.detach().to(dtype=torch.float32).norm(dim=1)
+    row_probs = row_norms / row_norms.sum().clamp_min(1.0e-30)
+    group_scale_mean, group_scale_std = _sample_group_scale_stats(weight.detach().to(dtype=torch.float32))
+    sym_err = _sample_rtn_relative_error(sample, bits=4, symmetric=True)
+    asym_err = _sample_rtn_relative_error(sample, bits=4, symmetric=False)
+    out = {
+        "mean": float(mean.item()),
+        "std": float(std.item()),
+        "kurtosis": float((centered.pow(4).mean() / std.pow(4)).item()),
+        "mean_abs_over_std": float(sample.abs().mean().item() / std.item()),
+        "abs_mean_over_std": float(mean.abs().item() / std.item()),
+        "max_abs_over_median_abs": float(abs_sample.max().item() / median_abs.item()),
+        "p99_abs_over_p50_abs": float(p99.item() / p50.item()),
+        "p999_abs_over_p50_abs": float(p999.item() / p50.item()),
+        "tail_mass_abs_gt_3std": float((abs_sample > 3.0 * std).to(torch.float32).mean().item()),
+        "tail_mass_abs_gt_5std": float((abs_sample > 5.0 * std).to(torch.float32).mean().item()),
+        "row_norm_entropy": float((-(row_probs * row_probs.clamp_min(1.0e-30).log()).sum()).item()),
+        "group_scale_mean": group_scale_mean,
+        "group_scale_std": group_scale_std,
+        "group_scale_cv": group_scale_std / max(group_scale_mean, 1.0e-30),
+        "symmetric_q_error": sym_err,
+        "asymmetric_q_error": asym_err,
+        "sym_asym_error_ratio": sym_err / max(asym_err, 1.0e-30),
+    }
+    thresholds = {
+        "mse": 0.0025,
+        "row": 0.01,
+    }
+    sweep = _sample_rate_distortion(weight.detach().to(dtype=torch.float32), bits=[2, 3, 4, 5, 6, 8])
+    out.update(sweep)
+    out["b_req_mse"] = _required_bits(sweep, "relative_mse_asymmetric_q", thresholds["mse"])
+    out["b_req_asym"] = out["b_req_mse"]
+    out["b_req_row"] = _required_bits(sweep, "p95_row_relative_mse_q", thresholds["row"])
+    return out
+
+
+def _sample_flat(weight: Any, *, max_values: int) -> Any:
+    import torch
+
+    flat = weight.reshape(-1)
+    if int(flat.numel()) <= max_values:
+        return flat
+    idx = torch.linspace(0, flat.numel() - 1, steps=max_values, device=flat.device).round().long()
+    return flat.index_select(0, idx)
+
+
+def _sample_group_scale_stats(weight: Any, *, group_size: int = 32, max_rows: int = 256) -> tuple[float, float]:
+    import torch
+
+    rows = min(int(weight.shape[0]), max_rows)
+    w = weight[:rows]
+    cols = int(w.shape[1])
+    pad = (-cols) % group_size
+    if pad:
+        w = torch.nn.functional.pad(w, (0, pad))
+    grouped = w.reshape(w.shape[0], -1, group_size)
+    scales = grouped.abs().amax(dim=-1).reshape(-1)
+    return float(scales.mean().item()), float(scales.std(unbiased=False).item())
+
+
+def _sample_rtn_relative_error(sample: Any, *, bits: int, symmetric: bool) -> float:
+    import torch
+
+    x = sample.reshape(1, -1)
+    q = _dequantize_groupwise(x, bits=bits, group_size=min(32, int(x.shape[1])), symmetric=symmetric)
+    return float((x - q).square().sum().item() / max(float(x.square().sum().item()), 1.0e-30))
+
+
+def _sample_rate_distortion(weight: Any, *, bits: list[int]) -> dict[str, Any]:
+    import torch
+
+    rows = min(int(weight.shape[0]), 256)
+    cols = min(int(weight.shape[1]), 2048)
+    w = weight[:rows, :cols]
+    signal = w.square().sum().clamp_min(1.0e-30)
+    out: dict[str, Any] = {}
+    for bit in bits:
+        q_sym = _dequantize_groupwise(w, bits=bit, group_size=min(32, cols), symmetric=True)
+        q_asym = _dequantize_groupwise(w, bits=bit, group_size=min(32, cols), symmetric=False)
+        row_signal = w.square().sum(dim=1).clamp_min(1.0e-30)
+        row_err = (w - q_asym).square().sum(dim=1) / row_signal
+        out[f"relative_mse_symmetric_q{bit}"] = float((w - q_sym).square().sum().item() / signal.item())
+        out[f"relative_mse_asymmetric_q{bit}"] = float((w - q_asym).square().sum().item() / signal.item())
+        out[f"p95_row_relative_mse_q{bit}"] = float(torch.quantile(row_err, 0.95).item())
+        out[f"max_row_relative_mse_q{bit}"] = float(row_err.max().item())
+    return out
+
+
+def _required_bits(sweep: dict[str, Any], prefix: str, threshold: float) -> int | None:
+    for bit in (2, 3, 4, 5, 6, 8):
+        value = sweep.get(f"{prefix}{bit}")
+        if value is not None and float(value) <= threshold:
+            return bit
+    return None
+
+
+def _load_assignment_maps(*, model: Any, config: dict[str, Any]) -> tuple[dict[str, dict[str, int | None]], dict[str, Any]]:
+    maps: dict[str, dict[str, int | None]] = {}
+    meta: dict[str, Any] = {}
+    for source in config.get("assignment_sources") or []:
+        label = _safe_label(str(source["name"]))
+        kind = str(source.get("kind") or "weight_schedule")
+        if kind == "weight_schedule":
+            assignment, source_meta = _assignment_from_weight_schedule(model=model, source=source)
+        elif kind == "gguf_metadata":
+            assignment, source_meta = _assignment_from_gguf_metadata(source=source)
+        else:
+            raise ValueError(f"Unsupported assignment source kind: {kind!r}")
+        maps[label] = assignment
+        meta[label] = source_meta
+    return maps, meta
+
+
+def _assignment_from_weight_schedule(*, model: Any, source: dict[str, Any]) -> tuple[dict[str, int | None], dict[str, Any]]:
+    import yaml
+    from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
+
+    config_path = Path(str(source["config_path"]))
+    with config_path.open("r", encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle)
+    quantize_use = str(source["quantize_use"])
+    qcfg = dict(raw["quantize"][quantize_use])
+    selected = _select_weight_modules(model=model, config=qcfg)
+    base_config = {
+        "weights_scheme": dict(qcfg["weights"]),
+        "weights_granularity": dict(qcfg["weights"].get("granularity") or {}),
+    }
+    groups, schedule_meta = build_weight_scheduled_module_groups(
+        model=model,
+        config=qcfg,
+        except_layers=[],
+        base_config=base_config,
+        named_modules=selected,
+    )
+    assignment = {name: None for name, _module in selected}
+    for group in groups:
+        bit = int(group["schedule"]["weights"]["n_bit"])
+        for module_name in group["schedule"]["module_names"]:
+            assignment[module_name] = bit
+    return assignment, {
+        "kind": "weight_schedule",
+        "config_path": str(config_path),
+        "quantize_use": quantize_use,
+        "schedule_meta": schedule_meta,
+    }
+
+
+def _assignment_from_gguf_metadata(*, source: dict[str, Any]) -> tuple[dict[str, int | None], dict[str, Any]]:
+    metadata_path = Path(str(source["metadata_path"]))
+    if not metadata_path.exists():
+        return {}, {
+            "kind": "gguf_metadata",
+            "metadata_path": str(metadata_path),
+            "missing": True,
+        }
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assignment: dict[str, int | None] = {}
+    for item in payload.get("converted") or []:
+        hf_name = item.get("hf_name")
+        if not isinstance(hf_name, str) or not hf_name.endswith(".weight"):
+            continue
+        module_name = hf_name[: -len(".weight")]
+        assignment[module_name] = _bits_from_gguf_type(str(item.get("gguf_tensor_type") or ""))
+    return assignment, {
+        "kind": "gguf_metadata",
+        "metadata_path": str(metadata_path),
+        "converted_count": len(payload.get("converted") or []),
+    }
+
+
+def _select_weight_modules(*, model: Any, config: dict[str, Any]) -> list[tuple[str, Any]]:
+    include = resolve_included_module_names(config)
+    exclude = resolve_excluded_module_names(config, exclude_lm_head_default=True)
+    extra_patterns = {str(pattern) for pattern in (config.get("extra_weight_module_patterns") or [])}
+    selected = []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        if not is_included_module_name(name, include):
+            continue
+        if is_excluded_module_name(name, exclude):
+            continue
+        weight = getattr(module, "weight", None)
+        data = getattr(weight, "data", weight)
+        if data is None or not hasattr(data, "ndim") or int(data.ndim) != 2:
+            continue
+        is_linear = module.__class__.__name__ == "Linear"
+        is_extra = any(fnmatch.fnmatchcase(name.lower(), pattern.lower()) for pattern in extra_patterns)
+        if is_linear or is_extra:
+            selected.append((name, module))
+    return selected
+
+
+def _bits_from_gguf_type(tensor_type: str) -> int | None:
+    text = tensor_type.upper()
+    if "Q8" in text:
+        return 8
+    if "Q6" in text:
+        return 6
+    if "Q5" in text:
+        return 5
+    if "Q4" in text or "IQ4" in text:
+        return 4
+    if "Q3" in text or "IQ3" in text:
+        return 3
+    if "Q2" in text or "IQ2" in text:
+        return 2
+    return None
+
+
+def _build_top_offenders(*, tensor_rows: list[dict[str, Any]], hessian_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "top_hessian_rel_error_q4": _top_rows(tensor_rows, "hessian_rel_error_q4", descending=True),
+        "top_full_diag_gap_q4": _top_rows(tensor_rows, "full_diag_H_error_gap_q4", descending=True),
+        "top_byte_efficiency_q4_to_q5": _top_rows(tensor_rows, "byte_efficiency_q4_to_q5", descending=True),
+        "top_byte_efficiency_q5_to_q6": _top_rows(tensor_rows, "byte_efficiency_q5_to_q6", descending=True),
+        "top_hessian_anisotropy": _top_rows(hessian_rows, "anisotropy", descending=True, name_key="input_site_name"),
+        "ple_rows": [
+            row for row in tensor_rows
+            if str(row.get("module_family")) == "PLE"
+        ][:200],
+    }
+
+
+def _top_rows(
+    rows: list[dict[str, Any]],
+    key: str,
+    *,
+    descending: bool,
+    name_key: str = "module_name",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    usable = [row for row in rows if isinstance(row.get(key), (int, float)) and math.isfinite(float(row[key]))]
+    usable.sort(key=lambda row: float(row[key]), reverse=descending)
+    return [
+        {
+            "name": row.get(name_key),
+            "data_source": row.get("data_source"),
+            "layer_index": row.get("layer_index"),
+            "module_family": row.get("module_family") or row.get("site_family"),
+            key: row.get(key),
+        }
+        for row in usable[:limit]
+    ]
+
+
+def _write_top_offenders_markdown(path: Path, top: dict[str, Any]) -> None:
+    lines = ["# Gemma 4 Internal Diagnostics Top Offenders", ""]
+    for section, rows in top.items():
+        if not isinstance(rows, list):
+            continue
+        lines.extend([f"## {section}", "", "| name | source | layer | family | value |", "|---|---|---:|---|---:|"])
+        metric_key = None
+        for row in rows:
+            metric_key = next(
+                (key for key in row if key not in {"name", "data_source", "layer_index", "module_family"}),
+                metric_key,
+            )
+            value = row.get(metric_key) if metric_key else None
+            lines.append(
+                f"| `{row.get('name')}` | {row.get('data_source')} | {row.get('layer_index')} | "
+                f"{row.get('module_family')} | {_format_float(value)} |"
+            )
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _module_family(name: str) -> str:
+    if "per_layer" in name or "layer_embed" in name or "embed_tokens_per_layer" in name:
+        return "PLE"
+    if ".self_attn." in name:
+        return "attention"
+    if ".mlp." in name:
+        return "FFN"
+    if "embed_tokens" in name:
+        return "embeddings"
+    if name == "lm_head" or name.endswith(".lm_head"):
+        return "lm_head"
+    return "other"
+
+
+def _module_short_name(name: str) -> str:
+    for suffix in _SITE_BY_SUFFIX:
+        if name.endswith(suffix):
+            return suffix.rsplit(".", 1)[-1]
+    return name.rsplit(".", 1)[-1]
+
+
+def _layer_index(name: str) -> int | None:
+    match = _LAYER_RE.search(name)
+    return int(match.group(1)) if match else None
+
+
+def _attention_type(*, model: Any, module_name: str) -> str | None:
+    layer_index = _layer_index(module_name)
+    if layer_index is None:
+        return None
+    return _attention_type_by_layer(model=model, layer_index=layer_index)
+
+
+def _attention_type_by_layer(*, model: Any, layer_index: int) -> str | None:
+    config = getattr(getattr(model, "model", None), "language_model", None)
+    config = getattr(config, "config", None) or getattr(model, "config", None)
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is None or layer_index >= len(layer_types):
+        return None
+    layer_type = str(layer_types[layer_index])
+    if "sliding" in layer_type or "local" in layer_type:
+        return "local"
+    if "full" in layer_type or "global" in layer_type:
+        return "global"
+    return layer_type
+
+
+def _safe_label(value: str) -> str:
+    return re.sub(r"[^0-9A-Za-z_]+", "_", value).strip("_").lower()
+
+
+def _format_float(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"{float(value):.6g}"
+    return ""
+
+
+def _json_sanitize(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_sanitize(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_sanitize(item) for item in value]
+    if isinstance(value, tuple):
+        return [_json_sanitize(item) for item in value]
+    if isinstance(value, (str, bool)) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        import torch
+
+        if isinstance(value, torch.Tensor):
+            if value.numel() == 1:
+                return _json_sanitize(float(value.item()))
+            return [_json_sanitize(item) for item in value.detach().cpu().tolist()]
+    except Exception:
+        pass
+    return value
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.write_text(json.dumps(_json_sanitize(payload), indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(_json_sanitize(row), sort_keys=True) + "\n")
+
