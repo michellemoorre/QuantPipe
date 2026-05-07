@@ -243,11 +243,12 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
         bit_text = f"W{int(config['weights']['n_bit'])}"
     gptq_cfg = config.get("gptq") or {}
     group_text = "sequential" if bool(gptq_cfg.get("sequential_groups", True)) else "single-pass"
+    act_order_text = " + act-order" if _resolve_act_order(gptq_cfg) else ""
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
     rtn_text = "" if rtn_backend == "native" else f" + {rtn_backend}-rtn"
     qep_cfg = _resolve_qep_config(gptq_cfg)
     qep_text = "" if not qep_cfg.enabled else f" + qep(alpha={qep_cfg.alpha:g})"
-    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{qep_text}{rtn_text}"
+    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{act_order_text}{qep_text}{rtn_text}"
 
 
 def run_gptq_quantization(
@@ -320,6 +321,7 @@ def run_gptq_quantization(
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
+    act_order = _resolve_act_order(gptq_cfg)
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
     qep_cfg = _resolve_qep_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
@@ -429,6 +431,7 @@ def run_gptq_quantization(
                             blocksize=blocksize,
                             percdamp=percdamp,
                             mse=mse,
+                            act_order=act_order,
                             qep_cfg=qep_cfg,
                             rtn_backend=rtn_backend,
                             k_cfg=k_cfg,
@@ -485,6 +488,7 @@ def run_gptq_quantization(
             "rtn_row_chunk_size": rtn_row_chunk_size,
             "rtn_backend": rtn_backend,
             "sequential_groups": sequential_groups,
+            "act_order": act_order,
             "qep": {
                 "enabled": qep_cfg.enabled,
                 "alpha": qep_cfg.alpha,
@@ -521,6 +525,7 @@ def quantize_weight_gptq(
     blocksize: int,
     percdamp: float,
     mse: bool,
+    act_order: bool = False,
     qep_cfg: _QEPConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
@@ -536,6 +541,8 @@ def quantize_weight_gptq(
             "symmetric": symmetric,
             "block_size": block_size,
             "damp": 0.0,
+            "act_order": bool(act_order),
+            "act_order_columns": 0,
             "rtn_backend": "native",
             "qep": {
                 "enabled": False,
@@ -587,6 +594,21 @@ def quantize_weight_gptq(
         )
         del delta_qep
 
+    act_order_columns = int(W.shape[1]) if act_order else 0
+    inverse_perm: torch.Tensor | None = None
+    if act_order:
+        order_diag = live_diag.to(device=W.device, dtype=torch.float32).clone()
+        if torch.any(dead):
+            order_diag[dead.to(device=W.device)] = -float("inf")
+        perm = torch.argsort(order_diag, descending=True)
+        natural = torch.arange(perm.numel(), device=perm.device)
+        if not torch.equal(perm, natural):
+            W = W[:, perm].contiguous()
+            H = H[perm][:, perm].contiguous()
+            inverse_perm = torch.empty_like(perm)
+            inverse_perm[perm] = natural
+            act_order_columns = int(perm.numel())
+
     Hinv = _inverse_hessian_cholesky(H, damp)
 
     quantizer = _make_quantizer(
@@ -602,6 +624,8 @@ def quantize_weight_gptq(
         hessian_inverse_chol=Hinv,
         blocksize=blocksize,
     )
+    if inverse_perm is not None:
+        quantized = quantized[:, inverse_perm].contiguous()
     resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
     if resolved_rtn_backend == "llama_k":
         quantized = _llama_k_rtn_quantize_weight(
@@ -617,6 +641,8 @@ def quantize_weight_gptq(
         "block_size": block_size,
         "damp": damp,
         "dead_columns": int(dead.sum().item()),
+        "act_order": bool(act_order),
+        "act_order_columns": act_order_columns,
         "rtn_backend": resolved_rtn_backend,
         "qep": qep_info,
     }
@@ -683,6 +709,13 @@ def _resolve_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
     if backend in {"llama_k", "llama-k", "k"}:
         return "llama_k"
     raise ValueError(f"Unsupported gptq.rtn_backend: {backend!r}")
+
+
+def _resolve_act_order(gptq_cfg: dict[str, Any]) -> bool:
+    value = gptq_cfg.get("act_order", gptq_cfg.get("actorder", gptq_cfg.get("desc_act", False)))
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
 
 
 def _resolve_qep_config(gptq_cfg: dict[str, Any]) -> _QEPConfig:
