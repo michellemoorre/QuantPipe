@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import gc
 from dataclasses import dataclass
 from typing import Any
@@ -38,7 +39,18 @@ SEQUENTIAL_LAYER_GROUPS = [
 @dataclass
 class _HessianStats:
     hessian: torch.Tensor | None = None
+    qep_cross: torch.Tensor | None = None
     samples: int = 0
+
+
+@dataclass(frozen=True)
+class _QEPConfig:
+    alpha: float = 0.0
+    reference: str = "layer_fp"
+
+    @property
+    def enabled(self) -> bool:
+        return self.alpha != 0.0
 
 
 @dataclass(frozen=True)
@@ -233,7 +245,9 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
     group_text = "sequential" if bool(gptq_cfg.get("sequential_groups", True)) else "single-pass"
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
     rtn_text = "" if rtn_backend == "native" else f" + {rtn_backend}-rtn"
-    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{rtn_text}"
+    qep_cfg = _resolve_qep_config(gptq_cfg)
+    qep_text = "" if not qep_cfg.enabled else f" + qep(alpha={qep_cfg.alpha:g})"
+    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{qep_text}{rtn_text}"
 
 
 def run_gptq_quantization(
@@ -307,6 +321,7 @@ def run_gptq_quantization(
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
+    qep_cfg = _resolve_qep_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
     records: list[dict[str, Any]] = []
@@ -364,6 +379,7 @@ def run_gptq_quantization(
 
     initial_capture_count = len(layer_samples)
     hessian_forward_count = 0
+    qep_reference_forward_count = 0
     propagation_forward_count = 0
     for layer_index, _layer in enumerate(log.progress(layers, "gptq layers")):
         layer_prefix = f"{layers_prefix}.{layer_index}"
@@ -373,54 +389,66 @@ def run_gptq_quantization(
             if name.startswith(layer_prefix + ".")
         }
         if layer_linears:
-            for group_name, group_names in _ordered_layer_groups(
-                layer_prefix=layer_prefix,
-                module_names=layer_linears.keys(),
-                sequential_groups=sequential_groups,
-            ):
-                collectors = _collect_layer_hessians(
-                    layer=_layer,
-                    decoder_parent=decoder_parent,
-                    layer_index=layer_index,
-                    modules={name: layer_linears[name] for name in group_names},
-                    device=device,
-                    samples=layer_samples,
-                    hessian_device=hessian_device,
-                    progress_label=f"gptq calibration L{layer_index} {group_name}",
-                )
-                hessian_forward_count += len(layer_samples)
-                for name in group_names:
-                    module = layer_linears[name]
-                    stats = collectors.get(name)
-                    if stats is None or stats.hessian is None or stats.samples <= 0:
-                        skipped.append({"name": name, "reason": "missing_hessian"})
-                        continue
-                    weight = module.weight
-                    qweight, quant_info = quantize_weight_gptq(
-                        weight,
-                        hessian=stats.hessian,
-                        samples=stats.samples,
-                        module_config=config_by_name[name],
-                        blocksize=blocksize,
-                        percdamp=percdamp,
-                        mse=mse,
-                        rtn_backend=rtn_backend,
-                        k_cfg=k_cfg,
+            reference_layer = _make_qep_reference_layer(_layer, qep_cfg=qep_cfg, device=device)
+            try:
+                for group_name, group_names in _ordered_layer_groups(
+                    layer_prefix=layer_prefix,
+                    module_names=layer_linears.keys(),
+                    sequential_groups=sequential_groups,
+                ):
+                    collectors = _collect_layer_hessians(
+                        layer=_layer,
+                        reference_layer=reference_layer,
+                        layer_prefix=layer_prefix,
+                        decoder_parent=decoder_parent,
+                        layer_index=layer_index,
+                        modules={name: layer_linears[name] for name in group_names},
+                        device=device,
+                        samples=layer_samples,
+                        hessian_device=hessian_device,
+                        progress_label=f"gptq calibration L{layer_index} {group_name}",
                     )
-                    with torch.no_grad():
-                        weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
-                    total_params += int(weight.numel())
-                    records.append(
-                        {
-                            "name": name,
-                            "shape": list(weight.shape),
-                            "method": "gptq",
-                            "group": group_name,
-                            "samples": stats.samples,
-                            **quant_info,
-                        }
-                    )
-                _cleanup_memory()
+                    hessian_forward_count += len(layer_samples)
+                    if reference_layer is not None:
+                        qep_reference_forward_count += len(layer_samples)
+                    for name in group_names:
+                        module = layer_linears[name]
+                        stats = collectors.get(name)
+                        if stats is None or stats.hessian is None or stats.samples <= 0:
+                            skipped.append({"name": name, "reason": "missing_hessian"})
+                            continue
+                        if qep_cfg.enabled and stats.qep_cross is None:
+                            raise RuntimeError(f"QEP enabled but missing reference inputs for {name}.")
+                        weight = module.weight
+                        qweight, quant_info = quantize_weight_gptq(
+                            weight,
+                            hessian=stats.hessian,
+                            qep_cross=stats.qep_cross,
+                            samples=stats.samples,
+                            module_config=config_by_name[name],
+                            blocksize=blocksize,
+                            percdamp=percdamp,
+                            mse=mse,
+                            qep_cfg=qep_cfg,
+                            rtn_backend=rtn_backend,
+                            k_cfg=k_cfg,
+                        )
+                        with torch.no_grad():
+                            weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
+                        total_params += int(weight.numel())
+                        records.append(
+                            {
+                                "name": name,
+                                "shape": list(weight.shape),
+                                "method": "gptq",
+                                "group": group_name,
+                                "samples": stats.samples,
+                                **quant_info,
+                            }
+                        )
+                    _cleanup_memory()
+            finally:
+                del reference_layer
         layer_samples = _propagate_layer_samples(
             layer=_layer,
             decoder_parent=decoder_parent,
@@ -457,6 +485,12 @@ def run_gptq_quantization(
             "rtn_row_chunk_size": rtn_row_chunk_size,
             "rtn_backend": rtn_backend,
             "sequential_groups": sequential_groups,
+            "qep": {
+                "enabled": qep_cfg.enabled,
+                "alpha": qep_cfg.alpha,
+                "reference": qep_cfg.reference,
+                "reference_layer_forwards": qep_reference_forward_count,
+            },
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
@@ -481,14 +515,17 @@ def quantize_weight_gptq(
     weight: torch.Tensor,
     *,
     hessian: torch.Tensor,
+    qep_cross: torch.Tensor | None = None,
     samples: int,
     module_config: dict[str, Any],
     blocksize: int,
     percdamp: float,
     mse: bool,
+    qep_cfg: _QEPConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
+    qep_cfg = qep_cfg or _QEPConfig()
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
     symmetric = bool(weights_scheme.get("symmetric", True))
@@ -500,6 +537,11 @@ def quantize_weight_gptq(
             "block_size": block_size,
             "damp": 0.0,
             "rtn_backend": "native",
+            "qep": {
+                "enabled": False,
+                "alpha": qep_cfg.alpha,
+                "reference": qep_cfg.reference,
+            },
         }
 
     W = weight.detach().to(torch.float32).clone()
@@ -517,6 +559,34 @@ def quantize_weight_gptq(
         W[:, dead] = 0.0
     live_diag = torch.diag(H)
     damp = float(percdamp) * float(live_diag.mean().item())
+
+    qep_info: dict[str, Any] = {
+        "enabled": qep_cfg.enabled,
+        "alpha": qep_cfg.alpha,
+        "reference": qep_cfg.reference,
+    }
+    if qep_cfg.enabled:
+        if qep_cross is None:
+            raise RuntimeError("QEP enabled but qep_cross stats are missing.")
+        delta_qep = _compute_qep_delta(
+            W,
+            hessian=H,
+            qep_cross=qep_cross,
+            samples=samples,
+            damp=damp,
+            alpha=qep_cfg.alpha,
+        )
+        W.add_(delta_qep)
+        qep_norm = float(delta_qep.norm().item())
+        weight_norm = float(W.norm().item())
+        qep_info.update(
+            {
+                "delta_norm": qep_norm,
+                "relative_delta_norm": qep_norm / max(weight_norm, 1.0e-12),
+            }
+        )
+        del delta_qep
+
     Hinv = _inverse_hessian_cholesky(H, damp)
 
     quantizer = _make_quantizer(
@@ -548,6 +618,7 @@ def quantize_weight_gptq(
         "damp": damp,
         "dead_columns": int(dead.sum().item()),
         "rtn_backend": resolved_rtn_backend,
+        "qep": qep_info,
     }
 
 
@@ -612,6 +683,15 @@ def _resolve_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
     if backend in {"llama_k", "llama-k", "k"}:
         return "llama_k"
     raise ValueError(f"Unsupported gptq.rtn_backend: {backend!r}")
+
+
+def _resolve_qep_config(gptq_cfg: dict[str, Any]) -> _QEPConfig:
+    qep_cfg = dict(gptq_cfg.get("qep") or {})
+    alpha = float(qep_cfg.get("alpha", 0.0))
+    reference = str(qep_cfg.get("reference") or "layer_fp").lower()
+    if reference not in {"layer_fp"}:
+        raise ValueError(f"Unsupported gptq.qep.reference: {reference!r}")
+    return _QEPConfig(alpha=alpha, reference=reference)
 
 
 def _resolve_k_quant_config(config: dict[str, Any], *, default_row_chunk_size: int) -> dict[str, Any]:
@@ -728,6 +808,27 @@ def _gptq_quantize_with_params(
     return Q
 
 
+def _compute_qep_delta(
+    W: torch.Tensor,
+    *,
+    hessian: torch.Tensor,
+    qep_cross: torch.Tensor,
+    samples: int,
+    damp: float,
+    alpha: float,
+) -> torch.Tensor:
+    drift_cross = (qep_cross.to(device=W.device, dtype=torch.float32) / max(samples, 1)).clone()
+    if drift_cross.shape != hessian.shape:
+        raise ValueError(
+            "QEP cross-stat shape mismatch: "
+            f"got {tuple(drift_cross.shape)}, expected {tuple(hessian.shape)}."
+        )
+    qep_term = -W.float().matmul(drift_cross)
+    chol = _cholesky_with_damp(hessian, damp)
+    solved_t = torch.cholesky_solve(qep_term.t(), chol)
+    return (-float(alpha) * solved_t.t()).to(W.dtype)
+
+
 def _quantize_column_with_params(
     quantizer: _WeightQuantizer,
     w: torch.Tensor,
@@ -746,6 +847,12 @@ def _quantize_column_with_params(
 
 
 def _inverse_hessian_cholesky(H: torch.Tensor, damp: float) -> torch.Tensor:
+    chol = _cholesky_with_damp(H, damp)
+    inv = torch.cholesky_inverse(chol)
+    return torch.linalg.cholesky(inv, upper=True)
+
+
+def _cholesky_with_damp(H: torch.Tensor, damp: float) -> torch.Tensor:
     diag = torch.arange(H.shape[0], device=H.device)
     base = H.clone()
     last_error: Exception | None = None
@@ -753,9 +860,7 @@ def _inverse_hessian_cholesky(H: torch.Tensor, damp: float) -> torch.Tensor:
         trial = base.clone()
         trial[diag, diag] += float(damp) * multiplier
         try:
-            chol = torch.linalg.cholesky(trial)
-            inv = torch.cholesky_inverse(chol)
-            return torch.linalg.cholesky(inv, upper=True)
+            return torch.linalg.cholesky(trial)
         except RuntimeError as exc:
             last_error = exc
     raise RuntimeError("GPTQ Hessian Cholesky failed after damp escalation.") from last_error
@@ -860,9 +965,26 @@ def _capture_decoder_inputs(
     return samples
 
 
+def _make_qep_reference_layer(
+    layer: torch.nn.Module,
+    *,
+    qep_cfg: _QEPConfig,
+    device: str,
+) -> torch.nn.Module | None:
+    if not qep_cfg.enabled:
+        return None
+    reference_layer = copy.deepcopy(layer).to(device)
+    reference_layer.eval()
+    for param in reference_layer.parameters():
+        param.requires_grad_(False)
+    return reference_layer
+
+
 def _collect_layer_hessians(
     *,
     layer: torch.nn.Module,
+    reference_layer: torch.nn.Module | None,
+    layer_prefix: str,
     decoder_parent: torch.nn.Module,
     layer_index: int,
     modules: dict[str, torch.nn.Linear],
@@ -873,33 +995,32 @@ def _collect_layer_hessians(
 ) -> dict[str, _HessianStats]:
     stats = {name: _HessianStats() for name in modules}
     handles = []
+    current_inputs: dict[str, torch.Tensor] = {}
+    reference_inputs: dict[str, torch.Tensor] = {}
 
-    def _make_hook(module_name: str):
+    def _make_capture_hook(store: dict[str, torch.Tensor], module_name: str):
         def _hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
-            if not inputs:
-                return
-            x = inputs[0]
-            if not isinstance(x, torch.Tensor) or x.numel() == 0:
-                return
-            if not torch.is_floating_point(x):
-                return
-            flat = x.detach().reshape(-1, x.shape[-1])
-            target_device = flat.device if hessian_device == "module" else torch.device(hessian_device)
-            flat = flat.to(device=target_device, dtype=torch.float32)
-            entry = stats[module_name]
-            if entry.hessian is None:
-                entry.hessian = torch.zeros(
-                    (flat.shape[-1], flat.shape[-1]),
-                    device=flat.device,
-                    dtype=torch.float32,
-                )
-            entry.hessian.addmm_(flat.t(), flat)
-            entry.samples += int(flat.shape[0])
+            flat = _flatten_module_input(inputs)
+            if flat is not None:
+                store[module_name] = flat
 
         return _hook
 
     for name, module in modules.items():
-        handles.append(module.register_forward_pre_hook(_make_hook(name)))
+        handles.append(module.register_forward_pre_hook(_make_capture_hook(current_inputs, name)))
+    if reference_layer is not None:
+        for name in modules:
+            suffix = name.removeprefix(layer_prefix + ".")
+            if suffix == name:
+                raise RuntimeError(f"Could not map GPTQ module to reference layer: {name}")
+            reference_module = get_named_module(reference_layer, suffix)
+            if not isinstance(reference_module, torch.nn.Linear):
+                raise RuntimeError(f"QEP reference module is not Linear: {name} -> {suffix}")
+            handles.append(
+                reference_module.register_forward_pre_hook(
+                    _make_capture_hook(reference_inputs, name)
+                )
+            )
 
     try:
         with torch.no_grad():
@@ -908,6 +1029,8 @@ def _collect_layer_hessians(
                 progress_label,
                 total=len(samples),
             ):
+                current_inputs.clear()
+                reference_inputs.clear()
                 output = _forward_layer_sample(
                     layer,
                     sample,
@@ -916,10 +1039,72 @@ def _collect_layer_hessians(
                     device=device,
                 )
                 del output
+                if reference_layer is not None:
+                    reference_output = _forward_layer_sample(
+                        reference_layer,
+                        sample,
+                        decoder_parent=decoder_parent,
+                        layer_index=layer_index,
+                        device=device,
+                    )
+                    del reference_output
+                for name in modules:
+                    flat = current_inputs.get(name)
+                    if flat is None:
+                        continue
+                    target_flat = reference_inputs.get(name)
+                    if reference_layer is not None and target_flat is None:
+                        raise RuntimeError(f"QEP reference input was not captured for {name}.")
+                    _accumulate_second_order_stats(
+                        stats[name],
+                        flat,
+                        target_flat=target_flat,
+                        hessian_device=hessian_device,
+                    )
     finally:
         for handle in handles:
             handle.remove()
     return stats
+
+
+def _flatten_module_input(inputs: tuple[Any, ...]) -> torch.Tensor | None:
+    if not inputs:
+        return None
+    x = inputs[0]
+    if not isinstance(x, torch.Tensor) or x.numel() == 0:
+        return None
+    if not torch.is_floating_point(x):
+        return None
+    return x.detach().reshape(-1, x.shape[-1])
+
+
+def _accumulate_second_order_stats(
+    entry: _HessianStats,
+    flat: torch.Tensor,
+    *,
+    target_flat: torch.Tensor | None,
+    hessian_device: str,
+) -> None:
+    target_device = flat.device if hessian_device == "module" else torch.device(hessian_device)
+    flat = flat.to(device=target_device, dtype=torch.float32)
+    if entry.hessian is None:
+        entry.hessian = torch.zeros(
+            (flat.shape[-1], flat.shape[-1]),
+            device=flat.device,
+            dtype=torch.float32,
+        )
+    entry.hessian.addmm_(flat.t(), flat)
+    if target_flat is not None:
+        target_flat = target_flat.to(device=target_device, dtype=torch.float32)
+        if target_flat.shape != flat.shape:
+            raise ValueError(
+                "QEP target/current activation shape mismatch: "
+                f"target={tuple(target_flat.shape)} current={tuple(flat.shape)}."
+            )
+        if entry.qep_cross is None:
+            entry.qep_cross = torch.zeros_like(entry.hessian)
+        entry.qep_cross.addmm_((target_flat - flat).t(), flat)
+    entry.samples += int(flat.shape[0])
 
 
 def _propagate_layer_samples(
