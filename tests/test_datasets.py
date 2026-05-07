@@ -72,6 +72,40 @@ def test_load_joined_text_encoding_returns_joined_snapshot(monkeypatch) -> None:
     assert snapshot["total_token_count"] == 8
 
 
+def test_load_token_batches_passes_text_data_files(monkeypatch) -> None:
+    seen = {}
+
+    def fake_load_dataset(name, subset, split, **kwargs):
+        seen.update({"name": name, "subset": subset, "split": split, **kwargs})
+        return {"text": ["alpha", "beta", "gamma"]}
+
+    datasets = types.ModuleType("datasets")
+    datasets.load_dataset = fake_load_dataset
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+
+    batches, snapshot = load_token_batches(
+        data_cfg={
+            "dataset": "text",
+            "split": "train",
+            "data_files": ["https://example.invalid/calibration.txt"],
+            "n_samples": 1,
+            "seq_len": 4,
+            "sample_mode": "joined_chunks",
+        },
+        tokenizer=FakeTokenizer(),
+        seed=0,
+    )
+
+    assert len(batches) == 1
+    assert seen == {
+        "name": "text",
+        "subset": None,
+        "split": "train",
+        "data_files": ["https://example.invalid/calibration.txt"],
+    }
+    assert snapshot["data_files"] == ["https://example.invalid/calibration.txt"]
+
+
 def test_resolve_mlx_lm_calibration_v5_alias() -> None:
     assert resolve_dataset_name("mlx_lm_calibration_v5") == (
         "mlx-community/mlx_lm_calibration_v5",
