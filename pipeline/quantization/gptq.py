@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 import pipeline.logging as log
+from pipeline.quantization.llama_k import quantize_weight_llama_k
 from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.qlip import (
     is_weights_only_config,
@@ -230,7 +231,9 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
         bit_text = f"W{int(config['weights']['n_bit'])}"
     gptq_cfg = config.get("gptq") or {}
     group_text = "sequential" if bool(gptq_cfg.get("sequential_groups", True)) else "single-pass"
-    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}"
+    rtn_backend = _resolve_rtn_backend(gptq_cfg)
+    rtn_text = "" if rtn_backend == "native" else f" + {rtn_backend}-rtn"
+    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{rtn_text}"
 
 
 def run_gptq_quantization(
@@ -303,6 +306,8 @@ def run_gptq_quantization(
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
+    rtn_backend = _resolve_rtn_backend(gptq_cfg)
+    k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
     records: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -331,6 +336,8 @@ def run_gptq_quantization(
             module_config=config_by_name[name],
             mse=mse,
             row_chunk_size=rtn_row_chunk_size,
+            rtn_backend=rtn_backend,
+            k_cfg=k_cfg,
         )
         total_params += int(weight.numel())
         records.append(
@@ -397,6 +404,8 @@ def run_gptq_quantization(
                         blocksize=blocksize,
                         percdamp=percdamp,
                         mse=mse,
+                        rtn_backend=rtn_backend,
+                        k_cfg=k_cfg,
                     )
                     with torch.no_grad():
                         weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
@@ -446,6 +455,7 @@ def run_gptq_quantization(
             "hessian_device": hessian_device,
             "cache_device": cache_device,
             "rtn_row_chunk_size": rtn_row_chunk_size,
+            "rtn_backend": rtn_backend,
             "sequential_groups": sequential_groups,
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
@@ -462,6 +472,8 @@ def run_gptq_quantization(
         meta["weight_schedule"] = schedule_meta
     if selection_guard["protected_module_patterns"]:
         meta["selection_guard"] = selection_guard
+    if rtn_backend == "llama_k":
+        meta["gptq"]["llama_k_rtn"] = _llama_k_rtn_meta(k_cfg)
     return model, meta
 
 
@@ -474,6 +486,8 @@ def quantize_weight_gptq(
     blocksize: int,
     percdamp: float,
     mse: bool,
+    rtn_backend: str = "native",
+    k_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
@@ -485,6 +499,7 @@ def quantize_weight_gptq(
             "symmetric": symmetric,
             "block_size": block_size,
             "damp": 0.0,
+            "rtn_backend": "native",
         }
 
     W = weight.detach().to(torch.float32).clone()
@@ -517,12 +532,22 @@ def quantize_weight_gptq(
         hessian_inverse_chol=Hinv,
         blocksize=blocksize,
     )
+    resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
+    if resolved_rtn_backend == "llama_k":
+        quantized = _llama_k_rtn_quantize_weight(
+            quantized,
+            n_bit=n_bit,
+            symmetric=symmetric,
+            block_size=block_size,
+            k_cfg=k_cfg or {},
+        )
     return quantized.to(dtype=weight.dtype), {
         "n_bit": n_bit,
         "symmetric": symmetric,
         "block_size": block_size,
         "damp": damp,
         "dead_columns": int(dead.sum().item()),
+        "rtn_backend": resolved_rtn_backend,
     }
 
 
@@ -532,6 +557,8 @@ def _rtn_quantize_weight_inplace(
     module_config: dict[str, Any],
     mse: bool,
     row_chunk_size: int,
+    rtn_backend: str = "native",
+    k_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
@@ -540,27 +567,100 @@ def _rtn_quantize_weight_inplace(
     resolved_row_chunk_size = max(1, int(row_chunk_size))
     if n_bit < 16:
         with torch.no_grad():
-            for row_start in range(0, int(weight.shape[0]), resolved_row_chunk_size):
-                row_end = min(int(weight.shape[0]), row_start + resolved_row_chunk_size)
-                chunk = weight[row_start:row_end].detach().to(torch.float32)
-                quantizer = _make_quantizer(
-                    weight=chunk,
+            resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
+            if resolved_rtn_backend == "llama_k":
+                quantized = _llama_k_rtn_quantize_weight(
+                    weight.detach(),
                     n_bit=n_bit,
                     symmetric=symmetric,
                     block_size=block_size,
-                    mse=mse,
+                    k_cfg=k_cfg or {},
                 )
-                quantized = quantizer.fake_quantize(chunk)
-                weight[row_start:row_end].copy_(
-                    quantized.to(device=weight.device, dtype=weight.dtype)
-                )
-                del chunk, quantized, quantizer
+                weight.copy_(quantized.to(device=weight.device, dtype=weight.dtype))
+                del quantized
+            else:
+                for row_start in range(0, int(weight.shape[0]), resolved_row_chunk_size):
+                    row_end = min(int(weight.shape[0]), row_start + resolved_row_chunk_size)
+                    chunk = weight[row_start:row_end].detach().to(torch.float32)
+                    quantizer = _make_quantizer(
+                        weight=chunk,
+                        n_bit=n_bit,
+                        symmetric=symmetric,
+                        block_size=block_size,
+                        mse=mse,
+                    )
+                    quantized = quantizer.fake_quantize(chunk)
+                    weight[row_start:row_end].copy_(
+                        quantized.to(device=weight.device, dtype=weight.dtype)
+                    )
+                    del chunk, quantized, quantizer
+    else:
+        resolved_rtn_backend = "native"
     return {
         "n_bit": n_bit,
         "symmetric": symmetric,
         "block_size": block_size,
         "row_chunk_size": resolved_row_chunk_size,
+        "rtn_backend": resolved_rtn_backend,
     }
+
+
+def _resolve_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
+    backend = str(gptq_cfg.get("rtn_backend") or "native").lower()
+    if backend in {"native", "gptq"}:
+        return "native"
+    if backend in {"llama_k", "llama-k", "k"}:
+        return "llama_k"
+    raise ValueError(f"Unsupported gptq.rtn_backend: {backend!r}")
+
+
+def _resolve_k_quant_config(config: dict[str, Any], *, default_row_chunk_size: int) -> dict[str, Any]:
+    gptq_cfg = config.get("gptq") or {}
+    k_cfg = dict(config.get("k_quant") or gptq_cfg.get("k_quant") or {})
+    k_cfg.setdefault("row_chunk_size", int(default_row_chunk_size))
+    return k_cfg
+
+
+def _llama_k_rtn_meta(k_cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "weight_mode": str(k_cfg.get("weight_mode", "llama")),
+        "n_steps": int(k_cfg.get("n_steps", 16)),
+        "scale_quantization": bool(k_cfg.get("scale_quantization", True)),
+        "superblock_size": (
+            int(k_cfg.get("superblock_size", 256) or 256)
+            if bool(k_cfg.get("scale_quantization", True))
+            else None
+        ),
+        "row_chunk_size": int(k_cfg.get("row_chunk_size", 128)),
+    }
+
+
+def _llama_k_rtn_quantize_weight(
+    weight: torch.Tensor,
+    *,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    k_cfg: dict[str, Any],
+) -> torch.Tensor:
+    if n_bit >= 16:
+        return weight.detach().clone()
+    return quantize_weight_llama_k(
+        weight,
+        n_bit=n_bit,
+        block_size=block_size,
+        symmetric=symmetric,
+        importance=None,
+        n_steps=int(k_cfg.get("n_steps", 16)),
+        scale_quantization=bool(k_cfg.get("scale_quantization", True)),
+        superblock_size=(
+            int(k_cfg.get("superblock_size", 256) or 256)
+            if bool(k_cfg.get("scale_quantization", True))
+            else None
+        ),
+        row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
+        weight_mode=str(k_cfg.get("weight_mode", "llama")),
+    )
 
 
 def _make_quantizer(

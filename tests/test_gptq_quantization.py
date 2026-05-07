@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+import pipeline.quantization.gptq as gptq_module
 from pipeline.quantization.gptq import quantize_weight_gptq, run_gptq_quantization
 
 
@@ -220,6 +221,90 @@ def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
     assert not torch.equal(model.model.language_model.embed_tokens.weight, embed_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.up_proj.weight, up_before)
     assert not torch.equal(model.model.language_model.layers[0].mlp.down_proj.weight, down_before)
+
+
+def test_run_gptq_quantization_can_use_llama_k_rtn_backend(monkeypatch) -> None:
+    model = _TinyModel()
+    calls: list[dict[str, object]] = []
+
+    def fake_quantize_weight_llama_k(
+        weight,
+        *,
+        n_bit,
+        block_size,
+        symmetric,
+        importance,
+        n_steps,
+        scale_quantization,
+        superblock_size,
+        row_chunk_size,
+        weight_mode,
+    ):
+        calls.append(
+            {
+                "shape": tuple(weight.shape),
+                "n_bit": n_bit,
+                "block_size": block_size,
+                "symmetric": symmetric,
+                "importance": importance,
+                "n_steps": n_steps,
+                "scale_quantization": scale_quantization,
+                "superblock_size": superblock_size,
+                "row_chunk_size": row_chunk_size,
+                "weight_mode": weight_mode,
+            }
+        )
+        return weight + 0.125
+
+    monkeypatch.setattr(gptq_module, "quantize_weight_llama_k", fake_quantize_weight_llama_k)
+
+    _quantized_model, meta = run_gptq_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "gptq",
+            "exclude_lm_head": True,
+            "include_module_patterns": ["model.language_model.*"],
+            "extra_weight_module_patterns": ["model.language_model.embed_tokens"],
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "gptq": {
+                "blocksize": 4,
+                "percdamp": 0.01,
+                "hessian_device": "cpu",
+                "cache_device": "cpu",
+                "sequential_groups": True,
+                "rtn_backend": "llama_k",
+            },
+            "k_quant": {
+                "n_steps": 3,
+                "scale_quantization": False,
+                "superblock_size": 8,
+                "row_chunk_size": 2,
+                "weight_mode": "uniform",
+            },
+        },
+        calibration_batches=[{"input_ids": torch.tensor([[0, 1, 2, 3]])}],
+        device="cpu",
+    )
+
+    assert len(calls) == 3
+    assert all(call["importance"] is None for call in calls)
+    assert all(call["n_steps"] == 3 for call in calls)
+    assert all(call["scale_quantization"] is False for call in calls)
+    assert all(call["row_chunk_size"] == 2 for call in calls)
+    assert all(call["weight_mode"] == "uniform" for call in calls)
+    assert meta["gptq"]["rtn_backend"] == "llama_k"
+    assert meta["gptq"]["llama_k_rtn"]["n_steps"] == 3
+    records = {record["name"]: record for record in meta["gptq"]["modules"]}
+    assert records["model.language_model.embed_tokens"]["method"] == "rtn_fallback"
+    assert records["model.language_model.embed_tokens"]["rtn_backend"] == "llama_k"
+    assert records["model.language_model.layers.0.mlp.up_proj"]["method"] == "gptq"
+    assert records["model.language_model.layers.0.mlp.up_proj"]["rtn_backend"] == "llama_k"
 
 
 def test_run_gptq_quantization_carries_mutable_shared_kv_between_layers() -> None:
