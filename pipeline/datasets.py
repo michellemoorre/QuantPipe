@@ -19,6 +19,8 @@ DATASET_ALIASES = {
 class BatchSpec:
     dataset: str
     split: str
+    data_files: Any | None
+    dataset_kwargs: dict[str, Any]
     n_samples: int | None
     seq_len: int
     sample_mode: str
@@ -49,8 +51,7 @@ def load_token_batches(
 
     spec = _build_batch_spec(data_cfg, sample_mode_default="random_rows")
 
-    dataset_name, subset = resolve_dataset_name(spec.dataset)
-    dataset = load_dataset(dataset_name, subset, split=spec.split)
+    dataset = _load_dataset_from_spec(load_dataset, spec)
 
     base_snapshot = {
         "dataset": spec.dataset,
@@ -59,6 +60,7 @@ def load_token_batches(
         "n_samples": spec.n_samples,
         "seq_len": spec.seq_len,
         "seed": seed,
+        **_dataset_source_snapshot(spec),
         **_format_snapshot(spec),
     }
 
@@ -120,8 +122,7 @@ def load_joined_text_encoding(
 
     spec = _build_batch_spec(data_cfg, sample_mode_default="joined_text", n_samples=False)
 
-    dataset_name, subset = resolve_dataset_name(spec.dataset)
-    dataset = load_dataset(dataset_name, subset, split=spec.split)
+    dataset = _load_dataset_from_spec(load_dataset, spec)
 
     joined_text, encoded, source_meta = _load_joined_text_encoding(
         dataset=dataset,
@@ -134,6 +135,7 @@ def load_joined_text_encoding(
         "split": spec.split,
         "join_texts_with": spec.join_texts_with,
         "joined_text_sha256": hashlib.sha256(joined_text.encode("utf-8")).hexdigest(),
+        **_dataset_source_snapshot(spec),
         **_format_snapshot(spec),
         **source_meta,
     }
@@ -149,6 +151,8 @@ def _build_batch_spec(
     return BatchSpec(
         dataset=data_cfg["dataset"],
         split=data_cfg["split"],
+        data_files=data_cfg.get("data_files") or data_cfg.get("data_file"),
+        dataset_kwargs=dict(data_cfg.get("dataset_kwargs") or {}),
         n_samples=(
             int(data_cfg["n_samples"])
             if n_samples and data_cfg.get("n_samples") is not None
@@ -160,6 +164,25 @@ def _build_batch_spec(
         text_format=str(data_cfg.get("format") or data_cfg.get("text_format") or "plain"),
         chat_template=dict(data_cfg.get("chat_template") or {}),
     )
+
+
+def _load_dataset_from_spec(load_dataset: Any, spec: BatchSpec) -> Any:
+    dataset_name, subset = resolve_dataset_name(spec.dataset)
+    kwargs = dict(spec.dataset_kwargs)
+    if spec.data_files is not None:
+        kwargs["data_files"] = spec.data_files
+    if kwargs:
+        return load_dataset(dataset_name, subset, split=spec.split, **kwargs)
+    return load_dataset(dataset_name, subset, split=spec.split)
+
+
+def _dataset_source_snapshot(spec: BatchSpec) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    if spec.data_files is not None:
+        snapshot["data_files"] = spec.data_files
+    if spec.dataset_kwargs:
+        snapshot["dataset_kwargs"] = dict(spec.dataset_kwargs)
+    return snapshot
 
 
 def _load_random_rows(
