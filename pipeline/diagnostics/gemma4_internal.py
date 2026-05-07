@@ -364,13 +364,8 @@ def _capture_layer_sites(
                 return
             flat = flat.detach().reshape(-1, flat.shape[-1])
             if flat.shape[0] > remaining:
-                idx = torch.linspace(
-                    0,
-                    flat.shape[0] - 1,
-                    steps=remaining,
-                    device=flat.device,
-                ).round().long()
-                flat = flat.index_select(0, idx)
+                stride = max((int(flat.shape[0]) + int(remaining) - 1) // int(remaining), 1)
+                flat = flat[::stride][:remaining]
             store["chunks"].append(flat.to(device="cpu", dtype=torch.float32).contiguous())
             store["count"] += int(flat.shape[0])
 
@@ -602,7 +597,8 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
     sample_tokens = min(int(config.get("hessian_structure_tokens", 512)), tokens)
     if sample_dim > 1 and sample_tokens > 1:
         try:
-            dim_idx = torch.linspace(0, dim - 1, steps=sample_dim).round().long()
+            stride = max((dim + sample_dim - 1) // sample_dim, 1)
+            dim_idx = torch.arange(0, dim, stride, dtype=torch.long)[:sample_dim]
             xs = x[:sample_tokens].index_select(1, dim_idx)
             h = xs.t().matmul(xs) / max(sample_tokens, 1)
             h = 0.5 * (h + h.t())
@@ -633,7 +629,8 @@ def _blockdiag_energy_ratio(h: Any, block_size: int) -> float:
 def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
     import torch
 
-    sample = _sample_flat(weight.detach().to(dtype=torch.float32), max_values=max_values)
+    detached = weight.detach()
+    sample = _sample_flat(detached, max_values=max_values).to(dtype=torch.float32)
     abs_sample = sample.abs()
     mean = sample.mean()
     std = sample.std(unbiased=False).clamp_min(1.0e-30)
@@ -642,9 +639,11 @@ def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
     p99 = torch.quantile(abs_sample, 0.99)
     p999 = torch.quantile(abs_sample, 0.999)
     median_abs = torch.median(abs_sample).clamp_min(1.0e-30)
-    row_norms = weight.detach().to(dtype=torch.float32).norm(dim=1)
+    row_weight = _sample_rows(detached, max_rows=1024).to(dtype=torch.float32)
+    row_norms = row_weight.norm(dim=1)
     row_probs = row_norms / row_norms.sum().clamp_min(1.0e-30)
-    group_scale_mean, group_scale_std = _sample_group_scale_stats(weight.detach().to(dtype=torch.float32))
+    quant_sample = _sample_rows(detached, max_rows=256).to(dtype=torch.float32)
+    group_scale_mean, group_scale_std = _sample_group_scale_stats(quant_sample)
     sym_err = _sample_rtn_relative_error(sample, bits=4, symmetric=True)
     asym_err = _sample_rtn_relative_error(sample, bits=4, symmetric=False)
     out = {
@@ -670,7 +669,7 @@ def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
         "mse": 0.0025,
         "row": 0.01,
     }
-    sweep = _sample_rate_distortion(weight.detach().to(dtype=torch.float32), bits=[2, 3, 4, 5, 6, 8])
+    sweep = _sample_rate_distortion(quant_sample, bits=[2, 3, 4, 5, 6, 8])
     out.update(sweep)
     out["b_req_mse"] = _required_bits(sweep, "relative_mse_asymmetric_q", thresholds["mse"])
     out["b_req_asym"] = out["b_req_mse"]
@@ -679,13 +678,23 @@ def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
 
 
 def _sample_flat(weight: Any, *, max_values: int) -> Any:
-    import torch
-
     flat = weight.reshape(-1)
+    max_values = max(int(max_values), 1)
     if int(flat.numel()) <= max_values:
         return flat
-    idx = torch.linspace(0, flat.numel() - 1, steps=max_values, device=flat.device).round().long()
-    return flat.index_select(0, idx)
+    stride = max((int(flat.numel()) + max_values - 1) // max_values, 1)
+    return flat[::stride][:max_values]
+
+
+def _sample_rows(weight: Any, *, max_rows: int) -> Any:
+    if int(weight.ndim) < 2:
+        return weight.reshape(1, -1)
+    max_rows = max(int(max_rows), 1)
+    rows = int(weight.shape[0])
+    if rows <= max_rows:
+        return weight
+    stride = max((rows + max_rows - 1) // max_rows, 1)
+    return weight[::stride][:max_rows]
 
 
 def _sample_group_scale_stats(weight: Any, *, group_size: int = 32, max_rows: int = 256) -> tuple[float, float]:
@@ -999,4 +1008,3 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(_json_sanitize(row), sort_keys=True) + "\n")
-
