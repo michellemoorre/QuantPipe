@@ -26,9 +26,10 @@ diagnose:
     cache_device: cpu
     compute_damage: false
     max_tokens_per_site: 8192
-    hessian_svd_tokens: 512
-    hessian_top_k: 512
-    hessian_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    hessian_svd_tokens: 1024
+    hessian_top_k: 1024
+    hessian_svd_device: cuda
+    hessian_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
     activation_jaccard_pcts: [0.01, 0.05, 0.10]
     hessian_dim_sample: 512
     hessian_structure_tokens: 512

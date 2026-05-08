@@ -578,6 +578,9 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
     if svd_tokens > 1 and top_k > 0:
         try:
             xs = x[:svd_tokens]
+            svd_device = str(config.get("hessian_svd_device") or xs.device)
+            if svd_device != str(xs.device):
+                xs = xs.to(device=svd_device)
             singular = torch.linalg.svdvals(xs)
             eigs_full = singular.square() / max(svd_tokens, 1)
             eigs_topk = eigs_full[:top_k]
@@ -614,6 +617,7 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
                     "eigen_tokens_used": svd_tokens,
                     "eigen_count": int(eigs_full.numel()),
                     "eigen_top_k": int(eigs_topk.numel()),
+                    "eigen_device": str(eigs_full.device),
                 }
             )
         except Exception as exc:
