@@ -297,9 +297,10 @@ def plot_correlation_heatmap(assets_dir: Path, corr: dict[str, dict[str, float |
 def plot_module_heatmap(assets_dir: Path, rows: list[dict[str, Any]]) -> Path:
     path = assets_dir / "02_sensitivity_layer_module_heatmap.png"
     matrix, layers, cols = pivot_layer_module(rows, "hessian_rel_error_q4")
+    matrix = np.where(matrix > 0, np.log10(matrix), np.nan)
     fig, ax = plt.subplots(figsize=(14, 11), constrained_layout=True)
-    plot_heatmap(ax, matrix, cols, [str(layer) for layer in layers], "q4 Hessian relative error", cmap="magma")
-    ax.set_title("Gemma4 q4 sensitivity by layer and module", fontsize=15, pad=16)
+    plot_heatmap(ax, matrix, cols, [str(layer) for layer in layers], "log10 q4 Hessian relative error", cmap="magma")
+    ax.set_title("Gemma4 q4 sensitivity by layer and module (log scale)", fontsize=15, pad=16)
     savefig(fig, path)
     return path
 
@@ -461,7 +462,7 @@ def plot_offender_recurrence(assets_dir: Path, logs_root: Path) -> Path:
             rank = ranks_by_dataset[dataset].get(name)
             if rank is not None:
                 matrix[i, j] = rank
-    fig, ax = plt.subplots(figsize=(12, max(8, 0.34 * len(names_sorted) + 2)), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(14, max(8, 0.34 * len(names_sorted) + 2)), constrained_layout=True)
     display = np.where(np.isfinite(matrix), 41.0 - matrix, np.nan)
     im = ax.imshow(display, cmap="YlOrRd", aspect="auto", vmin=1, vmax=40)
     ax.set_xticks(np.arange(len(datasets)), datasets, rotation=25, ha="right")
@@ -488,11 +489,16 @@ def plot_quality_frontier(assets_dir: Path) -> Path:
     axes[0, 0].legend()
     axes[0, 0].grid(True, axis="y", alpha=0.25)
 
-    axes[0, 1].bar(x - 0.18, [item["top1"] for item in QUALITY_DISTRIBUTION], 0.36, label="Top-1 agree")
-    axes[0, 1].bar(x + 0.18, [item["lcp"] for item in QUALITY_DISTRIBUTION], 0.36, label="LCP mean")
+    axes[0, 1].bar(x, [item["top1"] for item in QUALITY_DISTRIBUTION], 0.48, label="Top-1 agree", color="#2F6BFF")
+    ax_lcp = axes[0, 1].twinx()
+    ax_lcp.plot(x, [item["lcp"] for item in QUALITY_DISTRIBUTION], color="#D45500", marker="o", linewidth=2.2, label="LCP mean")
     axes[0, 1].set_title("Greedy / token agreement")
     axes[0, 1].set_xticks(x, dist_names, rotation=35, ha="right")
-    axes[0, 1].legend()
+    axes[0, 1].set_ylabel("Top-1 agreement")
+    ax_lcp.set_ylabel("LCP mean")
+    lines_a, labels_a = axes[0, 1].get_legend_handles_labels()
+    lines_b, labels_b = ax_lcp.get_legend_handles_labels()
+    axes[0, 1].legend(lines_a + lines_b, labels_a + labels_b, loc="best")
     axes[0, 1].grid(True, axis="y", alpha=0.25)
 
     task_names = [item["name"] for item in QUALITY_TASKS]
@@ -621,7 +627,7 @@ def write_markdown(path: Path, image_meta: list[dict[str, Any]]) -> None:
         "",
     ]
     for item in image_meta:
-        title = re.sub(r"^\\d+_", "", item["file"]).replace("_", " ").replace(".png", "").title()
+        title = re.sub(r"^\d+_", "", item["file"]).replace("_", " ").replace(".png", "").title()
         lines.extend(
             [
                 f"### {title}",
