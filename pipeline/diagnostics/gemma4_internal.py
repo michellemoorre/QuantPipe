@@ -282,6 +282,7 @@ def _run_layerwise_source_diagnostics(
 
     damage_by_module: dict[str, dict[str, Any]] = {}
     hessian_rows: list[dict[str, Any]] = []
+    compute_damage = bool(config.get("compute_damage", True))
     for layer_index, layer in enumerate(layers[: last_needed_layer + 1]):
         if layer_index in selected_set:
             log.info(f"diagnose layer {layer_index}")
@@ -309,16 +310,17 @@ def _run_layerwise_source_diagnostics(
                         }
                     )
                 )
-            layer_damage = _compute_layer_damage(
-                model=model,
-                layer=layer,
-                layer_prefix=f"{layers_prefix}.{layer_index}",
-                layer_index=layer_index,
-                captures=captures,
-                config=config,
-                device=device,
-            )
-            damage_by_module.update(layer_damage)
+            if compute_damage:
+                layer_damage = _compute_layer_damage(
+                    model=model,
+                    layer=layer,
+                    layer_prefix=f"{layers_prefix}.{layer_index}",
+                    layer_index=layer_index,
+                    captures=captures,
+                    config=config,
+                    device=device,
+                )
+                damage_by_module.update(layer_damage)
         if layer_index < last_needed_layer:
             samples = _propagate_layer_samples(
                 layer=layer,
@@ -552,6 +554,8 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
     diag = x.square().mean(dim=0)
     trace = float(diag.sum().item())
     median_diag = float(torch.median(diag).item()) if diag.numel() else 0.0
+    diag_probs = diag / diag.sum().clamp_min(1.0e-30)
+    diag_entropy = _torch_entropy(diag_probs)
     out: dict[str, Any] = {
         "dim": dim,
         "num_tokens_used": tokens,
@@ -563,6 +567,10 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
         "min_diag": float(diag.min().item()),
         "max_diag": float(diag.max().item()),
         "max_diag_over_median_diag": float(diag.max().item() / max(median_diag, 1.0e-30)),
+        "diag_entropy": float(diag_entropy.item()),
+        "diag_entropy_normalized": float((diag_entropy / math.log(max(dim, 2))).item()),
+        "diag_effective_rank": float(torch.exp(diag_entropy).item()),
+        "diag_effective_rank_fraction": float(torch.exp(diag_entropy).item() / max(dim, 1)),
         "finite_check": bool(torch.isfinite(x).all().item() and torch.isfinite(diag).all().item()),
     }
     svd_tokens = min(int(config.get("hessian_svd_tokens", 256)), tokens)
@@ -571,28 +579,46 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
         try:
             xs = x[:svd_tokens]
             singular = torch.linalg.svdvals(xs)
-            eigs = singular.square() / max(svd_tokens, 1)
-            eigs = eigs[:top_k]
-            eig_sum = eigs.sum().clamp_min(1.0e-30)
-            probs = eigs / eig_sum
-            entropy = -(probs * probs.clamp_min(1.0e-30).log()).sum()
-            lambda_1 = float(eigs[0].item()) if eigs.numel() else 0.0
-            lambda_2 = float(eigs[1].item()) if eigs.numel() > 1 else 0.0
-            for idx in (1, 2, 4, 8, 16):
-                out[f"lambda_{idx}"] = float(eigs[idx - 1].item()) if eigs.numel() >= idx else None
+            eigs_full = singular.square() / max(svd_tokens, 1)
+            eigs_topk = eigs_full[:top_k]
+            eig_sum = eigs_full.sum().clamp_min(1.0e-30)
+            probs = eigs_full / eig_sum
+            spectrum_entropy = _torch_entropy(probs)
+            topk_sum = eigs_topk.sum().clamp_min(1.0e-30)
+            topk_entropy = _torch_entropy(eigs_topk / topk_sum)
+            lambda_1 = float(eigs_full[0].item()) if eigs_full.numel() else 0.0
+            lambda_2 = float(eigs_full[1].item()) if eigs_full.numel() > 1 else 0.0
+            spectrum_points = _spectrum_points(config=config)
+            for idx in spectrum_points:
+                out[f"lambda_{idx}"] = float(eigs_full[idx - 1].item()) if eigs_full.numel() >= idx else None
+                if eigs_full.numel() >= idx:
+                    out[f"energy_at_{idx}"] = float((eigs_full[:idx].sum() / eig_sum).item())
+                else:
+                    out[f"energy_at_{idx}"] = None
             out.update(
                 {
                     "anisotropy": lambda_1 * dim / max(trace, 1.0e-30),
                     "stable_rank_H": trace / max(lambda_1, 1.0e-30),
-                    "effective_rank_H": float(torch.exp(entropy).item()),
+                    "stable_rank_window_H": float((eig_sum / max(lambda_1, 1.0e-30)).item()),
+                    "effective_rank_H": float(torch.exp(spectrum_entropy).item()),
+                    "effective_rank_fraction_H": float(torch.exp(spectrum_entropy).item() / max(int(eigs_full.numel()), 1)),
+                    "effective_rank_topk_H": float(torch.exp(topk_entropy).item()),
+                    "spectrum_entropy_H": float(spectrum_entropy.item()),
+                    "spectrum_entropy_normalized_H": float(
+                        (spectrum_entropy / math.log(max(int(eigs_full.numel()), 2))).item()
+                    ),
                     "spectral_gap_H": lambda_1 / max(lambda_2, 1.0e-30),
-                    "condition_proxy_k": lambda_1 / max(float(eigs[-1].item()), 1.0e-30),
+                    "condition_proxy_k": lambda_1 / max(float(eigs_topk[-1].item()), 1.0e-30),
+                    "trace_svd_window": float(eig_sum.item()),
+                    "trace_svd_window_per_dim": float(eig_sum.item() / max(dim, 1)),
                     "eigen_tokens_used": svd_tokens,
-                    "eigen_count": int(eigs.numel()),
+                    "eigen_count": int(eigs_full.numel()),
+                    "eigen_top_k": int(eigs_topk.numel()),
                 }
             )
         except Exception as exc:
             out["eigen_error"] = repr(exc)
+    out.update(_activation_jaccard_halves(x, config=config))
     sample_dim = min(int(config.get("hessian_dim_sample", 512)), dim)
     sample_tokens = min(int(config.get("hessian_structure_tokens", 512)), tokens)
     if sample_dim > 1 and sample_tokens > 1:
@@ -613,6 +639,58 @@ def _hessian_summary(x_cpu: Any, *, config: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             out["structure_error"] = repr(exc)
     return out
+
+
+def _torch_entropy(probs: Any) -> Any:
+    return -(probs * probs.clamp_min(1.0e-30).log()).sum()
+
+
+def _spectrum_points(*, config: dict[str, Any]) -> list[int]:
+    raw = config.get("hessian_energy_points")
+    if raw is None:
+        raw = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    return sorted({int(item) for item in raw if int(item) > 0})
+
+
+def _activation_jaccard_halves(x: Any, *, config: dict[str, Any]) -> dict[str, Any]:
+    import torch
+
+    tokens = int(x.shape[0])
+    dim = int(x.shape[1])
+    if tokens < 4 or dim < 2:
+        return {}
+    raw_pcts = config.get("activation_jaccard_pcts")
+    if raw_pcts is None:
+        raw_pcts = [0.01, 0.05, 0.10]
+    pcts = [float(item) for item in raw_pcts if float(item) > 0.0]
+    if not pcts:
+        return {}
+    midpoint = tokens // 2
+    first_score = x[:midpoint].square().mean(dim=0)
+    second_score = x[midpoint:].square().mean(dim=0)
+    out: dict[str, Any] = {}
+    for pct in pcts:
+        k = min(max(int(math.ceil(dim * pct)), 1), dim)
+        first_idx = torch.topk(first_score, k=k, largest=True).indices
+        second_idx = torch.topk(second_score, k=k, largest=True).indices
+        first_mask = torch.zeros(dim, dtype=torch.bool)
+        second_mask = torch.zeros(dim, dtype=torch.bool)
+        first_mask[first_idx.cpu()] = True
+        second_mask[second_idx.cpu()] = True
+        inter = int((first_mask & second_mask).sum().item())
+        union = int((first_mask | second_mask).sum().item())
+        label = _pct_label(pct)
+        out[f"top{label}_active_dim_jaccard_halves"] = inter / max(union, 1)
+        out[f"top{label}_active_dim_count"] = k
+    return out
+
+
+def _pct_label(pct: float) -> str:
+    value = pct * 100.0
+    if abs(value - round(value)) < 1.0e-9:
+        return f"{int(round(value))}pct"
+    text = f"{value:.2f}".rstrip("0").rstrip(".").replace(".", "p")
+    return f"{text}pct"
 
 
 def _blockdiag_energy_ratio(h: Any, block_size: int) -> float:
@@ -642,6 +720,9 @@ def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
     row_weight = _sample_rows(detached, max_rows=1024).to(dtype=torch.float32)
     row_norms = row_weight.norm(dim=1)
     row_probs = row_norms / row_norms.sum().clamp_min(1.0e-30)
+    abs_probs = abs_sample / abs_sample.sum().clamp_min(1.0e-30)
+    row_norm_entropy = _torch_entropy(row_probs)
+    abs_weight_entropy = _torch_entropy(abs_probs)
     quant_sample = _sample_rows(detached, max_rows=256).to(dtype=torch.float32)
     group_scale_mean, group_scale_std = _sample_group_scale_stats(quant_sample)
     sym_err = _sample_rtn_relative_error(sample, bits=4, symmetric=True)
@@ -657,7 +738,13 @@ def _weight_stats(weight: Any, *, max_values: int) -> dict[str, Any]:
         "p999_abs_over_p50_abs": float(p999.item() / p50.item()),
         "tail_mass_abs_gt_3std": float((abs_sample > 3.0 * std).to(torch.float32).mean().item()),
         "tail_mass_abs_gt_5std": float((abs_sample > 5.0 * std).to(torch.float32).mean().item()),
-        "row_norm_entropy": float((-(row_probs * row_probs.clamp_min(1.0e-30).log()).sum()).item()),
+        "row_norm_entropy": float(row_norm_entropy.item()),
+        "row_norm_entropy_normalized": float((row_norm_entropy / math.log(max(int(row_probs.numel()), 2))).item()),
+        "row_norm_effective_rank": float(torch.exp(row_norm_entropy).item()),
+        "row_norm_effective_rank_fraction": float(torch.exp(row_norm_entropy).item() / max(int(row_probs.numel()), 1)),
+        "abs_weight_entropy": float(abs_weight_entropy.item()),
+        "abs_weight_entropy_normalized": float((abs_weight_entropy / math.log(max(int(abs_probs.numel()), 2))).item()),
+        "abs_weight_effective_rank_fraction": float(torch.exp(abs_weight_entropy).item() / max(int(abs_probs.numel()), 1)),
         "group_scale_mean": group_scale_mean,
         "group_scale_std": group_scale_std,
         "group_scale_cv": group_scale_std / max(group_scale_mean, 1.0e-30),

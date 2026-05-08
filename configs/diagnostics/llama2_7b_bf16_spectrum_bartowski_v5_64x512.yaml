@@ -1,0 +1,47 @@
+run:
+  name: llama2_7b_bf16_spectrum_bartowski_v5_64x512
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: llama2_7b_bf16
+  - step: diagnose
+    name: diagnose_spectrum
+    use: spectrum_diagnostics_bartowski_v5_64x512
+
+load:
+  llama2_7b_bf16:
+    kind: hf_causal_lm
+    hf_id: meta-llama/Llama-2-7b-hf
+    dtype: bfloat16
+    device: cuda
+
+diagnose:
+  spectrum_diagnostics_bartowski_v5_64x512:
+    method: gemma4_internal_tables
+    include_module_patterns:
+      - "model.*"
+    exclude_lm_head: true
+    cache_device: cpu
+    compute_damage: false
+    max_tokens_per_site: 8192
+    hessian_svd_tokens: 512
+    hessian_top_k: 512
+    hessian_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    activation_jaccard_pcts: [0.01, 0.05, 0.10]
+    hessian_dim_sample: 512
+    hessian_structure_tokens: 512
+    max_stat_values: 262144
+    data_sources:
+      - name: bartowski_v5_64x512
+        kind: token_batches
+        data:
+          dataset: text
+          split: train
+          data_files:
+            - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+          n_samples: 64
+          seq_len: 512
+          sample_mode: joined_chunks
+          format: plain
