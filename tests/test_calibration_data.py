@@ -117,13 +117,7 @@ def test_mlx_atomic_splits_independent_lines_inside_coarse_block() -> None:
         ]
     )
 
-    result = build_bartowski_atomic_samples(
-        text,
-        head_end_line=len(prompt_answer_lines) - 1,
-        tail_start_line=999,
-        min_chars=1,
-        tiny_chars=1,
-    )
+    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
 
     assert len(result.samples) == 6
     assert {sample.split_strategy for sample in result.samples} == {"hybrid"}
@@ -169,13 +163,19 @@ def test_long_prompt_answer_block_repairs_to_atomic_pairs() -> None:
         prompt_answer_lines.append(f"x**{index + 1}")
     text = "\n".join(prompt_answer_lines)
 
-    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+    result = build_bartowski_atomic_samples(
+        text,
+        head_end_line=len(prompt_answer_lines) - 1,
+        tail_start_line=999,
+        min_chars=1,
+        tiny_chars=1,
+    )
 
     assert result.repaired["prompt_answer_lines"] == 1
     assert result.repaired["prompt_answer_line_samples"] == 30
     assert len(result.samples) == 30
     assert result.samples[0].text == (
-        "Simplify x**0*x assuming x is positive.\nx**1"
+        "Simplify x**0*x assuming x is positive and return only the answer.\nx**1"
     )
     assert {sample.split_strategy for sample in result.samples} == {"hybrid"}
 
