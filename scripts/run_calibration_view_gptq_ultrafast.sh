@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VARIANT="${1:-all}"
+VARIANT_SPEC="${1:-all}"
 if [ "$#" -gt 0 ]; then
   shift
 fi
@@ -35,8 +35,13 @@ PYTHON="${WORKSPACE_VENV}/bin/python"
 mkdir -p "${CONFIG_DIR}"
 
 mapfile -t CONFIGS < <(
+  IFS=',' read -r -a VARIANTS <<< "${VARIANT_SPEC}"
+  GENERATOR_ARGS=()
+  for variant in "${VARIANTS[@]}"; do
+    GENERATOR_ARGS+=(--variant "${variant}")
+  done
   "${PYTHON}" scripts/build_calibration_view_eval_configs.py \
-    --variant "${VARIANT}" \
+    "${GENERATOR_ARGS[@]}" \
     --output-dir "${CONFIG_DIR}" \
     --view-dir "${VIEW_DIR}" \
     --n-samples "${N_SAMPLES}" \
@@ -44,7 +49,7 @@ mapfile -t CONFIGS < <(
 )
 
 if [ "${#CONFIGS[@]}" -eq 0 ]; then
-  echo "No configs were generated for variant ${VARIANT}"
+  echo "No configs were generated for variant ${VARIANT_SPEC}"
   exit 1
 fi
 
