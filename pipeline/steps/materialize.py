@@ -120,7 +120,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     else:
         sparsity_meta = {"materialized": bool(sparsity_payload.get("materialized", False))}
 
-    if bool(config.get("save_model_state", False)) and pending_runtime_sparsity:
+    if bool(config.get("save_model_state", False)) and not qlip_meta.get("model_state_path"):
         import torch
 
         model_state_path = (
@@ -130,8 +130,8 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         )
         torch.save(model.state_dict(), model_state_path)
         materialized_paths.append(str(model_state_path))
+        qlip_meta["model_state_path"] = str(model_state_path)
         if qlip_dir is not None:
-            qlip_meta["model_state_path"] = str(model_state_path)
             context.record_runtime_value(
                 "quantization",
                 "model_state_path",

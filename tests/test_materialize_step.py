@@ -217,6 +217,35 @@ def test_materialize_step_can_write_optional_heavy_artifacts(tmp_path: Path, mon
     assert context.runtime_namespace("quantization")["manager"] is None
 
 
+def test_materialize_step_can_save_materialized_model_state_without_qlip(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    model = torch.nn.Linear(4, 4, bias=False)
+    context = RunContext(
+        run_name="materialize-gptq-test",
+        seed=1,
+        root_dir=tmp_path / "run",
+        state={
+            "model": model,
+            "objects": {},
+            "runtime": {
+                "quantization": {
+                    "backend": "torch",
+                    "method": "gptq",
+                    "materialized": True,
+                }
+            },
+        },
+    )
+
+    materialize_step(context, {"save_model_state": True}, artifacts)
+
+    model_state_path = artifacts.step_dir / "model_state_dict.pt"
+    assert model_state_path.exists()
+    saved_state = torch.load(model_state_path, map_location="cpu", weights_only=True)
+    assert set(saved_state) == {"weight"}
+    assert artifacts.metrics["materialized_artifacts"] == 1.0
+
+
 def test_materialize_quantized_model_bakes_weight_parametrizations(tmp_path: Path) -> None:
     model = torch.nn.Linear(4, 4, bias=False)
     original_weight = model.weight.detach().clone()
