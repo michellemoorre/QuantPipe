@@ -33,15 +33,29 @@ FEATURES = [
     "effective_rank_fraction_G",
     "participation_rank_G",
     "input_offdiag_energy_A",
+    "input_effective_rank_fraction_A",
     "kfac_offdiag_proxy",
 ]
-TARGETS = [
+SENSITIVITY_TARGETS = [
     "hessian_rel_error_q4",
     "diag_hessian_rel_error_q4",
     "full_diag_H_error_gap_q4",
     "byte_efficiency_q4_to_q5",
     "is_ud_high_bit",
 ]
+GEOMETRY_TARGETS = [
+    "input_top1pct_jaccard_A",
+    "input_top5pct_jaccard_A",
+    "input_top10pct_jaccard_A",
+    "input_diag_cv_A",
+    "input_effective_rank_fraction_A",
+    "abs_weight_entropy_normalized",
+    "row_norm_effective_rank_fraction",
+    "group_scale_cv",
+    "sym_asym_error_ratio",
+    "assigned_bit_ud_q4_k_xl_gguf",
+]
+TARGETS = SENSITIVITY_TARGETS + GEOMETRY_TARGETS
 
 
 def main() -> None:
@@ -115,6 +129,8 @@ def join_run(run: DiagnosticRun) -> list[dict[str, Any]]:
             "byte_efficiency_q5_to_q6",
             "abs_weight_entropy_normalized",
             "row_norm_effective_rank_fraction",
+            "group_scale_cv",
+            "sym_asym_error_ratio",
         ):
             if key in tensor:
                 merged[key] = tensor.get(key)
@@ -132,6 +148,10 @@ def join_run(run: DiagnosticRun) -> list[dict[str, Any]]:
                 merged["input_site_family_A"] = site
                 merged["input_offdiag_energy_A"] = input_offdiag
                 merged["input_effective_rank_fraction_A"] = hessian.get("effective_rank_fraction_H")
+                merged["input_diag_cv_A"] = hessian.get("diag_cv")
+                merged["input_top1pct_jaccard_A"] = hessian.get("top1pct_active_dim_jaccard_halves")
+                merged["input_top5pct_jaccard_A"] = hessian.get("top5pct_active_dim_jaccard_halves")
+                merged["input_top10pct_jaccard_A"] = hessian.get("top10pct_active_dim_jaccard_halves")
                 if input_offdiag is not None:
                     diag_fraction_a = math.sqrt(max(0.0, 1.0 - input_offdiag * input_offdiag))
                     diag_fraction_g = maybe_float(merged.get("corr_diag_energy_fraction_G"))
@@ -241,6 +261,66 @@ def write_markdown(
     lines.extend(
         [
             "",
+            "## Dataset Geometry Summary",
+            "",
+            "| source | rows | corr offdiag G | raw offdiag G | input offdiag A | K-FAC proxy | high-bit share |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for source, source_rows in grouped(rows, "data_source").items():
+        lines.append(
+            f"| {source} | {len(source_rows)} | "
+            f"{fmt(mean(source_rows, 'corr_offdiag_energy_G'))} | "
+            f"{fmt(mean(source_rows, 'raw_offdiag_energy_G'))} | "
+            f"{fmt(mean(source_rows, 'input_offdiag_energy_A'))} | "
+            f"{fmt(mean(source_rows, 'kfac_offdiag_proxy'))} | "
+            f"{fmt(mean(source_rows, 'is_ud_high_bit'))} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Family Summary",
+            "",
+            "| source | family | rows | high-bit share | corr G | raw G | erank G | input offdiag A | K-FAC proxy | q4 H error | full-vs-diag gap | top5 Jaccard A |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for source, source_rows in grouped(rows, "data_source").items():
+        for family, family_rows in grouped(source_rows, "module_family").items():
+            lines.append(
+                f"| {source} | {family} | {len(family_rows)} | "
+                f"{fmt(mean(family_rows, 'is_ud_high_bit'))} | "
+                f"{fmt(mean(family_rows, 'corr_offdiag_energy_G'))} | "
+                f"{fmt(mean(family_rows, 'raw_offdiag_energy_G'))} | "
+                f"{fmt(mean(family_rows, 'effective_rank_fraction_G'))} | "
+                f"{fmt(mean(family_rows, 'input_offdiag_energy_A'))} | "
+                f"{fmt(mean(family_rows, 'kfac_offdiag_proxy'))} | "
+                f"{fmt(mean(family_rows, 'hessian_rel_error_q4'))} | "
+                f"{fmt(mean(family_rows, 'full_diag_H_error_gap_q4'))} | "
+                f"{fmt(mean(family_rows, 'input_top5pct_jaccard_A'))} |"
+            )
+    lines.extend(
+        [
+            "",
+            "## Assigned Bit Summary",
+            "",
+            "| source | UD XL bit | rows | corr G | input offdiag A | K-FAC proxy | q4 H error | full-vs-diag gap |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for source, source_rows in grouped(rows, "data_source").items():
+        for bit, bit_rows in grouped_by_numeric(source_rows, "assigned_bit_ud_q4_k_xl_gguf").items():
+            lines.append(
+                f"| {source} | {fmt(bit)} | {len(bit_rows)} | "
+                f"{fmt(mean(bit_rows, 'corr_offdiag_energy_G'))} | "
+                f"{fmt(mean(bit_rows, 'input_offdiag_energy_A'))} | "
+                f"{fmt(mean(bit_rows, 'kfac_offdiag_proxy'))} | "
+                f"{fmt(mean(bit_rows, 'hessian_rel_error_q4'))} | "
+                f"{fmt(mean(bit_rows, 'full_diag_H_error_gap_q4'))} |"
+            )
+    lines.extend(
+        [
+            "",
             "## Top Corr Offdiag G",
             "",
             "| source | layer | module | family | rows | corr offdiag G | raw offdiag G | eff rank frac G |",
@@ -257,13 +337,65 @@ def write_markdown(
     lines.extend(
         [
             "",
-            "## Strongest Correlations",
+            "## Top K-FAC Offdiag Proxy",
+            "",
+            "| source | layer | module | family | input site | corr offdiag G | input offdiag A | K-FAC proxy | q4 H error |",
+            "|---|---:|---|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for row in top_rows(rows, "kfac_offdiag_proxy", limit=30):
+        lines.append(
+            f"| {row.get('data_source')} | {row.get('layer_index')} | "
+            f"`{row.get('module_name')}` | {row.get('module_family')} | "
+            f"{row.get('input_site_family_A') or ''} | "
+            f"{fmt(row.get('corr_offdiag_energy_G'))} | "
+            f"{fmt(row.get('input_offdiag_energy_A'))} | "
+            f"{fmt(row.get('kfac_offdiag_proxy'))} | "
+            f"{fmt(row.get('hessian_rel_error_q4'))} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Top Full-vs-Diagonal Hessian Gap",
+            "",
+            "| source | layer | module | family | bit | full-vs-diag gap | q4 H error | corr G | input offdiag A | K-FAC proxy |",
+            "|---|---:|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for row in top_rows(rows, "full_diag_H_error_gap_q4", limit=30):
+        lines.append(
+            f"| {row.get('data_source')} | {row.get('layer_index')} | "
+            f"`{row.get('module_name')}` | {row.get('module_family')} | "
+            f"{fmt(row.get('assigned_bit_ud_q4_k_xl_gguf'))} | "
+            f"{fmt(row.get('full_diag_H_error_gap_q4'))} | "
+            f"{fmt(row.get('hessian_rel_error_q4'))} | "
+            f"{fmt(row.get('corr_offdiag_energy_G'))} | "
+            f"{fmt(row.get('input_offdiag_energy_A'))} | "
+            f"{fmt(row.get('kfac_offdiag_proxy'))} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Strongest Sensitivity Correlations",
             "",
             "| feature | target | n | spearman |",
             "|---|---|---:|---:|",
         ]
     )
-    for row in corr_rows[:40]:
+    for row in filter_corr_rows(corr_rows, SENSITIVITY_TARGETS)[:40]:
+        lines.append(
+            f"| `{row['feature']}` | `{row['target']}` | {row['n']} | {fmt(row['spearman'])} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Strongest Geometry Correlations",
+            "",
+            "| feature | target | n | spearman |",
+            "|---|---|---:|---:|",
+        ]
+    )
+    for row in filter_corr_rows(corr_rows, GEOMETRY_TARGETS)[:40]:
         lines.append(
             f"| `{row['feature']}` | `{row['target']}` | {row['n']} | {fmt(row['spearman'])} |"
         )
@@ -285,6 +417,21 @@ def grouped(rows: list[dict[str, Any]], key: str) -> dict[str, list[dict[str, An
     for row in rows:
         out[str(row.get(key))].append(row)
     return dict(sorted(out.items()))
+
+
+def grouped_by_numeric(rows: list[dict[str, Any]], key: str) -> dict[float, list[dict[str, Any]]]:
+    out: dict[float, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        value = maybe_float(row.get(key))
+        if value is None:
+            continue
+        out[value].append(row)
+    return dict(sorted(out.items()))
+
+
+def filter_corr_rows(rows: list[dict[str, Any]], targets: list[str]) -> list[dict[str, Any]]:
+    target_set = set(targets)
+    return [row for row in rows if row.get("target") in target_set]
 
 
 def top_rows(rows: list[dict[str, Any]], key: str, *, limit: int) -> list[dict[str, Any]]:
