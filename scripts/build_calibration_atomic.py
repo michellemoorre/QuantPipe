@@ -123,13 +123,25 @@ def main() -> int:
 
 
 def _load_token_counter(tokenizer_id: str) -> Callable[[str], int]:
-    from transformers import AutoProcessor, AutoTokenizer
-
     token = (
         os.environ.get("HF_TOKEN")
         or os.environ.get("HUGGINGFACE_TOKEN")
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     )
+    tokenizer = _load_hf_auto_tokenizer(tokenizer_id, token=token)
+    if tokenizer is None:
+        return _load_tokenizer_json_counter(tokenizer_id, token=token)
+
+    def count_tokens(text: str) -> int:
+        encoded = tokenizer(text, add_special_tokens=False)
+        return len(encoded["input_ids"])
+
+    return count_tokens
+
+
+def _load_hf_auto_tokenizer(tokenizer_id: str, *, token: str | None) -> object | None:
+    from transformers import AutoProcessor, AutoTokenizer
+
     tokenizer = None
     try:
         processor = AutoProcessor.from_pretrained(tokenizer_id, token=token)
@@ -141,16 +153,35 @@ def _load_token_counter(tokenizer_id: str) -> Callable[[str], int]:
             tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, token=token)
         except Exception as exc:
             if "PyPreTokenizerTypeWrapper" not in str(exc):
-                raise
-            tokenizer = AutoTokenizer.from_pretrained(
-                tokenizer_id,
-                token=token,
-                use_fast=False,
-            )
+                return None
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    tokenizer_id,
+                    token=token,
+                    use_fast=False,
+                )
+            except Exception:
+                return None
+    return tokenizer
+
+
+def _load_tokenizer_json_counter(
+    tokenizer_id: str,
+    *,
+    token: str | None,
+) -> Callable[[str], int]:
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+
+    tokenizer_path = hf_hub_download(
+        repo_id=tokenizer_id,
+        filename="tokenizer.json",
+        token=token,
+    )
+    tokenizer = Tokenizer.from_file(tokenizer_path)
 
     def count_tokens(text: str) -> int:
-        encoded = tokenizer(text, add_special_tokens=False)
-        return len(encoded["input_ids"])
+        return len(tokenizer.encode(text, add_special_tokens=False).ids)
 
     return count_tokens
 
