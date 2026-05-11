@@ -246,9 +246,18 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
     act_order_text = " + act-order" if _resolve_act_order(gptq_cfg) else ""
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
     rtn_text = "" if rtn_backend == "native" else f" + {rtn_backend}-rtn"
+    fallback_rtn_backend = _resolve_fallback_rtn_backend(gptq_cfg)
+    fallback_text = (
+        ""
+        if fallback_rtn_backend == rtn_backend
+        else f" + {fallback_rtn_backend}-fallback"
+    )
     qep_cfg = _resolve_qep_config(gptq_cfg)
     qep_text = "" if not qep_cfg.enabled else f" + qep(alpha={qep_cfg.alpha:g})"
-    return f"{bit_text}  |  GPTQ materialized layerwise {group_text}{act_order_text}{qep_text}{rtn_text}"
+    return (
+        f"{bit_text}  |  GPTQ materialized layerwise "
+        f"{group_text}{act_order_text}{qep_text}{rtn_text}{fallback_text}"
+    )
 
 
 def run_gptq_quantization(
@@ -323,6 +332,7 @@ def run_gptq_quantization(
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
     act_order = _resolve_act_order(gptq_cfg)
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
+    fallback_rtn_backend = _resolve_fallback_rtn_backend(gptq_cfg)
     qep_cfg = _resolve_qep_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
@@ -353,7 +363,7 @@ def run_gptq_quantization(
             module_config=config_by_name[name],
             mse=mse,
             row_chunk_size=rtn_row_chunk_size,
-            rtn_backend=rtn_backend,
+            rtn_backend=fallback_rtn_backend,
             k_cfg=k_cfg,
         )
         total_params += int(weight.numel())
@@ -487,6 +497,7 @@ def run_gptq_quantization(
             "cache_device": cache_device,
             "rtn_row_chunk_size": rtn_row_chunk_size,
             "rtn_backend": rtn_backend,
+            "fallback_rtn_backend": fallback_rtn_backend,
             "sequential_groups": sequential_groups,
             "act_order": act_order,
             "qep": {
@@ -510,7 +521,7 @@ def run_gptq_quantization(
         meta["weight_schedule"] = schedule_meta
     if selection_guard["protected_module_patterns"]:
         meta["selection_guard"] = selection_guard
-    if rtn_backend == "llama_k":
+    if rtn_backend == "llama_k" or fallback_rtn_backend == "llama_k":
         meta["gptq"]["llama_k_rtn"] = _llama_k_rtn_meta(k_cfg)
     return model, meta
 
@@ -709,6 +720,12 @@ def _resolve_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
     if backend in {"llama_k", "llama-k", "k"}:
         return "llama_k"
     raise ValueError(f"Unsupported gptq.rtn_backend: {backend!r}")
+
+
+def _resolve_fallback_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
+    if "fallback_rtn_backend" not in gptq_cfg:
+        return _resolve_rtn_backend(gptq_cfg)
+    return _resolve_rtn_backend({"rtn_backend": gptq_cfg["fallback_rtn_backend"]})
 
 
 def _resolve_act_order(gptq_cfg: dict[str, Any]) -> bool:
