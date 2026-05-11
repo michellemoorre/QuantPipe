@@ -41,7 +41,7 @@ SENSITIVITY_TARGETS = [
     "diag_hessian_rel_error_q4",
     "full_diag_H_error_gap_q4",
     "byte_efficiency_q4_to_q5",
-    "is_ud_high_bit",
+    "is_xl_reference_high_bit",
 ]
 GEOMETRY_TARGETS = [
     "input_top1pct_jaccard_A",
@@ -53,7 +53,7 @@ GEOMETRY_TARGETS = [
     "row_norm_effective_rank_fraction",
     "group_scale_cv",
     "sym_asym_error_ratio",
-    "assigned_bit_ud_q4_k_xl_gguf",
+    "assigned_bit_xl_reference",
 ]
 TARGETS = SENSITIVITY_TARGETS + GEOMETRY_TARGETS
 
@@ -134,8 +134,12 @@ def join_run(run: DiagnosticRun) -> list[dict[str, Any]]:
         ):
             if key in tensor:
                 merged[key] = tensor.get(key)
-        assigned_bit = maybe_float(merged.get("assigned_bit_ud_q4_k_xl_gguf"))
-        merged["is_ud_high_bit"] = (
+        assigned_bit = first_float(
+            merged.get("assigned_bit_ud_q4_k_xl_gguf"),
+            merged.get("assigned_bit_gptq_qep_xl"),
+        )
+        merged["assigned_bit_xl_reference"] = assigned_bit
+        merged["is_xl_reference_high_bit"] = (
             1.0 if assigned_bit is not None and assigned_bit >= 5.0 else
             0.0 if assigned_bit is not None else
             None
@@ -274,7 +278,7 @@ def write_markdown(
             f"{fmt(mean(source_rows, 'raw_offdiag_energy_G'))} | "
             f"{fmt(mean(source_rows, 'input_offdiag_energy_A'))} | "
             f"{fmt(mean(source_rows, 'kfac_offdiag_proxy'))} | "
-            f"{fmt(mean(source_rows, 'is_ud_high_bit'))} |"
+            f"{fmt(mean(source_rows, 'is_xl_reference_high_bit'))} |"
         )
     lines.extend(
         [
@@ -289,7 +293,7 @@ def write_markdown(
         for family, family_rows in grouped(source_rows, "module_family").items():
             lines.append(
                 f"| {source} | {family} | {len(family_rows)} | "
-                f"{fmt(mean(family_rows, 'is_ud_high_bit'))} | "
+                f"{fmt(mean(family_rows, 'is_xl_reference_high_bit'))} | "
                 f"{fmt(mean(family_rows, 'corr_offdiag_energy_G'))} | "
                 f"{fmt(mean(family_rows, 'raw_offdiag_energy_G'))} | "
                 f"{fmt(mean(family_rows, 'effective_rank_fraction_G'))} | "
@@ -304,12 +308,12 @@ def write_markdown(
             "",
             "## Assigned Bit Summary",
             "",
-            "| source | UD XL bit | rows | corr G | input offdiag A | K-FAC proxy | q4 H error | full-vs-diag gap |",
+            "| source | XL reference bit | rows | corr G | input offdiag A | K-FAC proxy | q4 H error | full-vs-diag gap |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for source, source_rows in grouped(rows, "data_source").items():
-        for bit, bit_rows in grouped_by_numeric(source_rows, "assigned_bit_ud_q4_k_xl_gguf").items():
+        for bit, bit_rows in grouped_by_numeric(source_rows, "assigned_bit_xl_reference").items():
             lines.append(
                 f"| {source} | {fmt(bit)} | {len(bit_rows)} | "
                 f"{fmt(mean(bit_rows, 'corr_offdiag_energy_G'))} | "
@@ -366,7 +370,7 @@ def write_markdown(
         lines.append(
             f"| {row.get('data_source')} | {row.get('layer_index')} | "
             f"`{row.get('module_name')}` | {row.get('module_family')} | "
-            f"{fmt(row.get('assigned_bit_ud_q4_k_xl_gguf'))} | "
+            f"{fmt(row.get('assigned_bit_xl_reference'))} | "
             f"{fmt(row.get('full_diag_H_error_gap_q4'))} | "
             f"{fmt(row.get('hessian_rel_error_q4'))} | "
             f"{fmt(row.get('corr_offdiag_energy_G'))} | "
@@ -450,6 +454,14 @@ def mean(rows: list[dict[str, Any]], key: str) -> float | None:
 def maybe_float(value: Any) -> float | None:
     if is_number(value):
         return float(value)
+    return None
+
+
+def first_float(*values: Any) -> float | None:
+    for value in values:
+        parsed = maybe_float(value)
+        if parsed is not None:
+            return parsed
     return None
 
 
