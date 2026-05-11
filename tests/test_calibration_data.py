@@ -158,7 +158,7 @@ def test_long_prompt_answer_block_repairs_to_atomic_pairs() -> None:
     prompt_answer_lines = []
     for index in range(30):
         prompt_answer_lines.append(
-            f"Simplify x**{index}*x assuming x is positive."
+            f"Simplify x**{index}*x assuming x is positive and return only the answer."
         )
         prompt_answer_lines.append(f"x**{index + 1}")
     text = "\n".join(prompt_answer_lines)
@@ -177,11 +177,11 @@ def test_long_prompt_answer_block_repairs_to_atomic_pairs() -> None:
 def test_long_multiline_block_repairs_to_line_records() -> None:
     lines = [
         "A concise title for the first unrelated record",
-        "This is a long paragraph for the first unrelated record. " * 12,
+        "This is a long paragraph for the first unrelated record. " * 18,
         "A concise title for the second unrelated record",
-        "This is a long paragraph for the second unrelated record. " * 12,
+        "This is a long paragraph for the second unrelated record. " * 18,
         "A concise title for the third unrelated record",
-        "This is a long paragraph for the third unrelated record. " * 12,
+        "This is a long paragraph for the third unrelated record. " * 18,
     ]
 
     result = build_bartowski_atomic_samples(
