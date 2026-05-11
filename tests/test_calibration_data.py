@@ -152,3 +152,59 @@ def test_bartowski_default_leaves_boundary_gap_between_head_and_tail() -> None:
     assert all(sample.line_start != 2481 for sample in result.samples)
     assert result.samples[-1].region == "tail"
     assert result.samples[-1].line_start == 2482
+
+
+def test_long_prompt_answer_block_repairs_to_atomic_pairs() -> None:
+    prompt_answer_lines = []
+    for index in range(30):
+        prompt_answer_lines.append(
+            f"Simplify x**{index}*x assuming x is positive."
+        )
+        prompt_answer_lines.append(f"x**{index + 1}")
+    text = "\n".join(prompt_answer_lines)
+
+    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+
+    assert result.repaired["prompt_answer_lines"] == 1
+    assert result.repaired["prompt_answer_line_samples"] == 30
+    assert len(result.samples) == 30
+    assert result.samples[0].text == (
+        "Simplify x**0*x assuming x is positive.\nx**1"
+    )
+    assert {sample.split_strategy for sample in result.samples} == {"hybrid"}
+
+
+def test_long_multiline_block_repairs_to_line_records() -> None:
+    lines = [
+        "A concise title for the first unrelated record",
+        "This is a long paragraph for the first unrelated record. " * 12,
+        "A concise title for the second unrelated record",
+        "This is a long paragraph for the second unrelated record. " * 12,
+        "A concise title for the third unrelated record",
+        "This is a long paragraph for the third unrelated record. " * 12,
+    ]
+
+    result = build_bartowski_atomic_samples(
+        "\n".join(lines),
+        head_end_line=5,
+        tail_start_line=999,
+        min_chars=1,
+        tiny_chars=1,
+    )
+
+    assert result.repaired["long_multiline_records"] == 1
+    assert len(result.samples) == 6
+    assert [sample.line_start for sample in result.samples] == [0, 1, 2, 3, 4, 5]
+
+
+def test_boundary_glue_sample_is_dropped() -> None:
+    text = (
+        "Hand in hand, ship and breeze blew on. "
+        + "A long middle sentence. " * 300
+        + "CORSO RESCUE DIVER - DIVENTA UN SUB PREPARATO ALLE EMERGENZE"
+    )
+
+    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+
+    assert result.samples == []
+    assert result.dropped["boundary_glue"] == 1

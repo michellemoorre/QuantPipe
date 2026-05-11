@@ -103,6 +103,11 @@ writes atomic JSONL rows before any tokenizer/window packing:
 - Hygiene filtering is intentionally minimal: empty rows, tiny non-code rows,
   repeated-line garbage, mojibake, whitespace garbage, and exact normalized
   duplicates.
+- Long-record repair is explicit and reported separately. It currently handles
+  two narrow cases: generated prompt/answer line groups inside one blank block,
+  and long multi-line blocks that are better treated as physical line records.
+  Known boundary-glue artifacts are dropped with a dedicated `boundary_glue`
+  reason instead of being silently merged into neighboring samples.
 
 Current generated artifacts live under the workspace-level results folder:
 

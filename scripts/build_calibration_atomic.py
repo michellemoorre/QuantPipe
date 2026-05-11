@@ -84,6 +84,8 @@ def main() -> int:
         merged=merged,
         bartowski_dropped=bartowski.dropped,
         mlx_dropped=mlx.dropped,
+        bartowski_repaired=bartowski.repaired,
+        mlx_repaired=mlx.repaired,
         bartowski_raw_span_count=bartowski.raw_span_count,
         mlx_raw_span_count=mlx.raw_span_count,
         exact=exact,
@@ -340,6 +342,8 @@ def _build_summary(
     merged: list[AtomicSample],
     bartowski_dropped: dict[str, int],
     mlx_dropped: dict[str, int],
+    bartowski_repaired: dict[str, int],
+    mlx_repaired: dict[str, int],
     bartowski_raw_span_count: int,
     mlx_raw_span_count: int,
     exact: dict[str, object],
@@ -384,8 +388,10 @@ def _build_summary(
         "filters": {
             "bartowski_raw_span_count": bartowski_raw_span_count,
             "bartowski_dropped": bartowski_dropped,
+            "bartowski_repaired": bartowski_repaired,
             "mlx_raw_span_count": mlx_raw_span_count,
             "mlx_dropped": mlx_dropped,
+            "mlx_repaired": mlx_repaired,
         },
         "exact_overlap": exact,
         "near_overlap": {
@@ -534,6 +540,15 @@ def _render_markdown(summary: dict[str, object]) -> str:
             "| mlx_v5 | "
             f"{filters['mlx_raw_span_count']} | "
             f"`{json.dumps(filters['mlx_dropped'], ensure_ascii=False)}` |",
+            "",
+            "## Repairs",
+            "",
+            "| source | repairs |",
+            "|---|---|",
+            "| bartowski_v5 | "
+            f"`{json.dumps(filters['bartowski_repaired'], ensure_ascii=False)}` |",
+            "| mlx_v5 | "
+            f"`{json.dumps(filters['mlx_repaired'], ensure_ascii=False)}` |",
             "",
             "## Length Summary",
             "",

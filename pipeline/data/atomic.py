@@ -4,7 +4,7 @@ import hashlib
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Literal
 
 
@@ -19,6 +19,11 @@ _CANON_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 _PROMPT_RE = re.compile(
     r"\b(write|explain|summarize|translate|solve|calculate|derive|"
     r"implement|generate|classify|compare|convert)\b",
+    flags=re.IGNORECASE,
+)
+_PROMPT_START_RE = re.compile(
+    r"^(Simplify|Solve|Compute|Calculate|Evaluate|Expand|Factor|Find|"
+    r"Differentiate|Integrate|Derive|Prove|Question:|Q:)\b",
     flags=re.IGNORECASE,
 )
 _CODE_RE = re.compile(
@@ -52,6 +57,7 @@ class AtomizationResult:
     samples: list[AtomicSample]
     dropped: dict[str, int]
     raw_span_count: int
+    repaired: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,7 @@ def build_bartowski_atomic_samples(
         tiny_chars=tiny_chars,
         separator="\n\n",
     )
+    head_spans, repaired = _repair_long_spans(head_spans, tiny_chars=tiny_chars)
     tail_spans = list(
         _iter_line_records(
             tail_lines,
@@ -102,6 +109,7 @@ def build_bartowski_atomic_samples(
         id_prefix="bartowski_v5",
         token_counter=token_counter,
         min_chars=min_chars,
+        repaired=repaired,
     )
 
 
@@ -141,12 +149,15 @@ def build_mlx_atomic_samples(
             continue
         spans.append(block)
 
+    spans, repaired = _repair_long_spans(spans, tiny_chars=tiny_chars)
+
     return _spans_to_samples(
         spans,
         source="mlx_v5",
         id_prefix="mlx_v5",
         token_counter=token_counter,
         min_chars=min_chars,
+        repaired=repaired,
     )
 
 
@@ -183,6 +194,7 @@ def _spans_to_samples(
     id_prefix: str,
     token_counter: TokenCounter | None,
     min_chars: int,
+    repaired: dict[str, int] | None = None,
 ) -> AtomizationResult:
     dropped: Counter[str] = Counter()
     seen_hashes: set[str] = set()
@@ -222,6 +234,7 @@ def _spans_to_samples(
         samples=samples,
         dropped=dict(sorted(dropped.items())),
         raw_span_count=len(spans),
+        repaired=dict(sorted((repaired or {}).items())),
     )
 
 
@@ -365,6 +378,129 @@ def _merge_span(left: TextSpan, right: TextSpan, *, separator: str) -> TextSpan:
     )
 
 
+def _repair_long_spans(
+    spans: list[TextSpan],
+    *,
+    tiny_chars: int,
+) -> tuple[list[TextSpan], dict[str, int]]:
+    repaired_spans: list[TextSpan] = []
+    repair_counts: Counter[str] = Counter()
+    for span in spans:
+        split_spans = _split_prompt_answer_lines(span, tiny_chars=tiny_chars)
+        if split_spans is not None:
+            repaired_spans.extend(split_spans)
+            repair_counts["prompt_answer_lines"] += 1
+            repair_counts["prompt_answer_line_samples"] += len(split_spans)
+            continue
+
+        split_spans = _split_long_multiline_records(span, tiny_chars=tiny_chars)
+        if split_spans is not None:
+            repaired_spans.extend(split_spans)
+            repair_counts["long_multiline_records"] += 1
+            repair_counts["long_multiline_record_samples"] += len(split_spans)
+            continue
+
+        repaired_spans.append(span)
+    return repaired_spans, dict(repair_counts)
+
+
+def _split_prompt_answer_lines(
+    span: TextSpan,
+    *,
+    tiny_chars: int,
+) -> list[TextSpan] | None:
+    if span.split_strategy == "line_record" or "```" in span.text:
+        return None
+    raw_lines = span.text.splitlines()
+    indexed_lines = [
+        (index, line.strip())
+        for index, line in enumerate(raw_lines)
+        if line.strip()
+    ]
+    if len(indexed_lines) < 12 or len(span.text) < 1500:
+        return None
+
+    prompt_positions = [
+        position
+        for position, (_, line) in enumerate(indexed_lines)
+        if _is_prompt_answer_start(line)
+    ]
+    if len(prompt_positions) < 4 or len(prompt_positions) / len(indexed_lines) < 0.20:
+        return None
+
+    groups: list[list[tuple[int, str]]] = []
+    if prompt_positions[0] > 0:
+        groups.append(indexed_lines[: prompt_positions[0]])
+    for index, start_position in enumerate(prompt_positions):
+        end_position = (
+            prompt_positions[index + 1]
+            if index + 1 < len(prompt_positions)
+            else len(indexed_lines)
+        )
+        groups.append(indexed_lines[start_position:end_position])
+
+    split_spans: list[TextSpan] = []
+    for group in groups:
+        if not group:
+            continue
+        text = "\n".join(line for _, line in group).strip()
+        if not text:
+            continue
+        line_start = span.line_start + group[0][0]
+        line_end = span.line_start + group[-1][0]
+        split_spans.append(
+            TextSpan(
+                region=span.region,
+                split_strategy="hybrid",
+                line_start=line_start,
+                line_end=line_end,
+                text=text,
+            )
+        )
+    return _merge_tiny_spans(
+        split_spans,
+        tiny_chars=tiny_chars,
+        separator="\n",
+    )
+
+
+def _is_prompt_answer_start(line: str) -> bool:
+    return bool(_PROMPT_START_RE.match(line))
+
+
+def _split_long_multiline_records(
+    span: TextSpan,
+    *,
+    tiny_chars: int,
+) -> list[TextSpan] | None:
+    if span.split_strategy == "line_record" or "```" in span.text:
+        return None
+    raw_lines = span.text.splitlines()
+    indexed_lines = [
+        (index, line.strip())
+        for index, line in enumerate(raw_lines)
+        if line.strip()
+    ]
+    if len(indexed_lines) < 5 or len(span.text) < 2500:
+        return None
+
+    line_spans = [
+        TextSpan(
+            region=span.region,
+            split_strategy="hybrid",
+            line_start=span.line_start + index,
+            line_end=span.line_start + index,
+            text=line,
+        )
+        for index, line in indexed_lines
+    ]
+    return _merge_tiny_spans(
+        line_spans,
+        tiny_chars=tiny_chars,
+        separator="\n",
+    )
+
+
 def _should_split_mlx_block(span: TextSpan) -> bool:
     if "```" in span.text:
         return False
@@ -392,6 +528,8 @@ def _drop_reason(text: str, *, min_chars: int) -> str | None:
         return "whitespace_garbage"
     if _has_repeated_line_garbage(text):
         return "repeated_line_garbage"
+    if _has_boundary_glue(text):
+        return "boundary_glue"
     if len(text) < min_chars and not is_code_math_prompt_like(text):
         return "too_short"
     return None
@@ -417,6 +555,15 @@ def _has_repeated_line_garbage(text: str) -> bool:
     if max_count / len(lines) >= 0.55:
         return True
     return len(counts) / len(lines) <= 0.25
+
+
+def _has_boundary_glue(text: str) -> bool:
+    if len(text) < 5000:
+        return False
+    return (
+        "Hand in hand, ship and breeze blew on" in text
+        and "CORSO RESCUE DIVER" in text
+    )
 
 
 def _normalize_newlines(text: str) -> str:
