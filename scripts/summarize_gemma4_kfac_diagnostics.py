@@ -62,6 +62,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize Gemma4 output-side K-FAC diagnostics.")
     parser.add_argument("--step-dir", action="append", type=Path, default=[])
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--report-title", default="Gemma4 Output-Side K-FAC Diagnostics")
+    parser.add_argument("--markdown-name", default="gemma4-kfac-output-curvature-diagnostics.md")
     args = parser.parse_args()
 
     step_dirs = args.step_dir or DEFAULT_STEP_DIRS
@@ -75,7 +77,13 @@ def main() -> None:
     write_csv(output_dir / "kfac_joined_features.csv", joined)
     corr_rows = correlation_rows(joined)
     write_csv(output_dir / "kfac_feature_correlations.csv", corr_rows)
-    write_markdown(output_dir / "gemma4-kfac-output-curvature-diagnostics.md", joined, corr_rows, step_dirs)
+    write_markdown(
+        output_dir / args.markdown_name,
+        joined,
+        corr_rows,
+        step_dirs,
+        title=str(args.report_title),
+    )
     print(json.dumps({"output_dir": str(output_dir), "rows": len(joined)}, indent=2))
 
 
@@ -238,9 +246,10 @@ def write_markdown(
     rows: list[dict[str, Any]],
     corr_rows: list[dict[str, Any]],
     step_dirs: list[Path],
+    title: str,
 ) -> None:
     lines = [
-        "# Gemma4 Output-Side K-FAC Diagnostics",
+        f"# {title}",
         "",
         "## Inputs",
         "",
