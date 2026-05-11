@@ -26,6 +26,11 @@ diagnose:
     cache_device: cpu
     compute_damage: true
     compute_output_curvature: true
+    output_curvature_compute_normalized_grad: true
+    output_curvature_compute_weighted_input: true
+    output_curvature_compute_true_output: true
+    output_curvature_weighted_input_max_tokens: 1024
+    output_curvature_weighted_damage_bits: [4]
     max_tokens_per_site: 8192
     damage_max_tokens: 1024
     damage_bits: [3, 4, 5, 6]

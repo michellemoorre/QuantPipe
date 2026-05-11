@@ -32,6 +32,14 @@ FEATURES = [
     "diag_cv_G",
     "effective_rank_fraction_G",
     "participation_rank_G",
+    "corr_offdiag_energy_G_emp_norm",
+    "effective_rank_fraction_G_emp_norm",
+    "diag_cv_A_emp",
+    "diag_cv_A_true_scalar",
+    "diag_effective_rank_fraction_A_emp",
+    "diag_effective_rank_fraction_A_true_scalar",
+    "hessian_rel_error_q4_A_emp",
+    "hessian_rel_error_q4_A_true_scalar",
     "input_offdiag_energy_A",
     "input_effective_rank_fraction_A",
     "kfac_offdiag_proxy",
@@ -39,6 +47,10 @@ FEATURES = [
 SENSITIVITY_TARGETS = [
     "hessian_rel_error_q4",
     "diag_hessian_rel_error_q4",
+    "hessian_rel_error_q4_A_baseline_tail",
+    "hessian_rel_error_q4_A_maca",
+    "hessian_rel_error_q4_A_emp",
+    "hessian_rel_error_q4_A_true_scalar",
     "full_diag_H_error_gap_q4",
     "byte_efficiency_q4_to_q5",
     "is_xl_reference_high_bit",
@@ -292,6 +304,30 @@ def write_markdown(
     lines.extend(
         [
             "",
+            "## Estimator Ablation Summary",
+            "",
+            "| source | rows | corr G | corr G norm | q4 baseline A | q4 MaCa A | q4 empirical-weighted A | q4 true-scalar A | erank A emp | erank A true | true output trace |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for source, source_rows in grouped(rows, "data_source").items():
+        module_rows = [row for row in source_rows if row.get("module_family") != "lm_head"]
+        true_rows = [row for row in source_rows if row.get("curvature_kind") == "true_fisher_output"]
+        lines.append(
+            f"| {source} | {len(module_rows)} | "
+            f"{fmt(mean(module_rows, 'corr_offdiag_energy_G'))} | "
+            f"{fmt(mean(module_rows, 'corr_offdiag_energy_G_emp_norm'))} | "
+            f"{fmt(mean(module_rows, 'hessian_rel_error_q4_A_baseline_tail'))} | "
+            f"{fmt(mean(module_rows, 'hessian_rel_error_q4_A_maca'))} | "
+            f"{fmt(mean(module_rows, 'hessian_rel_error_q4_A_emp'))} | "
+            f"{fmt(mean(module_rows, 'hessian_rel_error_q4_A_true_scalar'))} | "
+            f"{fmt(mean(module_rows, 'diag_effective_rank_fraction_A_emp'))} | "
+            f"{fmt(mean(module_rows, 'diag_effective_rank_fraction_A_true_scalar'))} | "
+            f"{fmt(mean(true_rows, 'true_fisher_trace_mean'))} |"
+        )
+    lines.extend(
+        [
+            "",
             "## Family Summary",
             "",
             "| source | family | rows | high-bit share | corr G | raw G | erank G | input offdiag A | K-FAC proxy | q4 H error | full-vs-diag gap | top5 Jaccard A |",
@@ -369,6 +405,29 @@ def write_markdown(
     lines.extend(
         [
             "",
+            "## Top Weighted-A q4 Damage",
+            "",
+            "| estimator | source | layer | module | family | q4 damage | baseline q4 | corr G | corr G norm |",
+            "|---|---|---:|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for key, label in (
+        ("hessian_rel_error_q4_A_emp", "A_emp"),
+        ("hessian_rel_error_q4_A_true_scalar", "A_true_scalar"),
+        ("hessian_rel_error_q4_A_maca", "A_maca"),
+    ):
+        for row in top_rows(rows, key, limit=10):
+            lines.append(
+                f"| {label} | {row.get('data_source')} | {row.get('layer_index')} | "
+                f"`{row.get('module_name')}` | {row.get('module_family')} | "
+                f"{fmt(row.get(key))} | "
+                f"{fmt(row.get('hessian_rel_error_q4_A_baseline_tail'))} | "
+                f"{fmt(row.get('corr_offdiag_energy_G'))} | "
+                f"{fmt(row.get('corr_offdiag_energy_G_emp_norm'))} |"
+            )
+    lines.extend(
+        [
+            "",
             "## Top Full-vs-Diagonal Hessian Gap",
             "",
             "| source | layer | module | family | bit | full-vs-diag gap | q4 H error | corr G | input offdiag A | K-FAC proxy |",
@@ -419,6 +478,9 @@ def write_markdown(
             "",
             "- `G` is collected from output gradients under next-token CE loss.",
             "- `corr_offdiag_energy_G` measures output-channel correlation after diagonal normalization.",
+            "- `G_emp_norm` repeats the same output-gradient covariance after unit-normalising each per-token gradient vector.",
+            "- `A_emp` weights each input token by `||g_emp||^2`; `A_true_scalar` weights it by `1 - ||p||^2`; `A_maca` gives each sequence equal mass.",
+            "- `G_true` rows are closed-form output-layer True Fisher diagnostics over the final-token distribution, with a sampled vocabulary submatrix for spectrum/offdiag metrics.",
             "- `kfac_offdiag_proxy` combines input-side `A` offdiag with output-side `G` offdiag for modules that have a known input site.",
         ]
     )

@@ -520,6 +520,10 @@ def _collect_layer_output_curvature(
     row_sample_seed = int(config.get("output_curvature_row_sample_seed", 42))
     eps = float(config.get("output_curvature_eps", 1.0e-12))
     compute_matrix = bool(config.get("output_curvature_compute_matrix", True))
+    compute_normalized_grad = bool(config.get("output_curvature_compute_normalized_grad", False))
+    compute_weighted_input = bool(config.get("output_curvature_compute_weighted_input", False))
+    compute_true_output = bool(config.get("output_curvature_compute_true_output", False))
+    true_output_layer_index = int(config.get("output_curvature_true_output_layer_index", 0))
     energy_points = _output_curvature_energy_points(config=config)
 
     for target in targets:
@@ -551,8 +555,57 @@ def _collect_layer_output_curvature(
         for target in targets
         if compute_matrix and int(target["row_indices"].numel()) > 1
     }
+    norm_diag_sums = {
+        str(target["module_name"]): torch.zeros(
+            int(target["rows_total"]),
+            device=device,
+            dtype=torch.float32,
+        )
+        for target in targets
+        if compute_normalized_grad
+    }
+    norm_full_sums = {
+        str(target["module_name"]): torch.zeros(
+            (int(target["row_indices"].numel()), int(target["row_indices"].numel())),
+            device=device,
+            dtype=torch.float32,
+        )
+        for target in targets
+        if compute_normalized_grad and compute_matrix and int(target["row_indices"].numel()) > 1
+    }
     token_counts = {str(target["module_name"]): 0 for target in targets}
+    norm_token_counts = {str(target["module_name"]): 0 for target in targets}
+    weighted_inputs = {
+        str(target["module_name"]): _WeightedInputAccumulator(
+            module=target["module"],
+            config=config,
+        )
+        for target in targets
+        if compute_weighted_input
+    }
+    pending_inputs: dict[str, Any] = {}
+    true_scalar_state: dict[str, Any] = {}
+    true_output_accumulator = None
+    if compute_true_output and layer_index == true_output_layer_index:
+        true_output_accumulator = _TrueOutputFisherAccumulator(
+            model=model,
+            config=config,
+            device=device,
+        )
     handles = []
+
+    def make_pre_hook(module_name: str):
+        def hook(_module: Any, inputs: tuple[Any, ...]) -> None:
+            if module_name not in weighted_inputs:
+                return
+            from pipeline.quantization.gptq import _flatten_module_input
+
+            flat = _flatten_module_input(inputs)
+            if flat is None:
+                return
+            pending_inputs[module_name] = flat.detach().reshape(-1, flat.shape[-1]).to(dtype=torch.float32)
+
+        return hook
 
     def make_hook(module_name: str, row_indices_cpu: Any):
         row_indices_by_device: dict[str, Any] = {}
@@ -577,6 +630,29 @@ def _collect_layer_output_curvature(
                     selected = flat.index_select(1, row_idx)
                     full_sums[module_name].add_(selected.t().matmul(selected))
                 token_counts[module_name] += int(flat.shape[0])
+                if module_name in norm_diag_sums:
+                    norm = flat.norm(dim=1)
+                    keep = norm > eps
+                    if bool(keep.any().item()):
+                        unit = flat[keep] / norm[keep].clamp_min(eps).unsqueeze(1)
+                        norm_diag_sums[module_name].add_(unit.square().sum(dim=0))
+                        if module_name in norm_full_sums:
+                            dev_key = f"norm:{flat.device}"
+                            row_idx = row_indices_by_device.get(dev_key)
+                            if row_idx is None:
+                                row_idx = row_indices_cpu.to(device=flat.device)
+                                row_indices_by_device[dev_key] = row_idx
+                            selected = unit.index_select(1, row_idx)
+                            norm_full_sums[module_name].add_(selected.t().matmul(selected))
+                        norm_token_counts[module_name] += int(unit.shape[0])
+                weighted = weighted_inputs.get(module_name)
+                module_input = pending_inputs.pop(module_name, None)
+                if weighted is not None and module_input is not None:
+                    weighted.add_sample(
+                        x=module_input,
+                        grad=flat,
+                        true_scalar=true_scalar_state.get("value"),
+                    )
 
             tracked.register_hook(collect_grad)
             return tracked
@@ -584,6 +660,8 @@ def _collect_layer_output_curvature(
         return hook
 
     for target in targets:
+        if compute_weighted_input:
+            handles.append(target["module"].register_forward_pre_hook(make_pre_hook(str(target["module_name"]))))
         handles.append(
             target["module"].register_forward_hook(
                 make_hook(str(target["module_name"]), target["row_indices"])
@@ -602,6 +680,8 @@ def _collect_layer_output_curvature(
             ):
                 labels = _labels_from_batch(batch, device=device)
                 model.zero_grad(set_to_none=True)
+                true_scalar_state.clear()
+                pending_inputs.clear()
                 loss = _forward_decoder_tail_loss(
                     model=model,
                     decoder_parent=decoder_parent,
@@ -610,6 +690,8 @@ def _collect_layer_output_curvature(
                     sample=sample,
                     labels=labels,
                     device=device,
+                    true_scalar_sink=true_scalar_state if compute_weighted_input else None,
+                    true_output_accumulator=true_output_accumulator,
                 )
                 loss.backward()
                 del loss, labels
@@ -634,6 +716,24 @@ def _collect_layer_output_curvature(
             spectrum_rows=spectrum_rows,
             energy_points=energy_points,
         )
+        if module_name in norm_diag_sums:
+            stats.update(
+                _prefix_metric_names(
+                    _output_curvature_summary(
+                        diag_sum=norm_diag_sums[module_name],
+                        full_sum=norm_full_sums.get(module_name),
+                        token_count=norm_token_counts[module_name],
+                        row_indices=target["row_indices"],
+                        eps=eps,
+                        top_k=spectrum_top_k,
+                        spectrum_rows=spectrum_rows,
+                        energy_points=energy_points,
+                    ),
+                    "G_emp_norm",
+                )
+            )
+        if module_name in weighted_inputs:
+            stats.update(weighted_inputs[module_name].summary())
         rows.append(
             _json_sanitize(
                 {
@@ -656,10 +756,214 @@ def _collect_layer_output_curvature(
                 }
             )
         )
-    del diag_sums, full_sums
+    if true_output_accumulator is not None:
+        rows.append(
+            _json_sanitize(
+                {
+                    "data_source": source_name,
+                    "layer_index": None,
+                    "module_name": _resolve_lm_head_name(model=model),
+                    "module_short_name": "lm_head",
+                    "module_family": "lm_head",
+                    "attention_type": None,
+                    "shape": true_output_accumulator.shape(),
+                    "rows_total": true_output_accumulator.rows_total,
+                    "rows_used": int(true_output_accumulator.row_indices.numel()),
+                    "row_mode": true_output_accumulator.row_mode,
+                    "row_sample_seed": true_output_accumulator.row_sample_seed,
+                    "loss": "causal_lm_true_fisher",
+                    "curvature_kind": "true_fisher_output",
+                    **true_output_accumulator.summary(
+                        eps=eps,
+                        top_k=spectrum_top_k,
+                        spectrum_rows=spectrum_rows,
+                        energy_points=energy_points,
+                    ),
+                }
+            )
+        )
+    del diag_sums, full_sums, norm_diag_sums, norm_full_sums, weighted_inputs
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return rows
+
+
+class _WeightedInputAccumulator:
+    def __init__(self, *, module: Any, config: dict[str, Any]) -> None:
+        import torch
+
+        weight = getattr(module, "weight", None)
+        data = getattr(weight, "data", weight)
+        if data is None or not hasattr(data, "ndim") or int(data.ndim) != 2:
+            raise ValueError("Weighted input diagnostics require a 2D module weight.")
+        self.weight = data.detach()
+        self.max_tokens = int(config.get("output_curvature_weighted_input_max_tokens", config.get("damage_max_tokens", 1024)))
+        self.bits = [int(bit) for bit in (config.get("output_curvature_weighted_damage_bits") or [4])]
+        self.row_chunk_size = int(config.get("damage_row_chunk_size", 128))
+        self.symmetric = bool(config.get("damage_symmetric", False))
+        self.default_group_size = int(config.get("damage_group_size", 32))
+        self.group_size_by_bit = {
+            int(k): int(v)
+            for k, v in dict(config.get("damage_group_size_by_bit") or {}).items()
+        }
+        in_dim = int(data.shape[1])
+        self.tokens = 0
+        self.samples = 0
+        self.baseline_diag_sum = torch.zeros(in_dim, dtype=torch.float64)
+        self.maca_diag_sum = torch.zeros(in_dim, dtype=torch.float64)
+        self.emp_diag_sum = torch.zeros(in_dim, dtype=torch.float64)
+        self.true_diag_sum = torch.zeros(in_dim, dtype=torch.float64)
+        self.emp_weight_sum = 0.0
+        self.true_weight_sum = 0.0
+        self.stored_tokens = 0
+        self.x_chunks: list[Any] = []
+        self.emp_weight_chunks: list[Any] = []
+        self.true_weight_chunks: list[Any] = []
+        self.maca_weight_chunks: list[Any] = []
+
+    def add_sample(self, *, x: Any, grad: Any, true_scalar: Any | None) -> None:
+        import torch
+
+        rows = min(int(x.shape[0]), int(grad.shape[0]))
+        if true_scalar is not None:
+            rows = min(rows, int(true_scalar.numel()))
+        if rows <= 0:
+            return
+        x = x[:rows].detach().to(dtype=torch.float32)
+        grad = grad[:rows].detach().to(device=x.device, dtype=torch.float32)
+        emp_weight = grad.square().sum(dim=1)
+        if true_scalar is None:
+            true_weight = torch.zeros(rows, device=x.device, dtype=torch.float32)
+        else:
+            true_weight = true_scalar[:rows].detach().to(device=x.device, dtype=torch.float32).clamp_min(0.0)
+        x2 = x.square()
+        self.baseline_diag_sum.add_(x2.sum(dim=0).double().cpu())
+        self.maca_diag_sum.add_(x2.mean(dim=0).double().cpu())
+        self.emp_diag_sum.add_((x2 * emp_weight.unsqueeze(1)).sum(dim=0).double().cpu())
+        self.true_diag_sum.add_((x2 * true_weight.unsqueeze(1)).sum(dim=0).double().cpu())
+        self.emp_weight_sum += float(emp_weight.sum().item())
+        self.true_weight_sum += float(true_weight.sum().item())
+        self.tokens += rows
+        self.samples += 1
+        remaining = self.max_tokens - self.stored_tokens
+        if remaining > 0:
+            keep = min(rows, remaining)
+            self.x_chunks.append(x[:keep].cpu().contiguous())
+            self.emp_weight_chunks.append(emp_weight[:keep].cpu().contiguous())
+            self.true_weight_chunks.append(true_weight[:keep].cpu().contiguous())
+            self.maca_weight_chunks.append(torch.full((keep,), 1.0 / max(rows, 1), dtype=torch.float32))
+            self.stored_tokens += keep
+
+    def summary(self) -> dict[str, Any]:
+        import torch
+
+        out: dict[str, Any] = {
+            "weighted_A_tokens": int(self.tokens),
+            "weighted_A_samples": int(self.samples),
+            "weighted_A_damage_tokens": int(self.stored_tokens),
+            "emp_weight_sum_A": self.emp_weight_sum,
+            "true_scalar_weight_sum_A": self.true_weight_sum,
+        }
+        out.update(_diag_summary_with_prefix(self.baseline_diag_sum / max(self.tokens, 1), "A_baseline_tail"))
+        out.update(_diag_summary_with_prefix(self.maca_diag_sum / max(self.samples, 1), "A_maca"))
+        if self.emp_weight_sum > 0.0:
+            out.update(_diag_summary_with_prefix(self.emp_diag_sum / self.emp_weight_sum, "A_emp"))
+        if self.true_weight_sum > 0.0:
+            out.update(_diag_summary_with_prefix(self.true_diag_sum / self.true_weight_sum, "A_true_scalar"))
+        if self.x_chunks:
+            x = torch.cat(self.x_chunks, dim=0)
+            weights = {
+                "A_baseline_tail": torch.ones(int(x.shape[0]), dtype=torch.float32),
+                "A_maca": torch.cat(self.maca_weight_chunks, dim=0),
+                "A_emp": torch.cat(self.emp_weight_chunks, dim=0),
+                "A_true_scalar": torch.cat(self.true_weight_chunks, dim=0),
+            }
+            out.update(
+                _weighted_quant_damage(
+                    weight=self.weight,
+                    x=x,
+                    weights_by_label=weights,
+                    bits=self.bits,
+                    symmetric=self.symmetric,
+                    default_group_size=self.default_group_size,
+                    group_size_by_bit=self.group_size_by_bit,
+                    row_chunk_size=self.row_chunk_size,
+                )
+            )
+        return out
+
+
+class _TrueOutputFisherAccumulator:
+    def __init__(self, *, model: Any, config: dict[str, Any], device: str) -> None:
+        import torch
+
+        lm_head = _resolve_lm_head(model=model)
+        weight = getattr(lm_head, "weight", None)
+        data = getattr(weight, "data", weight)
+        if data is None or not hasattr(data, "ndim") or int(data.ndim) != 2:
+            raise ValueError("True output Fisher diagnostics require a 2D lm_head weight.")
+        self.rows_total = int(data.shape[0])
+        self.hidden_dim = int(data.shape[1])
+        self.row_sample_seed = int(config.get("output_curvature_row_sample_seed", 42))
+        matrix_rows = int(config.get("output_curvature_matrix_rows", 2048))
+        row_sample_mode = str(config.get("output_curvature_row_sample", "stride"))
+        self.row_indices = _select_output_curvature_rows(
+            rows_total=self.rows_total,
+            max_rows=matrix_rows,
+            mode=row_sample_mode,
+            seed=self.row_sample_seed,
+            key=_resolve_lm_head_name(model=model),
+        )
+        self.row_mode = "full" if int(self.row_indices.numel()) == self.rows_total else row_sample_mode
+        self.diag_sum = torch.zeros(self.rows_total, device=device, dtype=torch.float32)
+        self.full_sum = torch.zeros(
+            (int(self.row_indices.numel()), int(self.row_indices.numel())),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.true_scalar_sum = 0.0
+        self.tokens = 0
+        self._row_indices_by_device: dict[str, Any] = {}
+
+    def shape(self) -> list[int]:
+        return [self.rows_total, self.hidden_dim]
+
+    def add(self, *, probs: Any, valid: Any) -> None:
+        import torch
+
+        flat_probs = probs.reshape(-1, probs.shape[-1])
+        flat_valid = valid.reshape(-1)
+        if bool(flat_valid.any().item()):
+            flat_probs = flat_probs[flat_valid]
+        else:
+            return
+        self.diag_sum.add_((flat_probs * (1.0 - flat_probs)).sum(dim=0))
+        dev_key = str(flat_probs.device)
+        row_idx = self._row_indices_by_device.get(dev_key)
+        if row_idx is None:
+            row_idx = self.row_indices.to(device=flat_probs.device)
+            self._row_indices_by_device[dev_key] = row_idx
+        selected = flat_probs.index_select(1, row_idx)
+        self.full_sum.diagonal().add_(selected.sum(dim=0))
+        self.full_sum.addmm_(selected.t(), selected, alpha=-1.0, beta=1.0)
+        self.true_scalar_sum += float((1.0 - flat_probs.square().sum(dim=1)).sum().item())
+        self.tokens += int(flat_probs.shape[0])
+
+    def summary(self, *, eps: float, top_k: int, spectrum_rows: int, energy_points: list[int]) -> dict[str, Any]:
+        stats = _output_curvature_summary(
+            diag_sum=self.diag_sum,
+            full_sum=self.full_sum,
+            token_count=self.tokens,
+            row_indices=self.row_indices,
+            eps=eps,
+            top_k=top_k,
+            spectrum_rows=spectrum_rows,
+            energy_points=energy_points,
+        )
+        out = _prefix_metric_names(stats, "G_true")
+        out["true_fisher_tokens"] = int(self.tokens)
+        out["true_fisher_trace_mean"] = self.true_scalar_sum / max(int(self.tokens), 1)
+        return out
 
 
 def _select_output_curvature_targets(
@@ -722,6 +1026,8 @@ def _forward_decoder_tail_loss(
     sample: Any,
     labels: Any,
     device: str,
+    true_scalar_sink: dict[str, Any] | None = None,
+    true_output_accumulator: Any | None = None,
 ) -> Any:
     import torch
     import torch.nn.functional as F
@@ -764,6 +1070,21 @@ def _forward_decoder_tail_loss(
     logits = lm_head(hidden_states).float()
     shift_logits = logits[..., :-1, :].contiguous()
     shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    if true_scalar_sink is not None or true_output_accumulator is not None:
+        with torch.no_grad():
+            probs = torch.softmax(shift_logits.detach(), dim=-1)
+            valid = shift_labels != -100
+            true_scalar_shift = (1.0 - probs.square().sum(dim=-1)) * valid.to(dtype=torch.float32)
+            if true_scalar_sink is not None:
+                true_scalar = torch.zeros(
+                    labels.shape,
+                    device=shift_logits.device,
+                    dtype=torch.float32,
+                )
+                true_scalar[..., :-1] = true_scalar_shift
+                true_scalar_sink["value"] = true_scalar.reshape(-1)
+            if true_output_accumulator is not None:
+                true_output_accumulator.add(probs=probs, valid=valid)
     return F.cross_entropy(
         shift_logits.view(-1, int(shift_logits.shape[-1])),
         shift_labels.view(-1),
@@ -819,6 +1140,14 @@ def _resolve_lm_head(*, model: Any) -> Any:
         except AttributeError:
             continue
     raise ValueError("Could not resolve output embeddings / lm_head for diagnostics.")
+
+
+def _resolve_lm_head_name(*, model: Any) -> str:
+    lm_head = _resolve_lm_head(model=model)
+    for name, module in model.named_modules():
+        if module is lm_head:
+            return name or "lm_head"
+    return "lm_head"
 
 
 def _select_output_curvature_rows(
@@ -948,6 +1277,44 @@ def _output_curvature_summary(
     return out
 
 
+def _prefix_metric_names(stats: dict[str, Any], label: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in stats.items():
+        if key == "grad_tokens":
+            out[f"grad_tokens_{label}"] = value
+        elif key.endswith("_G"):
+            out[f"{key[:-2]}_{label}"] = value
+        elif "_G" in key:
+            out[key.replace("_G", f"_{label}")] = value
+        else:
+            out[f"{key}_{label}"] = value
+    return out
+
+
+def _diag_summary_with_prefix(diag: Any, prefix: str) -> dict[str, Any]:
+    import torch
+
+    diag = diag.detach().to(dtype=torch.float64).cpu().clamp_min(0.0)
+    eps = 1.0e-30
+    total = diag.sum().clamp_min(eps)
+    probs = diag / total
+    entropy = _torch_entropy(probs)
+    dim = max(int(diag.numel()), 1)
+    mean = diag.mean()
+    std = diag.std(unbiased=False)
+    return {
+        f"trace_{prefix}": float(total.item()),
+        f"diag_mean_{prefix}": float(mean.item()),
+        f"diag_std_{prefix}": float(std.item()),
+        f"diag_cv_{prefix}": float((std / mean.clamp_min(eps)).item()),
+        f"diag_entropy_{prefix}": float(entropy.item()),
+        f"diag_entropy_normalized_{prefix}": float((entropy / math.log(max(dim, 2))).item()),
+        f"diag_effective_rank_{prefix}": float(torch.exp(entropy).item()),
+        f"diag_effective_rank_fraction_{prefix}": float(torch.exp(entropy).item() / dim),
+        f"finite_check_{prefix}": bool(torch.isfinite(diag).all().item()),
+    }
+
+
 def _output_curvature_energy_points(*, config: dict[str, Any]) -> list[int]:
     raw = config.get("output_curvature_energy_points")
     if raw is None:
@@ -1017,6 +1384,59 @@ def _quant_damage(
     if 5 in bits and 6 in bits:
         out["error_reduction_q5_to_q6"] = out["hessian_rel_error_q5"] - out["hessian_rel_error_q6"]
         out["byte_efficiency_q5_to_q6"] = out["error_reduction_q5_to_q6"]
+    return out
+
+
+def _weighted_quant_damage(
+    *,
+    weight: Any,
+    x: Any,
+    weights_by_label: dict[str, Any],
+    bits: list[int],
+    symmetric: bool,
+    default_group_size: int,
+    group_size_by_bit: dict[int, int],
+    row_chunk_size: int,
+) -> dict[str, Any]:
+    import torch
+
+    device = x.device
+    w = weight.to(device=device, dtype=torch.float32)
+    labels = list(weights_by_label)
+    weights = {
+        label: weights_by_label[label].to(device=device, dtype=torch.float32).reshape(-1).clamp_min(0.0)
+        for label in labels
+    }
+    signals = {label: 0.0 for label in labels}
+    accum = {
+        label: {bit: 0.0 for bit in bits}
+        for label in labels
+    }
+    for start in range(0, int(w.shape[0]), row_chunk_size):
+        w_chunk = w[start : start + row_chunk_size]
+        y = x.matmul(w_chunk.t()).square()
+        for label, token_weight in weights.items():
+            signals[label] += float((y * token_weight.unsqueeze(1)).sum().item())
+        del y
+        for bit in bits:
+            group_size = group_size_by_bit.get(int(bit), default_group_size)
+            q = _dequantize_groupwise(
+                w_chunk,
+                bits=int(bit),
+                group_size=group_size,
+                symmetric=symmetric,
+            )
+            err = w_chunk - q
+            err_y = x.matmul(err.t()).square()
+            for label, token_weight in weights.items():
+                accum[label][int(bit)] += float((err_y * token_weight.unsqueeze(1)).sum().item())
+            del q, err, err_y
+    out: dict[str, Any] = {}
+    for label in labels:
+        for bit in bits:
+            out[f"hessian_rel_error_q{int(bit)}_{label}"] = (
+                accum[label][int(bit)] / max(signals[label], 1.0e-30)
+            )
     return out
 
 
@@ -1481,6 +1901,21 @@ def _build_top_offenders(
         "top_output_effective_rank_G": _top_rows(
             output_curvature_rows,
             "effective_rank_fraction_G",
+            descending=True,
+        ),
+        "top_output_emp_weighted_A_q4": _top_rows(
+            output_curvature_rows,
+            "hessian_rel_error_q4_A_emp",
+            descending=True,
+        ),
+        "top_output_true_scalar_A_q4": _top_rows(
+            output_curvature_rows,
+            "hessian_rel_error_q4_A_true_scalar",
+            descending=True,
+        ),
+        "top_output_normed_grad_offdiag": _top_rows(
+            output_curvature_rows,
+            "corr_offdiag_energy_G_emp_norm",
             descending=True,
         ),
         "ple_rows": [
