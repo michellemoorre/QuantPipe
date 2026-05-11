@@ -36,7 +36,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--tokenizer", default="google/gemma-4-E4B-it")
     parser.add_argument("--ctx-len", type=int, default=5120)
-    parser.add_argument("--max-windows", type=int, default=32)
+    parser.add_argument("--max-windows", type=int, default=22)
     parser.add_argument("--separator", default="\n\n")
     args = parser.parse_args()
 
