@@ -117,7 +117,13 @@ def test_mlx_atomic_splits_independent_lines_inside_coarse_block() -> None:
         ]
     )
 
-    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+    result = build_bartowski_atomic_samples(
+        text,
+        head_end_line=len(prompt_answer_lines) - 1,
+        tail_start_line=999,
+        min_chars=1,
+        tiny_chars=1,
+    )
 
     assert len(result.samples) == 6
     assert {sample.split_strategy for sample in result.samples} == {"hybrid"}
