@@ -515,6 +515,7 @@ def _collect_layer_output_curvature(
 
     matrix_rows = int(config.get("output_curvature_matrix_rows", 2048))
     spectrum_top_k = int(config.get("output_curvature_top_k", 16))
+    spectrum_rows = int(config.get("output_curvature_spectrum_rows", matrix_rows))
     row_sample_mode = str(config.get("output_curvature_row_sample", "stride"))
     row_sample_seed = int(config.get("output_curvature_row_sample_seed", 42))
     eps = float(config.get("output_curvature_eps", 1.0e-12))
@@ -630,6 +631,7 @@ def _collect_layer_output_curvature(
             row_indices=target["row_indices"],
             eps=eps,
             top_k=spectrum_top_k,
+            spectrum_rows=spectrum_rows,
             energy_points=energy_points,
         )
         rows.append(
@@ -855,6 +857,7 @@ def _output_curvature_summary(
     row_indices: Any,
     eps: float,
     top_k: int,
+    spectrum_rows: int,
     energy_points: list[int],
 ) -> dict[str, Any]:
     import torch
@@ -893,7 +896,18 @@ def _output_curvature_summary(
     corr_offdiag = corr - torch.diag(corr_diag)
     corr_norm = corr.norm().clamp_min(eps)
     offdiag_abs = corr_offdiag.abs()
-    eigvals = torch.linalg.eigvalsh(corr).double()
+    spectrum_matrix = corr
+    spectrum_rows = int(spectrum_rows)
+    if spectrum_rows > 0 and int(corr.shape[0]) > spectrum_rows:
+        spectrum_idx = _select_output_curvature_rows(
+            rows_total=int(corr.shape[0]),
+            max_rows=spectrum_rows,
+            mode="stride",
+            seed=0,
+            key="output_curvature_spectrum",
+        )
+        spectrum_matrix = corr.index_select(0, spectrum_idx).index_select(1, spectrum_idx)
+    eigvals = torch.linalg.eigvalsh(spectrum_matrix).double()
     eigvals_positive = eigvals.clamp_min(0.0)
     eig_sum = eigvals_positive.sum().clamp_min(eps)
     eig_sq_sum = eigvals_positive.square().sum().clamp_min(eps)
@@ -911,6 +925,7 @@ def _output_curvature_summary(
     out.update(
         {
             "matrix_rows_used_G": int(g.shape[0]),
+            "spectrum_rows_used_G": int(spectrum_matrix.shape[0]),
             "raw_offdiag_energy_G": float(raw_offdiag.norm().item() / g_norm.item()),
             "corr_offdiag_energy_G": float(corr_offdiag.norm().item() / corr_norm.item()),
             "corr_diag_energy_fraction_G": diag_fraction,
