@@ -4,6 +4,9 @@ set -euo pipefail
 RAW_DIR="${RAW_DIR:-/workspace/misc/calibration-data/raw}"
 OUT_DIR="${OUT_DIR:-/workspace/logs/calibration-data}"
 TOKENIZER="${TOKENIZER:-google/gemma-4-E4B-it}"
+VIEW_CTX_LEN="${VIEW_CTX_LEN:-5120}"
+VIEW_MAX_WINDOWS="${VIEW_MAX_WINDOWS:-32}"
+VIEW_OUT_DIR="${VIEW_OUT_DIR:-${OUT_DIR}/views_smoke}"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
 MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
 WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
@@ -57,3 +60,10 @@ PY
   --mlx-raw "${RAW_DIR}/mlx_calibration_data_v5_rc.txt" \
   --output-dir "${OUT_DIR}" \
   --tokenizer "${TOKENIZER}"
+
+"${PYTHON}" scripts/build_calibration_views.py \
+  --atomic-dir "${OUT_DIR}" \
+  --output-dir "${VIEW_OUT_DIR}" \
+  --tokenizer "${TOKENIZER}" \
+  --ctx-len "${VIEW_CTX_LEN}" \
+  --max-windows "${VIEW_MAX_WINDOWS}"

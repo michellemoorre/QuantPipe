@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable
+
+
+TokenCounter = Callable[[str], int]
+TokenSlicer = Callable[[str, int, int], str]
+
+
+@dataclass(frozen=True)
+class CalibrationView:
+    view_id: str
+    view_type: str
+    ctx_len: int
+    atomic_ids: list[str]
+    source_counts: dict[str, int]
+    token_len: int
+    char_len: int
+    text_hash: str
+    text: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_json_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ViewBuildResult:
+    views: list[CalibrationView]
+    total_atoms: int
+    packed_atoms: int
+    sliced_atoms: int
+    omitted_windows: int
+    summary: dict[str, Any]
+
+
+@dataclass
+class _PackBin:
+    atoms: list[dict[str, Any]]
+    estimated_tokens: int
+
+
+def build_calibration_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None = None,
+    separator: str = "\n\n",
+    max_windows: int | None = None,
+    packing_policy: str = "first_fit_decreasing",
+    selection_policy: str = "highest_fill",
+) -> ViewBuildResult:
+    if ctx_len <= 0:
+        raise ValueError("ctx_len must be positive.")
+    if packing_policy != "first_fit_decreasing":
+        raise ValueError(f"Unsupported packing_policy: {packing_policy!r}")
+    if selection_policy not in {"highest_fill", "packed_order"}:
+        raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
+
+    normalized = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    short_atoms = [atom for atom in normalized if int(atom["token_len"]) <= ctx_len]
+    long_atoms = [atom for atom in normalized if int(atom["token_len"]) > ctx_len]
+
+    sliced_views = _slice_long_atoms(
+        long_atoms,
+        view_prefix=view_prefix,
+        ctx_len=ctx_len,
+        token_counter=token_counter,
+        token_slicer=token_slicer,
+    )
+    packed_views = _pack_short_atoms(
+        short_atoms,
+        view_prefix=view_prefix,
+        ctx_len=ctx_len,
+        token_counter=token_counter,
+        separator=separator,
+    )
+
+    views = [*sliced_views, *packed_views]
+    if selection_policy == "highest_fill":
+        views = [
+            view
+            for _, view in sorted(
+                enumerate(views),
+                key=lambda item: (-item[1].token_len, item[0]),
+            )
+        ]
+
+    omitted_windows = 0
+    if max_windows is not None:
+        if max_windows < 0:
+            raise ValueError("max_windows must be non-negative.")
+        omitted_windows = max(0, len(views) - max_windows)
+        views = views[:max_windows]
+
+    views = _reindex_views(views, view_prefix=view_prefix)
+    return ViewBuildResult(
+        views=views,
+        total_atoms=len(normalized),
+        packed_atoms=len(short_atoms),
+        sliced_atoms=len(long_atoms),
+        omitted_windows=omitted_windows,
+        summary=_summarize_views(
+            views,
+            total_atoms=len(normalized),
+            packed_atoms=len(short_atoms),
+            sliced_atoms=len(long_atoms),
+            omitted_windows=omitted_windows,
+            ctx_len=ctx_len,
+            max_windows=max_windows,
+        ),
+    )
+
+
+def build_source_balanced_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None = None,
+    separator: str = "\n\n",
+    max_windows: int | None = None,
+    source_ratio: dict[str, float] | None = None,
+) -> ViewBuildResult:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for atom in atoms:
+        grouped.setdefault(str(atom.get("source") or "unknown"), []).append(atom)
+
+    if not grouped:
+        return ViewBuildResult(
+            views=[],
+            total_atoms=0,
+            packed_atoms=0,
+            sliced_atoms=0,
+            omitted_windows=0,
+            summary={},
+        )
+
+    ratios = source_ratio or {source: 1.0 for source in grouped}
+    per_source_results: dict[str, ViewBuildResult] = {}
+    for source, source_atoms in sorted(grouped.items()):
+        per_source_results[source] = build_calibration_views(
+            source_atoms,
+            view_prefix=f"{view_prefix}_{source}",
+            ctx_len=ctx_len,
+            token_counter=token_counter,
+            token_slicer=token_slicer,
+            separator=separator,
+            max_windows=None,
+            selection_policy="highest_fill",
+        )
+
+    targets = _balanced_source_targets(
+        {source: len(result.views) for source, result in per_source_results.items()},
+        max_windows=max_windows,
+        ratios=ratios,
+    )
+
+    selected: list[CalibrationView] = []
+    omitted_windows = 0
+    for source, result in per_source_results.items():
+        target = targets.get(source, 0)
+        selected.extend(result.views[:target])
+        omitted_windows += max(0, len(result.views) - target)
+
+    selected = sorted(
+        selected,
+        key=lambda view: (
+            str(view.metadata.get("source_bucket") or _dominant_source(view)),
+            -view.token_len,
+            view.view_id,
+        ),
+    )
+    selected = _reindex_views(selected, view_prefix=view_prefix)
+    total_atoms = sum(result.total_atoms for result in per_source_results.values())
+    packed_atoms = sum(result.packed_atoms for result in per_source_results.values())
+    sliced_atoms = sum(result.sliced_atoms for result in per_source_results.values())
+    return ViewBuildResult(
+        views=selected,
+        total_atoms=total_atoms,
+        packed_atoms=packed_atoms,
+        sliced_atoms=sliced_atoms,
+        omitted_windows=omitted_windows,
+        summary={
+            **_summarize_views(
+                selected,
+                total_atoms=total_atoms,
+                packed_atoms=packed_atoms,
+                sliced_atoms=sliced_atoms,
+                omitted_windows=omitted_windows,
+                ctx_len=ctx_len,
+                max_windows=max_windows,
+            ),
+            "source_balanced": True,
+            "source_targets": targets,
+            "source_available_windows": {
+                source: len(result.views) for source, result in per_source_results.items()
+            },
+        },
+    )
+
+
+def _slice_long_atoms(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None,
+) -> list[CalibrationView]:
+    if not atoms:
+        return []
+    if token_slicer is None:
+        raise ValueError("token_slicer is required when an atomic sample exceeds ctx_len.")
+
+    views: list[CalibrationView] = []
+    for atom in atoms:
+        token_len = int(atom["token_len"])
+        starts = {
+            "prefix": 0,
+            "middle": max(0, (token_len - ctx_len) // 2),
+            "suffix": max(0, token_len - ctx_len),
+        }
+        seen_starts: set[int] = set()
+        for slice_kind, start in starts.items():
+            if start in seen_starts:
+                continue
+            seen_starts.add(start)
+            text = token_slicer(str(atom["text"]), start, start + ctx_len).strip()
+            if not text:
+                continue
+            actual_tokens = token_counter(text)
+            views.append(
+                _make_view(
+                    view_id=f"{view_prefix}_{len(views):06d}",
+                    view_type=slice_kind,
+                    ctx_len=ctx_len,
+                    atoms=[atom],
+                    text=text,
+                    token_len=actual_tokens,
+                    metadata={
+                        "slice_kind": slice_kind,
+                        "token_start": start,
+                        "token_end": min(start + ctx_len, token_len),
+                        "source_atomic_token_len": token_len,
+                    },
+                )
+            )
+    return views
+
+
+def _pack_short_atoms(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    separator: str,
+) -> list[CalibrationView]:
+    separator_tokens = max(1, token_counter(separator))
+    bins: list[_PackBin] = []
+    for atom in sorted(atoms, key=lambda item: int(item["token_len"]), reverse=True):
+        token_len = int(atom["token_len"])
+        placed = False
+        for pack_bin in bins:
+            extra_separator = separator_tokens if pack_bin.atoms else 0
+            if pack_bin.estimated_tokens + extra_separator + token_len <= ctx_len:
+                pack_bin.atoms.append(atom)
+                pack_bin.estimated_tokens += extra_separator + token_len
+                placed = True
+                break
+        if not placed:
+            bins.append(_PackBin(atoms=[atom], estimated_tokens=token_len))
+
+    views: list[CalibrationView] = []
+    for pack_index, pack_bin in enumerate(bins):
+        text = separator.join(str(atom["text"]).strip() for atom in pack_bin.atoms)
+        token_len = token_counter(text)
+        if token_len > ctx_len:
+            for split_bin in _split_overfull_bin(
+                pack_bin,
+                ctx_len=ctx_len,
+                token_counter=token_counter,
+                separator=separator,
+            ):
+                views.append(
+                    _make_packed_view(
+                        view_prefix=view_prefix,
+                        ctx_len=ctx_len,
+                        token_counter=token_counter,
+                        separator=separator,
+                        pack_index=pack_index,
+                        pack_bin=split_bin,
+                    )
+                )
+            continue
+        views.append(
+            _make_view(
+                view_id=f"{view_prefix}_{len(views):06d}",
+                view_type="packed",
+                ctx_len=ctx_len,
+                atoms=pack_bin.atoms,
+                text=text,
+                token_len=token_len,
+                metadata={
+                    "pack_index": pack_index,
+                    "packing_policy": "first_fit_decreasing",
+                    "estimated_token_len": pack_bin.estimated_tokens,
+                    "separator": separator,
+                },
+            )
+        )
+    return views
+
+
+def _make_packed_view(
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    separator: str,
+    pack_index: int,
+    pack_bin: _PackBin,
+) -> CalibrationView:
+    text = separator.join(str(atom["text"]).strip() for atom in pack_bin.atoms)
+    return _make_view(
+        view_id=f"{view_prefix}_overflow_{pack_index:06d}",
+        view_type="packed",
+        ctx_len=ctx_len,
+        atoms=pack_bin.atoms,
+        text=text,
+        token_len=token_counter(text),
+        metadata={
+            "pack_index": pack_index,
+            "packing_policy": "first_fit_decreasing",
+            "estimated_token_len": pack_bin.estimated_tokens,
+            "separator": separator,
+            "repacked_after_exact_overflow": True,
+        },
+    )
+
+
+def _split_overfull_bin(
+    pack_bin: _PackBin,
+    *,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    separator: str,
+) -> list[_PackBin]:
+    bins: list[_PackBin] = []
+    for atom in pack_bin.atoms:
+        placed = False
+        for candidate_bin in bins:
+            candidate_text = separator.join(
+                [
+                    *(str(item["text"]).strip() for item in candidate_bin.atoms),
+                    str(atom["text"]).strip(),
+                ]
+            )
+            if token_counter(candidate_text) <= ctx_len:
+                candidate_bin.atoms.append(atom)
+                candidate_bin.estimated_tokens = token_counter(candidate_text)
+                placed = True
+                break
+        if not placed:
+            bins.append(_PackBin(atoms=[atom], estimated_tokens=int(atom["token_len"])))
+    return bins
+
+
+def _make_view(
+    *,
+    view_id: str,
+    view_type: str,
+    ctx_len: int,
+    atoms: list[dict[str, Any]],
+    text: str,
+    token_len: int,
+    metadata: dict[str, Any],
+) -> CalibrationView:
+    source_counts = dict(Counter(str(atom.get("source") or "unknown") for atom in atoms))
+    region_counts = dict(Counter(str(atom.get("region") or "unknown") for atom in atoms))
+    return CalibrationView(
+        view_id=view_id,
+        view_type=view_type,
+        ctx_len=ctx_len,
+        atomic_ids=[str(atom["id"]) for atom in atoms],
+        source_counts=source_counts,
+        token_len=token_len,
+        char_len=len(text),
+        text_hash=hashlib.sha1(text.encode("utf-8")).hexdigest(),
+        text=text,
+        metadata={
+            **metadata,
+            "region_counts": region_counts,
+            "fill_ratio": round(token_len / ctx_len, 6),
+            "atomic_count": len(atoms),
+        },
+    )
+
+
+def _normalize_atom(atom: dict[str, Any], *, token_counter: TokenCounter) -> dict[str, Any]:
+    normalized = dict(atom)
+    token_len = normalized.get("token_len")
+    if token_len is None:
+        token_len = token_counter(str(normalized["text"]))
+    normalized["token_len"] = int(token_len)
+    return normalized
+
+
+def _reindex_views(
+    views: list[CalibrationView],
+    *,
+    view_prefix: str,
+) -> list[CalibrationView]:
+    reindexed: list[CalibrationView] = []
+    for index, view in enumerate(views):
+        payload = view.to_json_dict()
+        payload["view_id"] = f"{view_prefix}_{index:06d}"
+        reindexed.append(CalibrationView(**payload))
+    return reindexed
+
+
+def _balanced_source_targets(
+    available: dict[str, int],
+    *,
+    max_windows: int | None,
+    ratios: dict[str, float],
+) -> dict[str, int]:
+    if max_windows is None:
+        min_scaled = min(
+            available[source] / max(float(ratios.get(source, 1.0)), 1e-12)
+            for source in available
+        )
+        return {
+            source: min(available[source], int(min_scaled * float(ratios.get(source, 1.0))))
+            for source in available
+        }
+
+    total_ratio = sum(max(float(ratios.get(source, 1.0)), 0.0) for source in available)
+    if total_ratio <= 0:
+        total_ratio = float(len(available))
+        ratios = {source: 1.0 for source in available}
+
+    targets = {
+        source: min(
+            available[source],
+            int(max_windows * max(float(ratios.get(source, 1.0)), 0.0) / total_ratio),
+        )
+        for source in available
+    }
+    while sum(targets.values()) < max_windows:
+        candidates = [
+            source
+            for source in sorted(available)
+            if targets[source] < available[source]
+        ]
+        if not candidates:
+            break
+        candidates.sort(
+            key=lambda source: (
+                targets[source] / max(float(ratios.get(source, 1.0)), 1e-12),
+                source,
+            )
+        )
+        targets[candidates[0]] += 1
+    return targets
+
+
+def _dominant_source(view: CalibrationView) -> str:
+    if not view.source_counts:
+        return "unknown"
+    return max(view.source_counts.items(), key=lambda item: item[1])[0]
+
+
+def _summarize_views(
+    views: list[CalibrationView],
+    *,
+    total_atoms: int,
+    packed_atoms: int,
+    sliced_atoms: int,
+    omitted_windows: int,
+    ctx_len: int,
+    max_windows: int | None,
+) -> dict[str, Any]:
+    token_lens = sorted(view.token_len for view in views)
+    fill_ratios = [view.token_len / ctx_len for view in views] if views else []
+    source_counts: Counter[str] = Counter()
+    atomic_refs = 0
+    for view in views:
+        source_counts.update(view.source_counts)
+        atomic_refs += len(view.atomic_ids)
+    return {
+        "view_count": len(views),
+        "ctx_len": ctx_len,
+        "max_windows": max_windows,
+        "total_atoms": total_atoms,
+        "packed_atoms": packed_atoms,
+        "sliced_atoms": sliced_atoms,
+        "omitted_windows": omitted_windows,
+        "atomic_refs": atomic_refs,
+        "source_counts": dict(sorted(source_counts.items())),
+        "token_min": token_lens[0] if token_lens else 0,
+        "token_p50": _percentile(token_lens, 50),
+        "token_p90": _percentile(token_lens, 90),
+        "token_max": token_lens[-1] if token_lens else 0,
+        "fill_min": round(min(fill_ratios), 6) if fill_ratios else 0,
+        "fill_p50": round(_percentile_float(fill_ratios, 50), 6),
+        "fill_p90": round(_percentile_float(fill_ratios, 90), 6),
+        "fill_below_0_85": sum(1 for ratio in fill_ratios if ratio < 0.85),
+    }
+
+
+def _percentile(values: list[int], percentile: int) -> int:
+    if not values:
+        return 0
+    index = min(len(values) - 1, max(0, round((percentile / 100) * (len(values) - 1))))
+    return values[index]
+
+
+def _percentile_float(values: list[float], percentile: int) -> float:
+    if not values:
+        return 0.0
+    sorted_values = sorted(values)
+    index = min(
+        len(sorted_values) - 1,
+        max(0, round((percentile / 100) * (len(sorted_values) - 1))),
+    )
+    return sorted_values[index]

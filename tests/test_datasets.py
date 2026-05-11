@@ -106,6 +106,62 @@ def test_load_token_batches_passes_text_data_files(monkeypatch) -> None:
     assert snapshot["data_files"] == ["https://example.invalid/calibration.txt"]
 
 
+def test_load_token_batches_row_views_preserves_view_metadata(monkeypatch) -> None:
+    seen = {}
+
+    def fake_load_dataset(name, subset, split, **kwargs):
+        seen.update({"name": name, "subset": subset, "split": split, **kwargs})
+        return [
+            {
+                "view_id": "A1_000000",
+                "view_type": "packed",
+                "atomic_ids": ["a1", "a2"],
+                "source_counts": {"bartowski_v5": 2},
+                "token_len": 4,
+                "text": "alpha beta",
+            },
+            {
+                "view_id": "A1_000001",
+                "view_type": "packed",
+                "atomic_ids": ["a3"],
+                "source_counts": {"bartowski_v5": 1},
+                "token_len": 4,
+                "text": "gamma delta",
+            },
+        ]
+
+    datasets = types.ModuleType("datasets")
+    datasets.load_dataset = fake_load_dataset
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+
+    batches, snapshot = load_token_batches(
+        data_cfg={
+            "dataset": "json",
+            "split": "train",
+            "data_files": ["views.jsonl"],
+            "n_samples": 1,
+            "seq_len": 4,
+            "sample_mode": "row_views",
+        },
+        tokenizer=FakeTokenizer(),
+        seed=0,
+    )
+
+    assert len(batches) == 1
+    assert batches[0]["input_ids"].shape == (1, 4)
+    assert seen == {
+        "name": "json",
+        "subset": None,
+        "split": "train",
+        "data_files": ["views.jsonl"],
+    }
+    assert snapshot["tokenization_mode"] == "row_views"
+    assert snapshot["source_row_count"] == 2
+    assert snapshot["selected_row_count"] == 1
+    assert snapshot["views"][0]["view_id"] == "A1_000000"
+    assert snapshot["views"][0]["atomic_ids"] == ["a1", "a2"]
+
+
 def test_resolve_mlx_lm_calibration_v5_alias() -> None:
     assert resolve_dataset_name("mlx_lm_calibration_v5") == (
         "mlx-community/mlx_lm_calibration_v5",

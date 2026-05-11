@@ -94,6 +94,13 @@ def load_token_batches(
             processor=processor,
             spec=spec,
         )
+    elif spec.sample_mode == "row_views":
+        batches, sample_snapshot = _load_row_views(
+            dataset=dataset,
+            tokenizer=tokenizer,
+            processor=processor,
+            spec=spec,
+        )
     else:
         raise ValueError(f"Unsupported data.sample_mode: {spec.sample_mode}")
 
@@ -381,6 +388,71 @@ def _load_tokenized_row_blocks(
     return batches, {**source_meta, "blocks": blocks}
 
 
+def _load_row_views(
+    dataset: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    spec: BatchSpec,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if spec.seq_len <= 0:
+        raise ValueError("data.seq_len is required for row_views mode.")
+
+    rows = [
+        row
+        for row in _iter_dataset_rows(dataset)
+        if row.get("text") and str(row["text"]).strip()
+    ]
+    if not rows:
+        raise ValueError(f"Dataset {spec.dataset}:{spec.split} has no usable view rows.")
+    selected_rows = rows if spec.n_samples is None else rows[: spec.n_samples]
+
+    batches: list[dict[str, Any]] = []
+    view_rows: list[dict[str, Any]] = []
+    for row_index, row in enumerate(selected_rows):
+        raw_text = str(row["text"])
+        text = _format_text_for_encoding(
+            tokenizer=tokenizer,
+            processor=processor,
+            text=raw_text,
+            spec=spec,
+        )
+        encoded = _encode_text(
+            tokenizer,
+            text,
+            truncation=True,
+            max_length=spec.seq_len,
+            return_tensors="pt",
+        )
+        encoded_tensors = _extract_sequence_tensors(encoded)
+        token_count = int(encoded_tensors["input_ids"].shape[1])
+        if token_count < 2:
+            continue
+        batches.append(encoded_tensors)
+        view_rows.append(
+            {
+                "row_index": row_index,
+                "view_id": row.get("view_id"),
+                "view_type": row.get("view_type"),
+                "atomic_ids": row.get("atomic_ids"),
+                "source_counts": row.get("source_counts"),
+                "declared_token_len": row.get("token_len"),
+                "encoded_token_count": token_count,
+                "text_sha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+                "encoded_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+        )
+
+    if not batches:
+        raise ValueError(f"Dataset {spec.dataset}:{spec.split} produced no usable view batches.")
+
+    return batches, {
+        "source_row_count": len(rows),
+        "selected_row_count": len(selected_rows),
+        "tokenization_mode": "row_views",
+        "views": view_rows,
+    }
+
+
 def _load_joined_text_encoding(
     dataset: Any,
     tokenizer: Any,
@@ -412,6 +484,19 @@ def _load_joined_text_encoding(
         ).hexdigest(),
     }
     return joined_text, encoded_tensors, source_meta
+
+
+def _iter_dataset_rows(dataset: Any) -> list[dict[str, Any]]:
+    if isinstance(dataset, dict):
+        columns = list(dataset)
+        if not columns:
+            return []
+        row_count = len(dataset[columns[0]])
+        return [
+            {column: dataset[column][row_index] for column in columns}
+            for row_index in range(row_count)
+        ]
+    return [dict(row) for row in dataset]
 
 
 def _format_text_for_encoding(
