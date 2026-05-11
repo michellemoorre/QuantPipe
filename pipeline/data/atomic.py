@@ -26,6 +26,9 @@ _PROMPT_START_RE = re.compile(
     r"Differentiate|Integrate|Derive|Prove|Question:|Q:)\b",
     flags=re.IGNORECASE,
 )
+_CSS_BLOCK_START_RE = re.compile(r"^\s*[.#][A-Za-z_-][\w-]*\s*\{")
+_SOURCE_MAP_MARKER = "sourceMappingURL=data:application/json;base64"
+_LONG_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
 _CODE_RE = re.compile(
     r"(```|\b(def|class|import|from|return|function|const|let|var|"
     r"SELECT|CREATE|INSERT|UPDATE|DELETE|BEGIN|END)\b|"
@@ -393,6 +396,13 @@ def _repair_long_spans(
             repair_counts["prompt_answer_line_samples"] += len(split_spans)
             continue
 
+        split_spans = _split_css_tail(span)
+        if split_spans is not None:
+            repaired_spans.extend(split_spans)
+            repair_counts["css_tail_blocks"] += 1
+            repair_counts["css_tail_samples"] += len(split_spans)
+            continue
+
         split_spans = _split_long_multiline_records(span, tiny_chars=tiny_chars)
         if split_spans is not None:
             repaired_spans.extend(split_spans)
@@ -468,6 +478,41 @@ def _is_prompt_answer_start(line: str) -> bool:
     return bool(_PROMPT_START_RE.match(line))
 
 
+def _split_css_tail(span: TextSpan) -> list[TextSpan] | None:
+    if span.split_strategy == "line_record" or "```" in span.text:
+        return None
+    if len(span.text) < 800:
+        return None
+
+    raw_lines = span.text.splitlines()
+    for index, line in enumerate(raw_lines):
+        if index == 0 or not _CSS_BLOCK_START_RE.match(line):
+            continue
+
+        prose = "\n".join(raw_lines[:index]).strip()
+        css = "\n".join(raw_lines[index:]).strip()
+        if len(prose) < 300 or len(css) < 30:
+            return None
+
+        return [
+            TextSpan(
+                region=span.region,
+                split_strategy="hybrid",
+                line_start=span.line_start,
+                line_end=span.line_start + index - 1,
+                text=prose,
+            ),
+            TextSpan(
+                region=span.region,
+                split_strategy="hybrid",
+                line_start=span.line_start + index,
+                line_end=span.line_end,
+                text=css,
+            ),
+        ]
+    return None
+
+
 def _split_long_multiline_records(
     span: TextSpan,
     *,
@@ -530,6 +575,8 @@ def _drop_reason(text: str, *, min_chars: int) -> str | None:
         return "repeated_line_garbage"
     if _has_boundary_glue(text):
         return "boundary_glue"
+    if _has_source_map_base64_garbage(text):
+        return "source_map_base64"
     if len(text) < min_chars and not is_code_math_prompt_like(text):
         return "too_short"
     return None
@@ -564,6 +611,12 @@ def _has_boundary_glue(text: str) -> bool:
         "Hand in hand, ship and breeze blew on" in text
         and "CORSO RESCUE DIVER" in text
     )
+
+
+def _has_source_map_base64_garbage(text: str) -> bool:
+    if _SOURCE_MAP_MARKER not in text or len(text) < 1000:
+        return False
+    return bool(_LONG_BASE64_RE.search(text))
 
 
 def _normalize_newlines(text: str) -> str:

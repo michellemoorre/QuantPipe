@@ -208,3 +208,26 @@ def test_boundary_glue_sample_is_dropped() -> None:
 
     assert result.samples == []
     assert result.dropped["boundary_glue"] == 1
+
+
+def test_css_tail_repairs_from_article_block() -> None:
+    article = "A long article paragraph about American history. " * 30
+    css = ".versionSelectItem {\ndisplay: grid;\ngrid-template-columns: 70px auto 130px;"
+
+    result = build_mlx_atomic_samples(f"{article}\n{css}", min_chars=1, tiny_chars=1)
+
+    assert result.repaired["css_tail_blocks"] == 1
+    assert [sample.text for sample in result.samples] == [article.strip(), css]
+    assert [sample.line_start for sample in result.samples] == [0, 1]
+
+
+def test_source_map_base64_is_dropped() -> None:
+    text = (
+        "});\n//# sourceMappingURL=data:application/json;base64,"
+        + "A" * 1200
+    )
+
+    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+
+    assert result.samples == []
+    assert result.dropped["source_map_base64"] == 1
