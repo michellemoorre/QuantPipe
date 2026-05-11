@@ -123,14 +123,30 @@ def main() -> int:
 
 
 def _load_token_counter(tokenizer_id: str) -> Callable[[str], int]:
-    from transformers import AutoTokenizer
+    from transformers import AutoProcessor, AutoTokenizer
 
     token = (
         os.environ.get("HF_TOKEN")
         or os.environ.get("HUGGINGFACE_TOKEN")
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     )
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, token=token)
+    tokenizer = None
+    try:
+        processor = AutoProcessor.from_pretrained(tokenizer_id, token=token)
+        tokenizer = getattr(processor, "tokenizer", None)
+    except Exception:
+        tokenizer = None
+    if tokenizer is None:
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, token=token)
+        except Exception as exc:
+            if "PyPreTokenizerTypeWrapper" not in str(exc):
+                raise
+            tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer_id,
+                token=token,
+                use_fast=False,
+            )
 
     def count_tokens(text: str) -> int:
         encoded = tokenizer(text, add_special_tokens=False)
