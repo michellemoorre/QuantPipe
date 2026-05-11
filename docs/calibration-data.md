@@ -109,6 +109,25 @@ writes atomic JSONL rows before any tokenizer/window packing:
   Known boundary-glue artifacts are dropped with a dedicated `boundary_glue`
   reason instead of being silently merged into neighboring samples.
 
+The view layer is `pipeline.data.views` plus
+`scripts/build_calibration_views.py`. Atomic samples are not final context
+windows: the view builder slices atoms longer than the target context and packs
+short atoms with explicit `atomic_ids` and `source_counts` metadata. Smoke
+artifacts currently use `ctx_len=5120` and deterministic first-fit decreasing
+packing:
+
+- `A0_old_bartowski`: old production Bartowski raw text-loader path, capped to
+  the same smoke budget.
+- `A1_bartowski_atomic_5120`: Bartowski atomic splitter only.
+- `A2_mlx_atomic_5120`: MLX atomic splitter only.
+- `A3_merged_exact_5120`: exact-dedup merged atomic pool.
+- `A4_merged_source_balanced_5120`: merged pool packed separately by source and
+  sampled with strict source-balance targets.
+
+Pipeline configs should read A1-A4 with `dataset: json` and
+`sample_mode: row_views`; this keeps each JSONL view row as one calibration
+batch and avoids rejoining neighboring view rows as if they were one document.
+
 Current generated artifacts live under the workspace-level results folder:
 
 - `result-docs/gemma4/calibration-data/bartowski_atomic.jsonl`
