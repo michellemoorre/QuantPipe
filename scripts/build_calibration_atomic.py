@@ -41,6 +41,7 @@ def main() -> int:
     parser.add_argument("--near-threshold", type=float, default=92.0)
     parser.add_argument("--bartowski-head-end-line", type=int, default=2480)
     parser.add_argument("--bartowski-tail-start-line", type=int, default=2482)
+    parser.add_argument("--top-longest-count", type=int, default=20)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -63,6 +64,7 @@ def main() -> int:
     near_path = args.output_dir / "overlap_near_duplicates.jsonl"
     report_path = args.output_dir / "atomization_report.md"
     json_report_path = args.output_dir / "overlap_report.json"
+    top_longest_path = args.output_dir / "top20_longest_by_gemma_tokens.txt"
 
     _write_jsonl(bartowski_path, bartowski.samples)
     _write_jsonl(mlx_path, mlx.samples)
@@ -77,6 +79,11 @@ def main() -> int:
         exact_hashes=set(exact["hashes"]),
     )
     _write_near_pairs(near_path, near_pairs)
+    _write_top_longest(
+        top_longest_path,
+        [*bartowski.samples, *mlx.samples],
+        limit=args.top_longest_count,
+    )
 
     summary = _build_summary(
         bartowski=bartowski.samples,
@@ -103,6 +110,7 @@ def main() -> int:
             "near_duplicates": str(near_path),
             "report": str(report_path),
             "json_report": str(json_report_path),
+            "top_longest": str(top_longest_path),
         },
     )
 
@@ -198,6 +206,47 @@ def _write_near_pairs(path: Path, pairs: list[dict[str, object]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for pair in pairs:
             handle.write(json.dumps(pair, ensure_ascii=False) + "\n")
+
+
+def _write_top_longest(
+    path: Path,
+    samples: list[AtomicSample],
+    *,
+    limit: int,
+) -> None:
+    if limit <= 0:
+        path.write_text("", encoding="utf-8")
+        return
+
+    have_tokens = all(sample.token_len is not None for sample in samples)
+    sort_key = (
+        (lambda sample: sample.token_len or 0)
+        if have_tokens
+        else (lambda sample: sample.char_len)
+    )
+    order_label = "Gemma tokens" if have_tokens else "chars"
+    lines = [
+        f"# Top {limit} Longest Atomic Samples By {order_label}",
+        "",
+    ]
+    for rank, sample in enumerate(
+        sorted(samples, key=sort_key, reverse=True)[:limit],
+        start=1,
+    ):
+        lines.extend(
+            [
+                (
+                    f"===== #{rank} {sample.id} "
+                    f"source={sample.source} region={sample.region} "
+                    f"lines={sample.line_start}-{sample.line_end} "
+                    f"chars={sample.char_len} words={sample.word_len} "
+                    f"tokens={sample.token_len} hash={sample.hash} ====="
+                ),
+                sample.text.rstrip(),
+                "",
+            ]
+        )
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _merge_exact_dedup(sample_groups: list[list[AtomicSample]]) -> list[AtomicSample]:
