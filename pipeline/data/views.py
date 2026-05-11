@@ -432,44 +432,28 @@ def _balanced_source_targets(
     max_windows: int | None,
     ratios: dict[str, float],
 ) -> dict[str, int]:
-    if max_windows is None:
-        min_scaled = min(
-            available[source] / max(float(ratios.get(source, 1.0)), 1e-12)
-            for source in available
-        )
-        return {
-            source: min(available[source], int(min_scaled * float(ratios.get(source, 1.0))))
-            for source in available
-        }
-
     total_ratio = sum(max(float(ratios.get(source, 1.0)), 0.0) for source in available)
     if total_ratio <= 0:
         total_ratio = float(len(available))
         ratios = {source: 1.0 for source in available}
 
-    targets = {
+    max_scale = (
+        float("inf")
+        if max_windows is None
+        else max_windows / max(total_ratio, 1e-12)
+    )
+    source_scale = min(
+        available[source] / max(float(ratios.get(source, 1.0)), 1e-12)
+        for source in available
+    )
+    scale = min(max_scale, source_scale)
+    return {
         source: min(
             available[source],
-            int(max_windows * max(float(ratios.get(source, 1.0)), 0.0) / total_ratio),
+            int(scale * max(float(ratios.get(source, 1.0)), 0.0)),
         )
         for source in available
     }
-    while sum(targets.values()) < max_windows:
-        candidates = [
-            source
-            for source in sorted(available)
-            if targets[source] < available[source]
-        ]
-        if not candidates:
-            break
-        candidates.sort(
-            key=lambda source: (
-                targets[source] / max(float(ratios.get(source, 1.0)), 1e-12),
-                source,
-            )
-        )
-        targets[candidates[0]] += 1
-    return targets
 
 
 def _dominant_source(view: CalibrationView) -> str:
