@@ -24,6 +24,24 @@ The wide attention run is OBR + QEP followed by GPTQ + QEP:
 | OBR L0-3 attention + GPTQ/QEP | `it_bf16_obr_qep_q4_attention_l0_3_gptq_qep_q5_to_q4_gs64_dist_proxy_standard.yaml` | 7 | 253 | 0.0527 | 0.2494 | 0.9287 | 0.9211 | 0.0100 | 0.0555 | 11.83 |
 | OBR q-safe attention wide + GPTQ/QEP | `task-h96afpkxcj0l51wu` / checkpoint config | 79 | 181 | 0.1685 | 0.7800 | 0.8750 | 0.8687 | 0.0385 | 0.1642 | 8.43 |
 
+## Full Downstream Baselines
+
+These rows use the fixed full `ifeval` + `leaderboard_mmlu_pro` protocol from
+`docs/gemma4-eval-baselines.md`.
+
+| Run | Task | IFEval prompt strict | IFEval inst strict | IFEval prompt loose | IFEval inst loose | MMLU-Pro acc |
+|---|---|---:|---:|---:|---:|---:|
+| BF16 | `task-5htzbxs0qbpl70bi` | 0.8207 | 0.8693 | 0.8429 | 0.8885 | 0.4396 |
+| GGUF `UD-Q4_K_XL` | `task-c9yinhi3zpcfgq0j` | 0.8189 | 0.8657 | 0.8466 | 0.8909 | 0.4312 |
+| GGUF `Q4_K_M` | `task-zq7a5krwb9xwadas` | 0.7911 | 0.8489 | 0.8133 | 0.8693 | 0.4300 |
+| OBR q-safe attention wide + GPTQ/QEP | `task-h4bviokjw6h3kovs` | 0.8059 | 0.8645 | 0.8299 | 0.8825 | 0.4107 |
+
+The proxy regression is much larger than the downstream IFEval regression. The
+wide OBR checkpoint is below `UD-Q4_K_XL` by 1.30 prompt-strict points and only
+0.12 inst-strict points on IFEval, while it is above `Q4_K_M` on all IFEval
+columns. The sharper downstream hit is MMLU-Pro: `0.4107`, which is 2.05 points
+below `UD-Q4_K_XL`, 1.93 points below `Q4_K_M`, and 2.89 points below BF16.
+
 ## OBR Scope
 
 The small L0-3 attention probe was nearly neutral versus the GPTQ + QEP gs64
