@@ -40,7 +40,7 @@ def main() -> int:
     parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--near-threshold", type=float, default=92.0)
     parser.add_argument("--bartowski-head-end-line", type=int, default=2480)
-    parser.add_argument("--bartowski-tail-start-line", type=int, default=2481)
+    parser.add_argument("--bartowski-tail-start-line", type=int, default=2482)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

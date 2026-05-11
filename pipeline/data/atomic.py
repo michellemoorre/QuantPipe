@@ -68,7 +68,7 @@ def build_bartowski_atomic_samples(
     *,
     token_counter: TokenCounter | None = None,
     head_end_line: int = 2480,
-    tail_start_line: int = 2481,
+    tail_start_line: int = 2482,
     min_chars: int = 60,
     tiny_chars: int = 120,
 ) -> AtomizationResult:
@@ -241,8 +241,7 @@ def _iter_markdown_blank_blocks(
     for offset, raw_line in enumerate(lines):
         line_no = start_line + offset
         line = raw_line.rstrip()
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
+        in_fence = _next_fence_state(line, in_fence=in_fence)
 
         if not in_fence and not line.strip():
             _flush_block(
@@ -272,6 +271,17 @@ def _iter_markdown_blank_blocks(
         split_strategy=split_strategy,
     )
     return spans
+
+
+def _next_fence_state(line: str, *, in_fence: bool) -> bool:
+    stripped = line.strip()
+    for marker in ("```", "~~~"):
+        if not stripped.startswith(marker):
+            continue
+        if marker in stripped[len(marker) :]:
+            return in_fence
+        return not in_fence
+    return in_fence
 
 
 def _flush_block(

@@ -22,8 +22,9 @@ quality.
     boundaries;
   - in 1-based line numbers, line `2482` starts the huge nonblank block; in
     0-based JSON metadata, this is line `2481`;
-  - 0-based line `2481` is content, not a separator, so the current atomic
-    splitter uses head `0..2480` and tail `2481..6032`;
+  - 0-based line `2481` is a boundary-glue record combining unrelated text,
+    so the current atomic splitter uses head `0..2480`, skips line `2481`,
+    and starts the line-oriented tail at `2482`;
   - the tail block is about `1,449,265` bytes and `3552` physical lines;
   - treating every physical line as a document is not correct for the first
     section, but treating the huge tail as one document is also not useful.

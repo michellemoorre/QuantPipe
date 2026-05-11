@@ -122,3 +122,33 @@ def test_mlx_atomic_splits_independent_lines_inside_coarse_block() -> None:
     assert len(result.samples) == 6
     assert {sample.split_strategy for sample in result.samples} == {"hybrid"}
     assert [sample.line_start for sample in result.samples] == [0, 1, 2, 3, 4, 5]
+
+
+def test_inline_fence_does_not_swallow_following_blank_blocks() -> None:
+    result = build_mlx_atomic_samples(
+        "```python print('x') ``` explanation of this one-line snippet\n\n"
+        "A separate article paragraph that must stay separate.",
+        min_chars=1,
+        tiny_chars=1,
+    )
+
+    assert len(result.samples) == 2
+    assert result.samples[0].line_start == 0
+    assert result.samples[0].line_end == 0
+    assert result.samples[1].line_start == 2
+
+
+def test_bartowski_default_leaves_boundary_gap_between_head_and_tail() -> None:
+    lines = [f"head line {index}" for index in range(2481)]
+    lines.append("boundary glue line that should not become an atomic sample")
+    lines.append("tail record long enough to survive the length filter")
+
+    result = build_bartowski_atomic_samples(
+        "\n".join(lines),
+        min_chars=1,
+        tiny_chars=1,
+    )
+
+    assert all(sample.line_start != 2481 for sample in result.samples)
+    assert result.samples[-1].region == "tail"
+    assert result.samples[-1].line_start == 2482
