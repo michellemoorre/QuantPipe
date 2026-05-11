@@ -43,6 +43,7 @@ diagnose:
     hessian_dim_sample: 128
     hessian_structure_tokens: 128
     output_curvature_matrix_rows: 512
+    output_curvature_spectrum_rows: 512
     output_curvature_top_k: 16
     output_curvature_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 512]
     output_curvature_row_sample: stride
