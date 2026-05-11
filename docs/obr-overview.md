@@ -129,145 +129,103 @@ Relevant existing pieces:
   - `pipeline/quantization/spinquant_ptq.py`
   - `pipeline/quantization/qlip.py`
 
-The most relevant existing config family is:
-- `configs/MLX.Sparse/.../spinquant_sparsegpt_*.yaml`
-
-That path already does:
-- rotation first
-- calibration-backed pruning
-- weight quantization afterward
-
-So the current repo is not missing the overall pipeline shape.
-The current implementation now ships the compensating operator as a post-quantize `transform: obr`.
+The old `configs/MLX.Sparse/.../spinquant_sparsegpt_*.yaml` family is useful
+only as historical context. Those configs still show the previous
+artifact-driven `obr_restore` shape, but that path is no longer the supported
+implementation contract.
 
 ## Current Repository Contract
 
-The current OBR path uses a generic sparse-artifact bundle written by `sparsify`.
+The current `step: obr` is a bridge into `obr_standalone`, not a separate
+in-pipeline reimplementation of OBR math.
 
-High-level flow:
+High-level flow inside the step:
 
-1. `sparsify` optionally writes `steps/<step_name>/sparse_artifacts/manifest.json`
-2. the manifest points to per-module tensors on disk:
-   - `mask`
-   - `dense_weight`
-   - `xtx`
-3. `transform: obr` declares either:
-   - `artifacts_from: <sparsify_step_name>` for same-run consumption, or
-   - `artifacts_manifest: /abs/path/to/manifest.json` to reuse artifacts from an earlier run
-4. OBR lazy-loads the required tensors module-by-module and rewrites the model weights
+1. Pipeline loads calibration batches through `pipeline.datasets`.
+2. Pipeline reuses the GPTQ decoder-layer replay helpers so Gemma-style layer
+   kwargs, attention masks, position embeddings, and per-layer inputs are
+   handled by the existing model-specific replay path.
+3. For each selected layer subgroup, the step creates `obr_standalone.OBRWrapper`
+   instances and collects Hessian/QEP statistics through those wrappers.
+4. The actual OBR pruning, compensation, and quantization solve is delegated to
+   `obr_standalone.backends.load_backend_runner(...)`.
+5. The resulting sparse quantized weights are materialized directly into the
+   live model.
 
-This keeps large tensors out of `RunContext` and avoids backend-specific runtime payloads.
+The old `artifacts_from`, `artifacts_manifest`, post-quantize `obr_restore`,
+and local `pipeline.transforms.obr` implementation are intentionally removed.
+Configs using those keys should be treated as obsolete.
 
-## Sparse Artifact Bundle
+## Step Config Shape
 
-The generic sparse artifact contract is:
+Use the standalone-style sections inside the pipeline step:
 
-- producer step writes `sparse_artifacts/manifest.json`
-- manifest records:
-  - producer step name
-  - producer method
-  - emitted artifact kinds
-  - ordered module list
-  - relative file paths for each emitted tensor
-- tensors are stored per module on disk rather than in runtime state
+```yaml
+pipeline:
+  - step: obr
+    name: obr_standalone
+    use: obr_standalone
 
-Artifact kinds currently used by OBR:
+obr:
+  obr_standalone:
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - ...
+      n_samples: 141
+      seq_len: 5120
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: wanda
+      max_obr_layers: 1  # optional smoke limit
+    backend:
+      name: exact_quantopt
+    execution:
+      cache_device: cpu
+```
 
-- `mask`
-- `dense_weight`
-- `xtx`
-
-Current on-disk storage is intentionally compact:
-
-- `mask` is stored as a dense boolean tensor
-- `dense_weight` is stored in the source weight dtype rather than eagerly expanded to `float32`
-- `xtx` is stored as a packed upper-triangular tensor and reconstructed lazily by OBR
-
-The OBR transform does not require the producer to be named `SparseGPT`.
-It requires only that the producer emit those artifact kinds with the manifest layout above.
+Supported backend names come from `obr_standalone.backends`.
 
 ## Current Scope
 
-The current supported OBR path is still intentionally narrow:
+The current supported path is still intentionally narrow:
 
-- `MLX.Sparse` configs
-- rotated models via `SpinQuant`
-- weight-only quantization
-- `quantize.backend: qlip`
-- a producer that emits `mask + dense_weight + xtx`
-
-At the moment, `SparseGPT` is the only producer in this repository that emits the full required bundle.
-That is an implementation fact, not a design requirement of `transform: obr`.
+- weight-side OBR only
+- standalone OBR backends only
+- layer-local groups matching the standalone `SEQUENTIAL_GROUPS`
+- dense input model; do not run after a separate `sparsify` or `quantize` step
+- materialized sparse quantized weights
 
 ## Recommended First Integration Scope
 
 The most pragmatic v1 is:
 
-- only the `MLX.Sparse` path
-- only rotated models
 - only weight-side OBR
-- only semi-structured `2:4` or `1:4` sparsity at first
-- only `SparseGPT` mask generation at first
-- only `SpinQuant` weight PTQ at first
-
-That means:
-- keep the existing `transform: spinquant`
-- keep the existing calibration dataset semantics
-- start from `configs/MLX.Sparse/.../spinquant_sparsegpt_*.yaml`
-- use `emit_artifacts: [mask, dense_weight, xtx]` on `sparsify`
-- point `transform: obr` at the producer with `artifacts_from: <step_name>`
-
-This keeps the implementation narrow while making the artifact contract reusable by future pruning backends.
+- no separate pruning/quantization steps before OBR
+- one backend first, preferably `exact_quantopt`
+- one compression setting first, such as `4:8`, `w_bits=4`, `w_groupsize=64`
+- Gemma4 text decoder only, with PLE modules left untouched by selection
 
 ## Likely Repo Design Direction
 
-At a high level, there are two plausible ways to integrate OBR:
-
-### Option A: new joint step
-
-Example:
-
-```yaml
-pipeline:
-  - step: load
-  - step: transform
-  - step: joint_compress
-  - step: materialize
-  - step: eval
-```
-
-Pros:
-- matches the algorithm more honestly
-- one place owns mask generation, curvature collection, compensation, and final quantization
-- cleaner runtime contract
-
-Cons:
-- larger pipeline change
-- duplicates some existing `sparsify` and `quantize` logic unless refactored carefully
-
-### Option B: implement OBR as a quantization backend that consumes sparsity artifacts
-
-Example:
-
-- `sparsify` still generates and stores mask + calibration stats
-- `quantize.backend: obr_spinquant`
-- `quantize` performs pruning compensation + quantization compensation + final quantization
-
-Pros:
-- smaller surface change
-- easier to preserve the current pipeline order
-- fits the current `MLX.Sparse` configs best
-
-Cons:
-- `quantize` starts owning some pruning-specific logic
-- requires `sparsify` to stop being "fire and forget"
-
-For this repository, **Option B is probably the best first implementation**.
-It keeps the current operator flow intact while still letting OBR own the joint compensation logic.
+For this repository, OBR should be treated as a joint compression step.
+Splitting it into `sparsify -> quantize -> restore` lost the exact algorithmic
+ownership boundary and led to incompatible manager/artifact assumptions.
 
 ## Concrete Requirements for a v1 OBR Backend
 
-The backend will need to do the following per eligible linear module:
+The bridge must keep doing the following per eligible linear module:
 
 1. Access the rotated dense weight before final quantization.
 2. Access the pruning mask `M`.
@@ -285,23 +243,21 @@ Artifacts should include at least:
 - calibration data snapshot
 - per-module density summary
 - OBR hyperparameters such as `obr_alpha`, `percdamp`, block size, partition rule
-- whether compensation was pruning-only or pruning+quantization
+- backend name and standalone package path
 
 ## Key Implementation Risks
 
 ### Runtime ownership
 
-If `sparsify` still zeroes weights immediately, OBR loses access to the pre-compensation rotated tensor.
-We need a clear ownership rule for:
-- original rotated weights
-- mask
-- compensated sparse weights
-- final quantized weights
+OBR owns mask generation, compensation, and final quantization inside one step.
+Do not run it after runtime sparsity or QLIP/GPTQ managers have already mutated
+the model.
 
 ### Calibration reuse
 
-OBR and `SparseGPT` both depend on activation statistics.
-We should avoid a design that calibrates once for mask generation and again for compensation if the same signal can be shared.
+OBR and GPTQ-style quantization both depend on activation statistics. The
+current bridge recalibrates inside `step: obr`; any future reuse should happen
+inside `obr_standalone` rather than through stale sparse artifact bundles.
 
 ### Semi-structured semantics
 
@@ -310,42 +266,28 @@ OBR should only compensate onto the retained entries; it must not "resurrect" pr
 
 ### Quantizer mismatch
 
-The public OBR code mixes OBR compensation with RTN/GPTQ-style quantization flows.
-Our first implementation must choose one clear target:
-- match our current `SpinQuant` weight quantizer semantics
-- or add a GPTQ-style OBR path separately
-
-For this repo, matching the current `SpinQuant` weight quantizer first is the safer starting point.
+The quantizer semantics come from `obr_standalone`. Do not rebuild a separate
+surrogate quantizer in pipeline code.
 
 ## Proposed v1 Mental Model for This Repo
 
 The simplest way to think about OBR here is:
 
-- `SpinQuant` gives us the rotated basis
-- `SparseGPT` gives us the mask
-- OBR takes the rotated weights, the mask, and calibration curvature
-- OBR reconstructs better surviving weights before quantization
-- the final quantizer is still our existing weight PTQ
+- optional pipeline transforms prepare the dense model
+- `step: obr` takes dense weights and calibration curvature
+- `obr_standalone` generates masks, compensates, and quantizes
+- pipeline only handles model replay and artifact writing
 
 In other words, for our codebase OBR is best understood as:
 - not a new rotation method
-- not a new pruning mask generator
-- not necessarily a new low-level quantizer
-- but a **second-order reconstruction layer inserted between the current sparsity and quantization machinery**
+- not a post-quantization fixup
+- not a sparse artifact consumer
+- but a **standalone-backed joint compression step**
 
 ## Suggested Next Implementation Step
 
-Before writing the main algorithm, the first engineering step should be a small refactor:
-
-1. Make `sparsify` capable of exposing full masks in runtime state.
-2. Decide where the OBR calibration / Hessian artifact lives.
-3. Choose whether OBR ships as:
-   - a new quantization backend, or
-   - a new joint step
-4. Add one narrow config target:
-   - `SpinQuant`
-   - `SparseGPT 2:4`
-   - weight-only `W4`
-   - one `MLX.Sparse` Llama config
-
-That is enough to get a first end-to-end OBR prototype without broadening the design prematurely.
+1. Add a narrow Gemma4 OBR config using `step: obr`, `backend.name=exact_quantopt`,
+   and the same Bartowski calibration shape used by the GPTQ/QEP baseline.
+2. Run only a tiny TheStage smoke first, for example one layer or one module via
+   `execution.groups` / `execution.only_modules`, before a full model run.
+3. Compare its proxy row against the current GPTQ+QEP q5-to-q4 gs64 baseline.

@@ -1,0 +1,68 @@
+run:
+  name: gemma4_e4b_it_bf16_obr_standalone_exact_w4_4x8_gs64_text_bartowski_v5_smoke_l0_kproj
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: obr
+    name: obr_exact_smoke_l0_kproj
+    use: obr_exact_smoke_l0_kproj
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+obr:
+  obr_exact_smoke_l0_kproj:
+    include_module_patterns:
+      - "model.language_model.*"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 2
+      seq_len: 512
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      w_clip: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: wanda
+      max_obr_layers: 1
+      profile_stdout: true
+    backend:
+      name: exact_quantopt
+    execution:
+      groups: [0]
+      only_modules:
+        - self_attn.k_proj
+      cache_device: cpu
+      profile_stdout: true
