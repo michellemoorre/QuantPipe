@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import math
 import re
@@ -63,8 +64,10 @@ def run_gemma4_internal_diagnostics(
 
     tensor_rows_path = output_dir / "tensor_features.jsonl"
     hessian_rows_path = output_dir / "input_site_hessian.jsonl"
+    output_curvature_rows_path = output_dir / "output_grad_curvature.jsonl"
     tensor_rows: list[dict[str, Any]] = []
     hessian_rows: list[dict[str, Any]] = []
+    output_curvature_rows: list[dict[str, Any]] = []
     data_snapshots: dict[str, Any] = {}
 
     layer_cfg = config.get("layers")
@@ -84,7 +87,7 @@ def run_gemma4_internal_diagnostics(
         if not batches:
             raise ValueError(f"Diagnostic data source {source_name!r} produced no batches.")
 
-        damage_by_module, source_hessian_rows = _run_layerwise_source_diagnostics(
+        damage_by_module, source_hessian_rows, source_output_curvature_rows = _run_layerwise_source_diagnostics(
             model=model,
             config=config,
             batches=batches,
@@ -93,6 +96,7 @@ def run_gemma4_internal_diagnostics(
             requested_layers=requested_layers,
         )
         hessian_rows.extend(source_hessian_rows)
+        output_curvature_rows.extend(source_output_curvature_rows)
         for row in base_rows.values():
             merged = dict(row)
             merged["data_source"] = source_name
@@ -101,7 +105,13 @@ def run_gemma4_internal_diagnostics(
 
     _write_jsonl(tensor_rows_path, tensor_rows)
     _write_jsonl(hessian_rows_path, hessian_rows)
-    top_offenders = _build_top_offenders(tensor_rows=tensor_rows, hessian_rows=hessian_rows)
+    if output_curvature_rows:
+        _write_jsonl(output_curvature_rows_path, output_curvature_rows)
+    top_offenders = _build_top_offenders(
+        tensor_rows=tensor_rows,
+        hessian_rows=hessian_rows,
+        output_curvature_rows=output_curvature_rows,
+    )
     _write_json(output_dir / "top_offenders.json", top_offenders)
     _write_top_offenders_markdown(output_dir / "top_offenders.md", top_offenders)
     _write_json(
@@ -115,12 +125,14 @@ def run_gemma4_internal_diagnostics(
     return {
         "tensor_features": str(tensor_rows_path),
         "input_site_hessian": str(hessian_rows_path),
+        "output_grad_curvature": str(output_curvature_rows_path) if output_curvature_rows else None,
         "top_offenders": str(output_dir / "top_offenders.json"),
         "top_offenders_markdown": str(output_dir / "top_offenders.md"),
         "data_sources": sorted(data_snapshots),
         "metrics": {
             "diagnostic_tensor_rows": float(len(tensor_rows)),
             "diagnostic_hessian_rows": float(len(hessian_rows)),
+            "diagnostic_output_curvature_rows": float(len(output_curvature_rows)),
             "diagnostic_data_sources": float(len(data_snapshots)),
         },
     }
@@ -251,7 +263,7 @@ def _run_layerwise_source_diagnostics(
     source_name: str,
     device: str,
     requested_layers: list[int] | None,
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     import torch
     from pipeline.quantization.gptq import (
         _capture_decoder_inputs,
@@ -282,7 +294,9 @@ def _run_layerwise_source_diagnostics(
 
     damage_by_module: dict[str, dict[str, Any]] = {}
     hessian_rows: list[dict[str, Any]] = []
+    output_curvature_rows: list[dict[str, Any]] = []
     compute_damage = bool(config.get("compute_damage", True))
+    compute_output_curvature = bool(config.get("compute_output_curvature", False))
     for layer_index, layer in enumerate(layers[: last_needed_layer + 1]):
         if layer_index in selected_set:
             log.info(f"diagnose layer {layer_index}")
@@ -321,6 +335,22 @@ def _run_layerwise_source_diagnostics(
                     device=device,
                 )
                 damage_by_module.update(layer_damage)
+            if compute_output_curvature:
+                output_curvature_rows.extend(
+                    _collect_layer_output_curvature(
+                        model=model,
+                        decoder_parent=decoder_parent,
+                        layers=layers,
+                        layers_prefix=layers_prefix,
+                        layer=layer,
+                        layer_index=layer_index,
+                        samples=samples,
+                        batches=batches,
+                        source_name=source_name,
+                        config=config,
+                        device=device,
+                    )
+                )
         if layer_index < last_needed_layer:
             samples = _propagate_layer_samples(
                 layer=layer,
@@ -333,7 +363,7 @@ def _run_layerwise_source_diagnostics(
             )
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-    return damage_by_module, hessian_rows
+    return damage_by_module, hessian_rows, output_curvature_rows
 
 
 def _capture_layer_sites(
@@ -450,6 +480,464 @@ def _compute_layer_damage(
         )
         del x
     return results
+
+
+def _collect_layer_output_curvature(
+    *,
+    model: Any,
+    decoder_parent: Any,
+    layers: list[Any],
+    layers_prefix: str,
+    layer: Any,
+    layer_index: int,
+    samples: list[Any],
+    batches: list[dict[str, Any]],
+    source_name: str,
+    config: dict[str, Any],
+    device: str,
+) -> list[dict[str, Any]]:
+    import torch
+
+    targets = _select_output_curvature_targets(
+        model=model,
+        layer=layer,
+        layers_prefix=layers_prefix,
+        layer_index=layer_index,
+        config=config,
+    )
+    if not targets:
+        return []
+    if len(samples) != len(batches):
+        raise RuntimeError(
+            "Output-curvature diagnostics require sample/batch alignment, got "
+            f"{len(samples)} samples and {len(batches)} batches."
+        )
+
+    matrix_rows = int(config.get("output_curvature_matrix_rows", 2048))
+    spectrum_top_k = int(config.get("output_curvature_top_k", 16))
+    row_sample_mode = str(config.get("output_curvature_row_sample", "stride"))
+    row_sample_seed = int(config.get("output_curvature_row_sample_seed", 42))
+    eps = float(config.get("output_curvature_eps", 1.0e-12))
+    compute_matrix = bool(config.get("output_curvature_compute_matrix", True))
+    energy_points = _output_curvature_energy_points(config=config)
+
+    for target in targets:
+        rows_total = int(target["rows_total"])
+        row_idx = _select_output_curvature_rows(
+            rows_total=rows_total,
+            max_rows=matrix_rows,
+            mode=row_sample_mode,
+            seed=row_sample_seed,
+            key=str(target["module_name"]),
+        )
+        target["row_indices"] = row_idx
+        target["row_mode"] = "full" if int(row_idx.numel()) == rows_total else row_sample_mode
+
+    diag_sums = {
+        str(target["module_name"]): torch.zeros(
+            int(target["rows_total"]),
+            device=device,
+            dtype=torch.float32,
+        )
+        for target in targets
+    }
+    full_sums = {
+        str(target["module_name"]): torch.zeros(
+            (int(target["row_indices"].numel()), int(target["row_indices"].numel())),
+            device=device,
+            dtype=torch.float32,
+        )
+        for target in targets
+        if compute_matrix and int(target["row_indices"].numel()) > 1
+    }
+    token_counts = {str(target["module_name"]): 0 for target in targets}
+    handles = []
+
+    def make_hook(module_name: str, row_indices_cpu: Any):
+        row_indices_by_device: dict[str, Any] = {}
+
+        def hook(_module: Any, _inputs: tuple[Any, ...], output: Any) -> Any:
+            if not isinstance(output, torch.Tensor):
+                raise TypeError(
+                    "Output-curvature diagnostics expects tensor output for "
+                    f"{module_name}, got {type(output)!r}."
+                )
+            tracked = output if output.requires_grad else output.detach().requires_grad_(True)
+
+            def collect_grad(grad: Any) -> None:
+                flat = grad.detach().to(dtype=torch.float32).reshape(-1, grad.shape[-1])
+                diag_sums[module_name].add_(flat.square().sum(dim=0))
+                if module_name in full_sums:
+                    dev_key = str(flat.device)
+                    row_idx = row_indices_by_device.get(dev_key)
+                    if row_idx is None:
+                        row_idx = row_indices_cpu.to(device=flat.device)
+                        row_indices_by_device[dev_key] = row_idx
+                    selected = flat.index_select(1, row_idx)
+                    full_sums[module_name].add_(selected.t().matmul(selected))
+                token_counts[module_name] += int(flat.shape[0])
+
+            tracked.register_hook(collect_grad)
+            return tracked
+
+        return hook
+
+    for target in targets:
+        handles.append(
+            target["module"].register_forward_hook(
+                make_hook(str(target["module_name"]), target["row_indices"])
+            )
+        )
+
+    previous_training = bool(getattr(model, "training", False))
+    model.eval()
+    model.requires_grad_(False)
+    try:
+        with torch.enable_grad():
+            for sample, batch in log.progress(
+                list(zip(samples, batches)),
+                f"diagnose output G L{layer_index}",
+                total=len(samples),
+            ):
+                labels = _labels_from_batch(batch, device=device)
+                model.zero_grad(set_to_none=True)
+                loss = _forward_decoder_tail_loss(
+                    model=model,
+                    decoder_parent=decoder_parent,
+                    layers=layers,
+                    start_layer_index=layer_index,
+                    sample=sample,
+                    labels=labels,
+                    device=device,
+                )
+                loss.backward()
+                del loss, labels
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+    finally:
+        for handle in handles:
+            handle.remove()
+        if previous_training:
+            model.train()
+
+    rows: list[dict[str, Any]] = []
+    for target in targets:
+        module_name = str(target["module_name"])
+        stats = _output_curvature_summary(
+            diag_sum=diag_sums[module_name],
+            full_sum=full_sums.get(module_name),
+            token_count=token_counts[module_name],
+            row_indices=target["row_indices"],
+            eps=eps,
+            top_k=spectrum_top_k,
+            energy_points=energy_points,
+        )
+        rows.append(
+            _json_sanitize(
+                {
+                    "data_source": source_name,
+                    "layer_index": layer_index,
+                    "module_name": module_name,
+                    "module_short_name": _module_short_name(module_name),
+                    "module_family": _module_family(module_name),
+                    "attention_type": _attention_type_by_layer(
+                        model=model,
+                        layer_index=layer_index,
+                    ),
+                    "shape": list(target["shape"]),
+                    "rows_total": int(target["rows_total"]),
+                    "rows_used": int(target["row_indices"].numel()),
+                    "row_mode": str(target["row_mode"]),
+                    "row_sample_seed": row_sample_seed,
+                    "loss": "causal_lm_ce",
+                    **stats,
+                }
+            )
+        )
+    del diag_sums, full_sums
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return rows
+
+
+def _select_output_curvature_targets(
+    *,
+    model: Any,
+    layer: Any,
+    layers_prefix: str,
+    layer_index: int,
+    config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    include = resolve_included_module_names(config)
+    exclude = resolve_excluded_module_names(config, exclude_lm_head_default=True)
+    explicit_patterns = [
+        str(pattern)
+        for pattern in (config.get("output_curvature_module_patterns") or [])
+    ]
+    targets: list[dict[str, Any]] = []
+    for suffix, module in layer.named_modules():
+        if not suffix:
+            continue
+        module_name = f"{layers_prefix}.{layer_index}.{suffix}"
+        if not is_included_module_name(module_name, include):
+            continue
+        if is_excluded_module_name(module_name, exclude):
+            continue
+        if explicit_patterns and not any(
+            fnmatch.fnmatchcase(module_name.lower(), pattern.lower())
+            for pattern in explicit_patterns
+        ):
+            continue
+        weight = getattr(module, "weight", None)
+        data = getattr(weight, "data", weight)
+        if data is None or not hasattr(data, "ndim") or int(data.ndim) != 2:
+            continue
+        targets.append(
+            {
+                "module_name": module_name,
+                "module": module,
+                "shape": [int(dim) for dim in data.shape],
+                "rows_total": int(data.shape[0]),
+            }
+        )
+    return targets
+
+
+def _labels_from_batch(batch: dict[str, Any], *, device: str) -> Any:
+    labels = batch["input_ids"].to(device).clone()
+    attention_mask = batch.get("attention_mask")
+    if attention_mask is not None:
+        labels = labels.masked_fill(attention_mask.to(device) == 0, -100)
+    return labels
+
+
+def _forward_decoder_tail_loss(
+    *,
+    model: Any,
+    decoder_parent: Any,
+    layers: list[Any],
+    start_layer_index: int,
+    sample: Any,
+    labels: Any,
+    device: str,
+) -> Any:
+    import torch
+    import torch.nn.functional as F
+    from pipeline.quantization.gptq import (
+        _LayerInputSample,
+        _extract_layer_hidden_state,
+        _forward_layer_sample_with_kwargs,
+    )
+
+    current_sample = sample
+    hidden_states = None
+    for layer_index in range(start_layer_index, len(layers)):
+        output, updated_kwargs = _forward_layer_sample_with_kwargs(
+            layers[layer_index],
+            current_sample,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
+            device=device,
+        )
+        hidden_states = _extract_layer_hidden_state(output)
+        if layer_index + 1 < len(layers):
+            current_sample = _LayerInputSample(
+                hidden_state=hidden_states,
+                args_tail=current_sample.args_tail,
+                kwargs=_cache_gradient_layer_kwargs(
+                    original=current_sample.kwargs,
+                    updated=updated_kwargs,
+                ),
+                position_embeddings_by_type=current_sample.position_embeddings_by_type,
+                attention_mask_by_type=current_sample.attention_mask_by_type,
+                per_layer_inputs=current_sample.per_layer_inputs,
+            )
+    if hidden_states is None:
+        raise RuntimeError("Output-curvature tail forward did not execute any layers.")
+
+    norm = _resolve_decoder_norm(model=model, decoder_parent=decoder_parent)
+    if norm is not None:
+        hidden_states = norm(hidden_states)
+    lm_head = _resolve_lm_head(model=model)
+    logits = lm_head(hidden_states).float()
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    return F.cross_entropy(
+        shift_logits.view(-1, int(shift_logits.shape[-1])),
+        shift_labels.view(-1),
+        ignore_index=-100,
+    )
+
+
+def _cache_gradient_layer_kwargs(*, original: dict[str, Any], updated: dict[str, Any]) -> dict[str, Any]:
+    cached: dict[str, Any] = {}
+    derived_keys = {"attention_mask", "position_embeddings", "per_layer_input"}
+    for key, value in updated.items():
+        if key in derived_keys:
+            continue
+        if key in original or key == "shared_kv_states":
+            cached[key] = value
+    for key, value in original.items():
+        if key not in cached:
+            cached[key] = value
+    return cached
+
+
+def _resolve_decoder_norm(*, model: Any, decoder_parent: Any) -> Any | None:
+    norm = getattr(decoder_parent, "norm", None)
+    if norm is not None:
+        return norm
+    for name in (
+        "model.language_model.norm",
+        "language_model.norm",
+        "model.norm",
+        "norm",
+    ):
+        try:
+            return get_named_module(model, name)
+        except AttributeError:
+            continue
+    return None
+
+
+def _resolve_lm_head(*, model: Any) -> Any:
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    if callable(get_output_embeddings):
+        lm_head = get_output_embeddings()
+        if lm_head is not None:
+            return lm_head
+    for name in (
+        "lm_head",
+        "model.lm_head",
+        "language_model.lm_head",
+        "model.language_model.lm_head",
+    ):
+        try:
+            return get_named_module(model, name)
+        except AttributeError:
+            continue
+    raise ValueError("Could not resolve output embeddings / lm_head for diagnostics.")
+
+
+def _select_output_curvature_rows(
+    *,
+    rows_total: int,
+    max_rows: int,
+    mode: str,
+    seed: int,
+    key: str,
+) -> Any:
+    import torch
+
+    rows_total = int(rows_total)
+    max_rows = int(max_rows)
+    if max_rows <= 0 or rows_total <= max_rows:
+        return torch.arange(rows_total, dtype=torch.long)
+    if mode == "random":
+        digest = hashlib.sha1(f"{seed}:{key}".encode("utf-8")).digest()
+        local_seed = int.from_bytes(digest[:8], byteorder="little", signed=False) % (2**63 - 1)
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(local_seed)
+        return torch.randperm(rows_total, generator=generator, dtype=torch.long)[:max_rows].sort().values
+    if mode != "stride":
+        raise ValueError(
+            f"Unsupported output_curvature_row_sample={mode!r}; expected 'stride' or 'random'."
+        )
+    stride = max((rows_total + max_rows - 1) // max_rows, 1)
+    return torch.arange(0, rows_total, stride, dtype=torch.long)[:max_rows]
+
+
+def _output_curvature_summary(
+    *,
+    diag_sum: Any,
+    full_sum: Any | None,
+    token_count: int,
+    row_indices: Any,
+    eps: float,
+    top_k: int,
+    energy_points: list[int],
+) -> dict[str, Any]:
+    import torch
+
+    count = max(int(token_count), 1)
+    diag = (diag_sum / count).detach().float().cpu()
+    raw_diag_mean = diag.mean().clamp_min(eps)
+    diag_probs = diag.clamp_min(0.0) / diag.clamp_min(0.0).sum().clamp_min(eps)
+    diag_entropy = _torch_entropy(diag_probs)
+    out: dict[str, Any] = {
+        "grad_tokens": int(token_count),
+        "raw_diag_mean_G": float(raw_diag_mean.item()),
+        "diag_mean_G": float(diag.mean().item()),
+        "diag_std_G": float(diag.std(unbiased=False).item()),
+        "diag_cv_G": float(diag.std(unbiased=False).item() / raw_diag_mean.item()),
+        "diag_min_G": float(diag.min().item()),
+        "diag_max_G": float(diag.max().item()),
+        "diag_entropy_G": float(diag_entropy.item()),
+        "diag_entropy_normalized_G": float((diag_entropy / math.log(max(int(diag.numel()), 2))).item()),
+        "diag_effective_rank_G": float(torch.exp(diag_entropy).item()),
+        "diag_effective_rank_fraction_G": float(torch.exp(diag_entropy).item() / max(int(diag.numel()), 1)),
+        "finite_check_G": bool(torch.isfinite(diag).all().item()),
+    }
+    if full_sum is None:
+        return out
+
+    g = (full_sum / count).detach().float().cpu()
+    g = 0.5 * (g + g.t())
+    g_norm = g.norm().clamp_min(eps)
+    g_diag = g.diagonal().clamp_min(eps)
+    raw_offdiag = g - torch.diag(g.diagonal())
+    inv_sqrt = torch.rsqrt(g_diag)
+    corr = inv_sqrt[:, None] * g * inv_sqrt[None, :]
+    corr = 0.5 * (corr + corr.t())
+    corr_diag = corr.diagonal()
+    corr_offdiag = corr - torch.diag(corr_diag)
+    corr_norm = corr.norm().clamp_min(eps)
+    offdiag_abs = corr_offdiag.abs()
+    eigvals = torch.linalg.eigvalsh(corr).double()
+    eigvals_positive = eigvals.clamp_min(0.0)
+    eig_sum = eigvals_positive.sum().clamp_min(eps)
+    eig_sq_sum = eigvals_positive.square().sum().clamp_min(eps)
+    eig_desc = eigvals_positive.flip(0)
+    top_count = min(max(int(top_k), 0), int(eig_desc.numel()))
+    top_values = eig_desc[:top_count]
+    probs = eigvals_positive / eig_sum
+    entropy = _torch_entropy(probs)
+    for point in energy_points:
+        usable = min(int(point), int(eig_desc.numel()))
+        out[f"energy_at_{point}_G"] = (
+            float((eig_desc[:usable].sum() / eig_sum).item()) if usable > 0 else None
+        )
+    diag_fraction = float(corr_diag.norm().item() / corr_norm.item())
+    out.update(
+        {
+            "matrix_rows_used_G": int(g.shape[0]),
+            "raw_offdiag_energy_G": float(raw_offdiag.norm().item() / g_norm.item()),
+            "corr_offdiag_energy_G": float(corr_offdiag.norm().item() / corr_norm.item()),
+            "corr_diag_energy_fraction_G": diag_fraction,
+            "mean_abs_corr_offdiag_G": float(offdiag_abs.sum().item() / max(offdiag_abs.numel() - int(g.shape[0]), 1)),
+            "max_abs_corr_offdiag_G": float(offdiag_abs.max().item()),
+            "eig_min_corr_G": float(eigvals.min().item()),
+            "eig_max_corr_G": float(eigvals.max().item()),
+            "eig_negative_count_corr_G": int((eigvals < -1.0e-5).sum().item()),
+            "effective_rank_G": float(torch.exp(entropy).item()),
+            "effective_rank_fraction_G": float(torch.exp(entropy).item() / max(int(eigvals.numel()), 1)),
+            "participation_rank_G": float((eig_sum.square() / eig_sq_sum).item()),
+            "spectrum_entropy_G": float(entropy.item()),
+            "spectrum_entropy_normalized_G": float((entropy / math.log(max(int(eigvals.numel()), 2))).item()),
+            "top_eigvals_corr_G": [float(value.item()) for value in top_values],
+            "row_index_min_G": int(row_indices.min().item()) if int(row_indices.numel()) else None,
+            "row_index_max_G": int(row_indices.max().item()) if int(row_indices.numel()) else None,
+            "finite_check_G": bool(torch.isfinite(diag).all().item() and torch.isfinite(corr).all().item()),
+        }
+    )
+    return out
+
+
+def _output_curvature_energy_points(*, config: dict[str, Any]) -> list[int]:
+    raw = config.get("output_curvature_energy_points")
+    if raw is None:
+        raw = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    return sorted({int(item) for item in raw if int(item) > 0})
 
 
 def _quant_damage(
@@ -952,13 +1440,34 @@ def _bits_from_gguf_type(tensor_type: str) -> int | None:
     return None
 
 
-def _build_top_offenders(*, tensor_rows: list[dict[str, Any]], hessian_rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_top_offenders(
+    *,
+    tensor_rows: list[dict[str, Any]],
+    hessian_rows: list[dict[str, Any]],
+    output_curvature_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    output_curvature_rows = output_curvature_rows or []
     return {
         "top_hessian_rel_error_q4": _top_rows(tensor_rows, "hessian_rel_error_q4", descending=True),
         "top_full_diag_gap_q4": _top_rows(tensor_rows, "full_diag_H_error_gap_q4", descending=True),
         "top_byte_efficiency_q4_to_q5": _top_rows(tensor_rows, "byte_efficiency_q4_to_q5", descending=True),
         "top_byte_efficiency_q5_to_q6": _top_rows(tensor_rows, "byte_efficiency_q5_to_q6", descending=True),
         "top_hessian_anisotropy": _top_rows(hessian_rows, "anisotropy", descending=True, name_key="input_site_name"),
+        "top_output_corr_offdiag_G": _top_rows(
+            output_curvature_rows,
+            "corr_offdiag_energy_G",
+            descending=True,
+        ),
+        "top_output_raw_offdiag_G": _top_rows(
+            output_curvature_rows,
+            "raw_offdiag_energy_G",
+            descending=True,
+        ),
+        "top_output_effective_rank_G": _top_rows(
+            output_curvature_rows,
+            "effective_rank_fraction_G",
+            descending=True,
+        ),
         "ple_rows": [
             row for row in tensor_rows
             if str(row.get("module_family")) == "PLE"

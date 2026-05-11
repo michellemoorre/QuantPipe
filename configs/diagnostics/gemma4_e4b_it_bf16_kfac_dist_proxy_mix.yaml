@@ -1,0 +1,70 @@
+run:
+  name: gemma4_e4b_it_bf16_kfac_dist_proxy_mix
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: diagnose
+    name: diagnose_kfac
+    use: kfac_dist_proxy_mix
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+diagnose:
+  kfac_dist_proxy_mix:
+    method: gemma4_internal_tables
+    include_module_patterns:
+      - "model.language_model.*"
+    exclude_lm_head: true
+    cache_device: cpu
+    compute_damage: true
+    compute_output_curvature: true
+    max_tokens_per_site: 8192
+    damage_max_tokens: 1024
+    damage_bits: [3, 4, 5, 6]
+    damage_group_size: 32
+    damage_group_size_by_bit:
+      6: 16
+    damage_symmetric: false
+    damage_row_chunk_size: 128
+    hessian_svd_tokens: 1024
+    hessian_top_k: 1024
+    hessian_svd_device: cuda
+    hessian_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    activation_jaccard_pcts: [0.01, 0.05, 0.10]
+    hessian_dim_sample: 512
+    hessian_structure_tokens: 512
+    output_curvature_matrix_rows: 2048
+    output_curvature_top_k: 32
+    output_curvature_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+    output_curvature_row_sample: stride
+    output_curvature_row_sample_seed: 42
+    max_stat_values: 262144
+    data_sources:
+      - name: dist_proxy_mix
+        kind: dist_proxy_prompts
+        prompt_set: standard
+        max_prompts: 64
+    assignment_sources:
+      - name: ud_q4_k_xl_gguf
+        kind: gguf_metadata
+        metadata_path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-UD-Q4_K_XL.bfloat16.metadata.json
+      - name: q4_k_m_gguf
+        kind: gguf_metadata
+        metadata_path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-Q4_K_M.bfloat16.metadata.json
+      - name: gptq_qep_xl
+        kind: weight_schedule
+        config_path: configs/gemma4_e4b/it_bf16_gptq_qep_ud_q4_k_xl_text_bartowski_v5_calib141x5120_dist_proxy_standard.yaml
+        quantize_use: gptq_qep_ud_q4_k_xl_text_bartowski_v5_calib141x5120
+      - name: q5_to_q4_gs64
+        kind: weight_schedule
+        config_path: configs/gemma4_e4b/it_bf16_gptq_qep_ud_q4_k_xl_q5_to_q4_text_bartowski_v5_calib141x5120_gs64_dist_proxy_standard.yaml
+        quantize_use: gptq_qep_ud_q4_k_xl_q5_to_q4_text_bartowski_v5_calib141x5120_gs64
