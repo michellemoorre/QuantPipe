@@ -29,6 +29,18 @@ _PROMPT_START_RE = re.compile(
 _CSS_BLOCK_START_RE = re.compile(r"^\s*[.#][A-Za-z_-][\w-]*\s*\{")
 _SOURCE_MAP_MARKER = "sourceMappingURL=data:application/json;base64"
 _LONG_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
+_ROLE_LABEL_RE = re.compile(r"^(Q|A|User|Assistant|System):$", flags=re.IGNORECASE)
+_SEPARATOR_ONLY_RE = re.compile(r"^[#=_*~`-]{8,}$")
+_SHORT_NAV_RE = re.compile(
+    r"(Prev\s*\|\s*Contents\s*\|\s*Next|"
+    r"Atom\)|exported from|coment[aá]rios|こちら\s*>>)",
+    flags=re.IGNORECASE,
+)
+_WIKI_EDIT_HEADING_RE = re.compile(
+    r"\[(editar|عدل|modifier\s*\|\s*modifier le code)\]",
+    flags=re.IGNORECASE,
+)
+_PANDOC_IMAGE_ONLY_RE = re.compile(r"^!\[\]\([^)]*\)\{#[^}]+\}$")
 _CODE_RE = re.compile(
     r"(```|\b(def|class|import|from|return|function|const|let|var|"
     r"SELECT|CREATE|INSERT|UPDATE|DELETE|BEGIN|END)\b|"
@@ -573,6 +585,16 @@ def _drop_reason(text: str, *, min_chars: int) -> str | None:
         return "whitespace_garbage"
     if _has_repeated_line_garbage(text):
         return "repeated_line_garbage"
+    if _is_standalone_role_label(text):
+        return "standalone_role_label"
+    if _is_separator_only(text):
+        return "separator_only"
+    if _is_short_navigation_fragment(text):
+        return "short_navigation_fragment"
+    if _is_short_wiki_edit_heading(text):
+        return "wiki_edit_heading"
+    if _is_short_pandoc_fragment(text):
+        return "pandoc_fragment"
     if _has_boundary_glue(text):
         return "boundary_glue"
     if _has_source_map_base64_garbage(text):
@@ -602,6 +624,33 @@ def _has_repeated_line_garbage(text: str) -> bool:
     if max_count / len(lines) >= 0.55:
         return True
     return len(counts) / len(lines) <= 0.25
+
+
+def _is_standalone_role_label(text: str) -> bool:
+    return bool(_ROLE_LABEL_RE.fullmatch(text.strip()))
+
+
+def _is_separator_only(text: str) -> bool:
+    return bool(_SEPARATOR_ONLY_RE.fullmatch(text.strip()))
+
+
+def _is_short_navigation_fragment(text: str) -> bool:
+    return len(text) < 80 and bool(_SHORT_NAV_RE.search(text))
+
+
+def _is_short_wiki_edit_heading(text: str) -> bool:
+    return len(text) < 80 and bool(_WIKI_EDIT_HEADING_RE.search(text))
+
+
+def _is_short_pandoc_fragment(text: str) -> bool:
+    if len(text) >= 90:
+        return False
+    stripped = text.strip()
+    if _PANDOC_IMAGE_ONLY_RE.fullmatch(stripped):
+        return True
+    if "{#" in stripped and re.search(r"(?:^|\s)[=-]{3,}\s*$", stripped):
+        return True
+    return "\n" in stripped and bool(re.search(r"\n[=-]{3,}\s*$", stripped))
 
 
 def _has_boundary_glue(text: str) -> bool:

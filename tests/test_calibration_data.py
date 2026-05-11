@@ -237,3 +237,32 @@ def test_source_map_base64_is_dropped() -> None:
 
     assert result.samples == []
     assert result.dropped["source_map_base64"] == 1
+
+
+def test_low_signal_short_fragments_are_dropped() -> None:
+    text = "\n\n".join(
+        [
+            "Q:",
+            "A:",
+            "################################################################",
+            "Prev | Contents | Next",
+            "This page was exported from Kapitalis",
+            "Referencias[editar]",
+            "Results {#s3}\n=======",
+            "![](pntd.0000211.t001){#pntd-0000211-t001-1}",
+            "Find $[e - 3]$",
+            "@import UIKit;",
+        ]
+    )
+
+    result = build_mlx_atomic_samples(text, min_chars=1, tiny_chars=1)
+
+    assert [sample.text for sample in result.samples] == [
+        "Find $[e - 3]$",
+        "@import UIKit;",
+    ]
+    assert result.dropped["standalone_role_label"] == 2
+    assert result.dropped["separator_only"] == 1
+    assert result.dropped["short_navigation_fragment"] == 2
+    assert result.dropped["wiki_edit_heading"] == 1
+    assert result.dropped["pandoc_fragment"] == 2
