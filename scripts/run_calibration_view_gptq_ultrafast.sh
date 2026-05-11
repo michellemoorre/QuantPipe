@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VARIANT="${1:-all}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
+MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
+WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
+CONFIG_DIR="${CONFIG_DIR:-/workspace/logs/calibration-data/eval_configs/gptq_ultrafast22}"
+VIEW_DIR="${VIEW_DIR:-/workspace/logs/calibration-data/views_smoke}"
+N_SAMPLES="${N_SAMPLES:-22}"
+CTX_LEN="${CTX_LEN:-5120}"
+
+if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
+  # shellcheck disable=SC1091
+  . /etc/profile.d/torsionquant_workspace.sh
+elif [ -f "${WORKSPACE_ENV_PATH}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${WORKSPACE_ENV_PATH}"
+  set +a
+fi
+
+if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
+  echo "Missing ${WORKSPACE_VENV}/bin/python"
+  echo "Run bash scripts/setup_thestage_container.sh once on this container first."
+  exit 1
+fi
+
+PYTHON="${WORKSPACE_VENV}/bin/python"
+mkdir -p "${CONFIG_DIR}"
+
+mapfile -t CONFIGS < <(
+  "${PYTHON}" scripts/build_calibration_view_eval_configs.py \
+    --variant "${VARIANT}" \
+    --output-dir "${CONFIG_DIR}" \
+    --view-dir "${VIEW_DIR}" \
+    --n-samples "${N_SAMPLES}" \
+    --ctx-len "${CTX_LEN}"
+)
+
+if [ "${#CONFIGS[@]}" -eq 0 ]; then
+  echo "No configs were generated for variant ${VARIANT}"
+  exit 1
+fi
+
+for config_path in "${CONFIGS[@]}"; do
+  echo "Running ${config_path}"
+  bash scripts/run_thestage_pipeline.sh "${config_path}" "$@"
+done
