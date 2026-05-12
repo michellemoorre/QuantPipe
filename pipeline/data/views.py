@@ -801,13 +801,39 @@ def _balanced_source_targets(
         for source in available
     )
     scale = min(max_scale, source_scale)
-    return {
+    raw_targets = {
         source: min(
-            available[source],
-            int(scale * max(float(ratios.get(source, 1.0)), 0.0)),
+            float(available[source]),
+            scale * max(float(ratios.get(source, 1.0)), 0.0),
         )
         for source in available
     }
+    targets = {
+        source: min(available[source], int(raw_targets[source]))
+        for source in available
+    }
+    if max_windows is None:
+        return targets
+
+    budget = min(int(max_windows), sum(available.values()))
+    remaining = max(0, budget - sum(targets.values()))
+    fractional_order = sorted(
+        available,
+        key=lambda source: (-(raw_targets[source] - int(raw_targets[source])), source),
+    )
+    while remaining > 0:
+        progressed = False
+        for source in fractional_order:
+            if targets[source] >= available[source]:
+                continue
+            targets[source] += 1
+            remaining -= 1
+            progressed = True
+            if remaining <= 0:
+                break
+        if not progressed:
+            break
+    return targets
 
 
 def _dominant_source(view: CalibrationView) -> str:

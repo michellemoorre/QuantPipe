@@ -93,3 +93,22 @@ def test_source_balanced_views_do_not_mix_sources() -> None:
     assert all(len(view.source_counts) == 1 for view in result.views)
     assert sum(1 for view in result.views if "bartowski_v5" in view.source_counts) == 2
     assert sum(1 for view in result.views if "mlx_v5" in view.source_counts) == 2
+
+
+def test_source_balanced_views_keeps_odd_budget_remainder() -> None:
+    atoms = [
+        *[_atom(f"b{index}", "bartowski_v5", 4) for index in range(8)],
+        *[_atom(f"m{index}", "mlx_v5", 4) for index in range(8)],
+    ]
+
+    result = build_source_balanced_views(
+        atoms,
+        view_prefix="A4_merged_source_balanced_5120",
+        ctx_len=10,
+        token_counter=_count_tokens,
+        token_slicer=_slice_tokens,
+        max_windows=1,
+    )
+
+    assert len(result.views) == 1
+    assert sum(result.summary["source_targets"].values()) == 1
