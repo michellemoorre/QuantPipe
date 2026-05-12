@@ -652,6 +652,7 @@ def _collect_layer_output_curvature(
                         x=module_input,
                         grad=flat,
                         true_scalar=true_scalar_state.get("value"),
+                        valid_mask=true_scalar_state.get("valid_mask"),
                     )
 
             tracked.register_hook(collect_grad)
@@ -802,6 +803,7 @@ class _WeightedInputAccumulator:
         self.bits = [int(bit) for bit in (config.get("output_curvature_weighted_damage_bits") or [4])]
         self.row_chunk_size = int(config.get("damage_row_chunk_size", 128))
         self.symmetric = bool(config.get("damage_symmetric", False))
+        self.valid_only = bool(config.get("output_curvature_weighted_input_valid_only", False))
         self.default_group_size = int(config.get("damage_group_size", 32))
         self.group_size_by_bit = {
             int(k): int(v)
@@ -822,21 +824,31 @@ class _WeightedInputAccumulator:
         self.true_weight_chunks: list[Any] = []
         self.maca_weight_chunks: list[Any] = []
 
-    def add_sample(self, *, x: Any, grad: Any, true_scalar: Any | None) -> None:
+    def add_sample(self, *, x: Any, grad: Any, true_scalar: Any | None, valid_mask: Any | None = None) -> None:
         import torch
 
         rows = min(int(x.shape[0]), int(grad.shape[0]))
         if true_scalar is not None:
             rows = min(rows, int(true_scalar.numel()))
+        if valid_mask is not None:
+            rows = min(rows, int(valid_mask.numel()))
         if rows <= 0:
             return
         x = x[:rows].detach().to(dtype=torch.float32)
         grad = grad[:rows].detach().to(device=x.device, dtype=torch.float32)
-        emp_weight = grad.square().sum(dim=1)
         if true_scalar is None:
             true_weight = torch.zeros(rows, device=x.device, dtype=torch.float32)
         else:
             true_weight = true_scalar[:rows].detach().to(device=x.device, dtype=torch.float32).clamp_min(0.0)
+        if valid_mask is not None and self.valid_only:
+            keep_mask = valid_mask[:rows].detach().to(device=x.device, dtype=torch.bool)
+            if not bool(keep_mask.any().item()):
+                return
+            x = x[keep_mask]
+            grad = grad[keep_mask]
+            true_weight = true_weight[keep_mask]
+            rows = int(x.shape[0])
+        emp_weight = grad.square().sum(dim=1)
         x2 = x.square()
         self.baseline_diag_sum.add_(x2.sum(dim=0).double().cpu())
         self.maca_diag_sum.add_(x2.mean(dim=0).double().cpu())
@@ -862,6 +874,7 @@ class _WeightedInputAccumulator:
             "weighted_A_tokens": int(self.tokens),
             "weighted_A_samples": int(self.samples),
             "weighted_A_damage_tokens": int(self.stored_tokens),
+            "weighted_A_valid_only": bool(self.valid_only),
             "emp_weight_sum_A": self.emp_weight_sum,
             "true_scalar_weight_sum_A": self.true_weight_sum,
         }
@@ -1091,6 +1104,13 @@ def _forward_decoder_tail_loss(
                 )
                 true_scalar[..., :-1] = true_scalar_shift
                 true_scalar_sink["value"] = true_scalar.reshape(-1)
+                valid_mask = torch.zeros(
+                    labels.shape,
+                    device=shift_logits.device,
+                    dtype=torch.bool,
+                )
+                valid_mask[..., :-1] = valid
+                true_scalar_sink["valid_mask"] = valid_mask.reshape(-1)
             if true_output_accumulator is not None:
                 true_output_accumulator.add(probs=probs, valid=valid)
     return F.cross_entropy(

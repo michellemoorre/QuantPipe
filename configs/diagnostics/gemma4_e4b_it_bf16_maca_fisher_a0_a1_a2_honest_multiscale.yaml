@@ -1,0 +1,168 @@
+run:
+  name: gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_honest_multiscale
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: diagnose
+    name: diagnose_maca_fisher
+    use: maca_fisher_a0_a1_a2_honest_multiscale
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+diagnose:
+  maca_fisher_a0_a1_a2_honest_multiscale:
+    method: gemma4_internal_tables
+    include_module_patterns:
+      - "model.language_model.*"
+    exclude_lm_head: true
+    cache_device: cpu
+    layers: [0, 1, 8, 19, 22, 23, 33, 36, 41]
+    compute_damage: true
+    compute_output_curvature: true
+    output_curvature_compute_matrix: false
+    output_curvature_compute_normalized_grad: false
+    output_curvature_compute_weighted_input: true
+    output_curvature_compute_true_output: true
+    output_curvature_weighted_input_valid_only: true
+    output_curvature_weighted_input_max_tokens: 2048
+    output_curvature_weighted_damage_bits: [4]
+    max_tokens_per_site: 2048
+    damage_max_tokens: 512
+    damage_bits: [4]
+    damage_group_size: 32
+    damage_group_size_by_bit:
+      6: 16
+    damage_symmetric: false
+    damage_row_chunk_size: 128
+    hessian_svd_tokens: 512
+    hessian_top_k: 512
+    hessian_svd_device: cuda
+    hessian_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    activation_jaccard_pcts: [0.01, 0.05, 0.10]
+    hessian_dim_sample: 256
+    hessian_structure_tokens: 512
+    output_curvature_matrix_rows: 512
+    output_curvature_spectrum_rows: 256
+    output_curvature_top_k: 16
+    output_curvature_energy_points: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    output_curvature_row_sample: stride
+    output_curvature_row_sample_seed: 42
+    max_stat_values: 262144
+    data_sources:
+      - name: A0_old_bartowski_5120
+        kind: token_batches
+        data:
+          dataset: text
+          split: train
+          data_files:
+            - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+          n_samples: 22
+          seq_len: 5120
+          sample_mode: joined_chunks
+          format: plain
+      - name: A0_old_bartowski_2048
+        kind: token_batches
+        data:
+          dataset: text
+          split: train
+          data_files:
+            - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+          n_samples: 55
+          seq_len: 2048
+          sample_mode: joined_chunks
+          format: plain
+      - name: A0_old_bartowski_1024
+        kind: token_batches
+        data:
+          dataset: text
+          split: train
+          data_files:
+            - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+          n_samples: 110
+          seq_len: 1024
+          sample_mode: joined_chunks
+          format: plain
+      - name: A1_bartowski_atomic_honest_5120
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx5120/A1_bartowski_atomic_honest_5120.jsonl
+          n_samples: null
+          seq_len: 5120
+          sample_mode: row_views
+          format: plain
+      - name: A1_bartowski_atomic_honest_2048
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx2048/A1_bartowski_atomic_honest_2048.jsonl
+          n_samples: null
+          seq_len: 2048
+          sample_mode: row_views
+          format: plain
+      - name: A1_bartowski_atomic_honest_1024
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx1024/A1_bartowski_atomic_honest_1024.jsonl
+          n_samples: null
+          seq_len: 1024
+          sample_mode: row_views
+          format: plain
+      - name: A2_mlx_atomic_honest_5120
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx5120/A2_mlx_atomic_honest_5120.jsonl
+          n_samples: null
+          seq_len: 5120
+          sample_mode: row_views
+          format: plain
+      - name: A2_mlx_atomic_honest_2048
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx2048/A2_mlx_atomic_honest_2048.jsonl
+          n_samples: null
+          seq_len: 2048
+          sample_mode: row_views
+          format: plain
+      - name: A2_mlx_atomic_honest_1024
+        kind: token_batches
+        data:
+          dataset: json
+          split: train
+          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx1024/A2_mlx_atomic_honest_1024.jsonl
+          n_samples: null
+          seq_len: 1024
+          sample_mode: row_views
+          format: plain
+    assignment_sources:
+      - name: ud_q4_k_xl_gguf
+        kind: gguf_metadata
+        metadata_path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-UD-Q4_K_XL.bfloat16.metadata.json
+      - name: q4_k_m_gguf
+        kind: gguf_metadata
+        metadata_path: /workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E4B-it-GGUF/653803f092503c04a65164346f3208a36e707693/gemma-4-E4B-it-Q4_K_M.bfloat16.metadata.json
+      - name: gptq_qep_xl
+        kind: weight_schedule
+        config_path: configs/gemma4_e4b/it_bf16_gptq_qep_ud_q4_k_xl_text_bartowski_v5_calib141x5120_dist_proxy_standard.yaml
+        quantize_use: gptq_qep_ud_q4_k_xl_text_bartowski_v5_calib141x5120
+      - name: q5_q6_to_q4_gs64
+        kind: weight_schedule
+        config_path: configs/gemma4_e4b/it_bf16_gptq_qep_ud_q4_k_xl_q5_q6_to_q4_text_bartowski_v5_calib141x5120_gs64_dist_proxy_standard.yaml
+        quantize_use: gptq_qep_ud_q4_k_xl_q5_q6_to_q4_text_bartowski_v5_calib141x5120_gs64

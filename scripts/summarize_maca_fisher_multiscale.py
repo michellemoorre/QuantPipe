@@ -28,6 +28,12 @@ def main() -> int:
     parser.add_argument("--step-dir", type=Path, default=DEFAULT_STEP_DIR)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--markdown-name", default="maca_fisher_a0_a1_a2_multiscale.md")
+    parser.add_argument("--title", default="MaCa/Fisher Multiscale Calibration Diagnostics")
+    parser.add_argument(
+        "--scales-note",
+        default="`5120/2048/1024` with `22/55/110` windows.",
+    )
+    parser.add_argument("--extra-note", action="append", default=[])
     args = parser.parse_args()
 
     rows = [
@@ -43,7 +49,17 @@ def main() -> int:
     write_csv(args.output_dir / "maca_fisher_mode_summary.csv", aggregate_rows(long_rows))
     write_csv(args.output_dir / "maca_fisher_mode_rows.csv", long_rows)
     report_path = args.output_dir / args.markdown_name
-    report_path.write_text(render_markdown(rows, long_rows, args.step_dir), encoding="utf-8")
+    report_path.write_text(
+        render_markdown(
+            rows,
+            long_rows,
+            args.step_dir,
+            title=args.title,
+            scales_note=args.scales_note,
+            extra_notes=args.extra_note,
+        ),
+        encoding="utf-8",
+    )
     print(
         json.dumps(
             {
@@ -142,14 +158,20 @@ def render_markdown(
     module_rows: list[dict[str, Any]],
     long_rows: list[dict[str, Any]],
     step_dir: Path,
+    *,
+    title: str,
+    scales_note: str,
+    extra_notes: list[str],
 ) -> str:
     summary = aggregate_rows(long_rows)
+    variants = sorted({str(row.get("variant")) for row in long_rows if row.get("variant")})
+    source_text = ", ".join(f"`{variant}`" for variant in variants) if variants else "`unknown`"
     lines = [
-        "# MaCa/Fisher Multiscale Calibration Diagnostics",
+        f"# {title}",
         "",
         f"- Step dir: `{step_dir}`",
-        "- Sources: `A0_old_bartowski`, `A1_bartowski_atomic`, `A2_mlx_atomic`.",
-        "- Scales: `5120/2048/1024` with `22/55/110` windows.",
+        f"- Sources: {source_text}.",
+        f"- Scales: {scales_note}",
         "- Modes: `token = X^T X / total tokens`, `maca = mean_i(X_i^T X_i / L_i)`, `fisher_emp = ||g||^2` weighted, `fisher_true_scalar = (1 - ||p||^2)` weighted.",
         "",
         "## By Source And Scale",
@@ -234,6 +256,8 @@ def render_markdown(
             "- Prior 5120 KL anchors for the 22-window smoke were approximately A0 `0.0803`, A1 `0.0852`, A2 `0.0925`.",
         ]
     )
+    for note in extra_notes:
+        lines.append(f"- {note}")
     return "\n".join(lines) + "\n"
 
 

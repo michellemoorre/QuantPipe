@@ -117,6 +117,90 @@ def build_calibration_views(
     )
 
 
+def build_unpacked_calibration_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None = None,
+    max_windows: int | None = None,
+    selection_policy: str = "even_spread",
+) -> ViewBuildResult:
+    if ctx_len <= 0:
+        raise ValueError("ctx_len must be positive.")
+    if selection_policy not in {"even_spread", "source_order", "longest"}:
+        raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
+
+    normalized = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    short_atoms = [atom for atom in normalized if int(atom["token_len"]) <= ctx_len]
+    long_atoms = [atom for atom in normalized if int(atom["token_len"]) > ctx_len]
+
+    views: list[CalibrationView] = []
+    for atom in normalized:
+        if int(atom["token_len"]) <= ctx_len:
+            text = str(atom["text"]).strip()
+            if not text:
+                continue
+            token_len = token_counter(text)
+            if token_len <= 0:
+                continue
+            views.append(
+                _make_view(
+                    view_id=f"{view_prefix}_{len(views):06d}",
+                    view_type="atomic_full",
+                    ctx_len=ctx_len,
+                    atoms=[atom],
+                    text=text,
+                    token_len=token_len,
+                    metadata={
+                        "packing_policy": "none",
+                        "source_atomic_token_len": int(atom["token_len"]),
+                    },
+                )
+            )
+            continue
+        views.extend(
+            _slice_long_atoms(
+                [atom],
+                view_prefix=view_prefix,
+                ctx_len=ctx_len,
+                token_counter=token_counter,
+                token_slicer=token_slicer,
+            )
+        )
+
+    selected = _select_unpacked_views(
+        views,
+        max_windows=max_windows,
+        selection_policy=selection_policy,
+    )
+    omitted_windows = max(0, len(views) - len(selected))
+    selected = _reindex_views(selected, view_prefix=view_prefix)
+    return ViewBuildResult(
+        views=selected,
+        total_atoms=len(normalized),
+        packed_atoms=0,
+        sliced_atoms=len(long_atoms),
+        omitted_windows=omitted_windows,
+        summary={
+            **_summarize_views(
+                selected,
+                total_atoms=len(normalized),
+                packed_atoms=0,
+                sliced_atoms=len(long_atoms),
+                omitted_windows=omitted_windows,
+                ctx_len=ctx_len,
+                max_windows=max_windows,
+            ),
+            "unpacked": True,
+            "unpacked_short_atoms": len(short_atoms),
+            "candidate_views": len(views),
+            "selection_policy": selection_policy,
+        },
+    )
+
+
 def build_source_balanced_views(
     atoms: list[dict[str, Any]],
     *,
@@ -204,6 +288,50 @@ def build_source_balanced_views(
             },
         },
     )
+
+
+def _select_unpacked_views(
+    views: list[CalibrationView],
+    *,
+    max_windows: int | None,
+    selection_policy: str,
+) -> list[CalibrationView]:
+    if max_windows is None or len(views) <= max_windows:
+        return list(views)
+    if max_windows < 0:
+        raise ValueError("max_windows must be non-negative.")
+    if max_windows == 0:
+        return []
+    if selection_policy == "source_order":
+        return list(views[:max_windows])
+    if selection_policy == "longest":
+        return [
+            view
+            for _, view in sorted(
+                enumerate(views),
+                key=lambda item: (-item[1].token_len, item[0]),
+            )[:max_windows]
+        ]
+    if selection_policy != "even_spread":
+        raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
+
+    if max_windows == 1:
+        return [views[len(views) // 2]]
+
+    selected: list[CalibrationView] = []
+    seen: set[int] = set()
+    last = len(views) - 1
+    for slot in range(max_windows):
+        index = round(slot * last / (max_windows - 1))
+        while index in seen and index < last:
+            index += 1
+        while index in seen and index > 0:
+            index -= 1
+        if index in seen:
+            continue
+        seen.add(index)
+        selected.append(views[index])
+    return selected
 
 
 def _slice_long_atoms(
