@@ -84,6 +84,16 @@ def main() -> None:
     parser.add_argument("--ctx-len", type=int, default=5120)
     parser.add_argument("--eval-profile", default="ultrafast")
     parser.add_argument(
+        "--run-prefix",
+        default="gemma4_e4b_it_bf16_gptq_ud_q4_k_xl",
+        help="Prefix for generated run names before _calib_<variant>.",
+    )
+    parser.add_argument(
+        "--quant-key-prefix",
+        default="gptq_ud_q4_k_xl",
+        help="Prefix for generated quantize keys before _calib_<variant>.",
+    )
+    parser.add_argument(
         "--manifest",
         type=Path,
         help="Optional JSON manifest path. Defaults to output-dir/manifest.json.",
@@ -108,6 +118,8 @@ def main() -> None:
             n_samples=args.n_samples,
             ctx_len=args.ctx_len,
             eval_profile=args.eval_profile,
+            run_prefix=args.run_prefix,
+            quant_key_prefix=args.quant_key_prefix,
         )
         path = output_dir / f"{cfg['run']['name']}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -168,15 +180,17 @@ def _build_config(
     n_samples: int,
     ctx_len: int,
     eval_profile: str,
+    run_prefix: str,
+    quant_key_prefix: str,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = variant["slug"]
     eval_key = f"dist_proxy_{eval_profile}"
-    run_name = f"gemma4_e4b_it_bf16_gptq_ud_q4_k_xl_calib_{slug}_dist_proxy_{eval_profile}"
-    quant_key = f"gptq_ud_q4_k_xl_calib_{slug}"
+    run_name = f"{run_prefix}_calib_{slug}_dist_proxy_{eval_profile}"
+    quant_key = f"{quant_key_prefix}_calib_{slug}"
 
     cfg["run"]["name"] = run_name
-    cfg["pipeline"][1]["name"] = f"gptq_mixed_calib_{slug}"
+    cfg["pipeline"][1]["name"] = quant_key
     cfg["pipeline"][1]["use"] = quant_key
     cfg["pipeline"][2]["use"] = eval_key
 

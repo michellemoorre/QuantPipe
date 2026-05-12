@@ -15,6 +15,9 @@ CONFIG_DIR="${CONFIG_DIR:-/workspace/logs/calibration-data/eval_configs/gptq_${E
 VIEW_DIR="${VIEW_DIR:-/workspace/logs/calibration-data/views_smoke}"
 N_SAMPLES="${N_SAMPLES:-22}"
 CTX_LEN="${CTX_LEN:-5120}"
+BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_gptq_ud_q4_k_xl_text_bartowski_v5_calib141x5120_dist_proxy_fast.yaml}"
+RUN_PREFIX="${RUN_PREFIX:-gemma4_e4b_it_bf16_gptq_ud_q4_k_xl}"
+QUANT_KEY_PREFIX="${QUANT_KEY_PREFIX:-gptq_ud_q4_k_xl}"
 
 if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
   # shellcheck disable=SC1091
@@ -43,11 +46,14 @@ mapfile -t CONFIGS < <(
   done
   "${PYTHON}" scripts/build_calibration_view_eval_configs.py \
     "${GENERATOR_ARGS[@]}" \
+    --base-config "${BASE_CONFIG}" \
     --output-dir "${CONFIG_DIR}" \
     --view-dir "${VIEW_DIR}" \
     --n-samples "${N_SAMPLES}" \
     --ctx-len "${CTX_LEN}" \
-    --eval-profile "${EVAL_PROFILE}"
+    --eval-profile "${EVAL_PROFILE}" \
+    --run-prefix "${RUN_PREFIX}" \
+    --quant-key-prefix "${QUANT_KEY_PREFIX}"
 )
 
 if [ "${#CONFIGS[@]}" -eq 0 ]; then
