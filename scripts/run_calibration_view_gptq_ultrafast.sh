@@ -10,7 +10,8 @@ WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
 MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
 WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
 WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
-CONFIG_DIR="${CONFIG_DIR:-/workspace/logs/calibration-data/eval_configs/gptq_ultrafast22}"
+EVAL_PROFILE="${EVAL_PROFILE:-ultrafast}"
+CONFIG_DIR="${CONFIG_DIR:-/workspace/logs/calibration-data/eval_configs/gptq_${EVAL_PROFILE}22}"
 VIEW_DIR="${VIEW_DIR:-/workspace/logs/calibration-data/views_smoke}"
 N_SAMPLES="${N_SAMPLES:-22}"
 CTX_LEN="${CTX_LEN:-5120}"
@@ -45,7 +46,8 @@ mapfile -t CONFIGS < <(
     --output-dir "${CONFIG_DIR}" \
     --view-dir "${VIEW_DIR}" \
     --n-samples "${N_SAMPLES}" \
-    --ctx-len "${CTX_LEN}"
+    --ctx-len "${CTX_LEN}" \
+    --eval-profile "${EVAL_PROFILE}"
 )
 
 if [ "${#CONFIGS[@]}" -eq 0 ]; then

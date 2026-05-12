@@ -54,7 +54,7 @@ VARIANTS: dict[str, dict[str, Any]] = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Build GPTQ ultrafast smoke configs for calibration view variants."
+        description="Build GPTQ distribution-proxy configs for calibration view variants."
     )
     parser.add_argument(
         "--base-config",
@@ -67,7 +67,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("/workspace/logs/calibration-data/eval_configs/gptq_ultrafast22"),
+        default=None,
     )
     parser.add_argument(
         "--view-dir",
@@ -82,6 +82,7 @@ def main() -> None:
     )
     parser.add_argument("--n-samples", type=int, default=22)
     parser.add_argument("--ctx-len", type=int, default=5120)
+    parser.add_argument("--eval-profile", default="ultrafast")
     parser.add_argument(
         "--manifest",
         type=Path,
@@ -91,7 +92,10 @@ def main() -> None:
 
     base_config = _load_yaml(args.base_config)
     selected = _select_variants(args.variant or ["all"])
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = args.output_dir or Path(
+        f"/workspace/logs/calibration-data/eval_configs/gptq_{args.eval_profile}22"
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: list[dict[str, Any]] = []
     for variant_id in selected:
@@ -103,8 +107,9 @@ def main() -> None:
             view_dir=args.view_dir,
             n_samples=args.n_samples,
             ctx_len=args.ctx_len,
+            eval_profile=args.eval_profile,
         )
-        path = args.output_dir / f"{cfg['run']['name']}.yaml"
+        path = output_dir / f"{cfg['run']['name']}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
         manifest.append(
             {
@@ -118,7 +123,7 @@ def main() -> None:
         )
         print(path)
 
-    manifest_path = args.manifest or (args.output_dir / "manifest.json")
+    manifest_path = args.manifest or (output_dir / "manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -162,16 +167,18 @@ def _build_config(
     view_dir: Path,
     n_samples: int,
     ctx_len: int,
+    eval_profile: str,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = variant["slug"]
-    run_name = f"gemma4_e4b_it_bf16_gptq_ud_q4_k_xl_calib_{slug}_dist_proxy_ultrafast"
+    eval_key = f"dist_proxy_{eval_profile}"
+    run_name = f"gemma4_e4b_it_bf16_gptq_ud_q4_k_xl_calib_{slug}_dist_proxy_{eval_profile}"
     quant_key = f"gptq_ud_q4_k_xl_calib_{slug}"
 
     cfg["run"]["name"] = run_name
     cfg["pipeline"][1]["name"] = f"gptq_mixed_calib_{slug}"
     cfg["pipeline"][1]["use"] = quant_key
-    cfg["pipeline"][2]["use"] = "dist_proxy_ultrafast"
+    cfg["pipeline"][2]["use"] = eval_key
 
     old_quant_key = next(iter(cfg["quantize"]))
     quant_cfg = cfg["quantize"][old_quant_key]
@@ -185,8 +192,8 @@ def _build_config(
 
     old_eval_key = next(iter(cfg["eval"]))
     eval_cfg = cfg["eval"][old_eval_key]
-    eval_cfg["profile"] = "ultrafast"
-    cfg["eval"] = {"dist_proxy_ultrafast": eval_cfg}
+    eval_cfg["profile"] = eval_profile
+    cfg["eval"] = {eval_key: eval_cfg}
 
     metadata = dict(cfg.get("metadata") or {})
     metadata["calibration_view_variant"] = variant_id
