@@ -63,6 +63,7 @@ def _collect_row(
     view_summary = ((view_report or {}).get("variants") or {}).get(variant) or {}
     row: dict[str, Any] = {
         "variant": variant,
+        "hessian_aggregation": item.get("hessian_aggregation"),
         "run_name": run_name,
         "run_dir": str(run_dir),
         "config_path": item.get("config_path"),
@@ -93,6 +94,7 @@ def _read_json(path: Path | None) -> Any:
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     fieldnames = [
         "variant",
+        "hessian_aggregation",
         "view_count",
         "scale_counts",
         "token_p50",
@@ -140,18 +142,20 @@ def _render_markdown(
     lines.extend(
         [
             "- Calibration: one joint mixed-scale JSONL per dataset, `22@5120 + 55@2048 + 110@1024`.",
+            "- Hessian aggregation: `maca` means `mean_i(X_i^T X_i / L_i)`; `token` means legacy `X^T X / total_tokens`.",
             "- Quant: GPTQ+QEP, q5/q6->q4 schedule, group size 64, `qep.alpha=0.5`.",
             "- Eval: `distribution_proxy` profile `standard`.",
             "",
             "Lower is better for KL and NLL gap. Higher is better for Top1, EAR, and LCP.",
             "",
-            "| variant | views | scales | token p50 | token p90 | token max | kl_mean | kl_p95 | top1 | ear | nll_gap | lcp | code_kl | general_kl | ifeval_kl | mcq_kl | synthetic_kl |",
-            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| variant | H agg | views | scales | token p50 | token p90 | token max | kl_mean | kl_p95 | top1 | ear | nll_gap | lcp | code_kl | general_kl | ifeval_kl | mcq_kl | synthetic_kl |",
+            "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in rows:
         lines.append(
-            f"| {row['variant']} | {fmt(row.get('view_count'))} | "
+            f"| {row['variant']} | `{row.get('hessian_aggregation')}` | "
+            f"{fmt(row.get('view_count'))} | "
             f"`{row.get('scale_counts')}` | {fmt(row.get('token_p50'))} | "
             f"{fmt(row.get('token_p90'))} | {fmt(row.get('token_max'))} | "
             f"{fmt(row.get('kl_mean'))} | {fmt(row.get('kl_p95'))} | "

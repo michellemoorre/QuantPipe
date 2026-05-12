@@ -325,13 +325,15 @@ def build_joint_multiscale_packed_calibration_views(
     token_slicer: TokenSlicer | None = None,
     separator: str = "\n\n",
     selection_policy: str = "highest_fill",
+    reuse_atoms_across_scales: bool = True,
 ) -> ViewBuildResult:
     if not scales:
         raise ValueError("At least one scale is required.")
     if selection_policy not in {"highest_fill", "packed_order"}:
         raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
 
-    remaining_atoms = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    normalized = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    remaining_atoms = list(normalized)
     selected: list[CalibrationView] = []
     scale_summaries: dict[str, Any] = {}
     omitted_windows = 0
@@ -341,8 +343,9 @@ def build_joint_multiscale_packed_calibration_views(
     for scale_index, (ctx_len, max_windows) in enumerate(scales):
         if ctx_len <= 0 or max_windows < 0:
             raise ValueError(f"Invalid scale spec: {(ctx_len, max_windows)!r}")
+        scale_atoms = normalized if reuse_atoms_across_scales else remaining_atoms
         result = build_calibration_views(
-            remaining_atoms,
+            scale_atoms,
             view_prefix=f"{view_prefix}_ctx{ctx_len}",
             ctx_len=ctx_len,
             token_counter=token_counter,
@@ -353,9 +356,10 @@ def build_joint_multiscale_packed_calibration_views(
         )
         scale_selected = result.views
         used_atomic_ids = {atomic_id for view in scale_selected for atomic_id in view.atomic_ids}
-        remaining_atoms = [
-            atom for atom in remaining_atoms if str(atom.get("id")) not in used_atomic_ids
-        ]
+        if not reuse_atoms_across_scales:
+            remaining_atoms = [
+                atom for atom in remaining_atoms if str(atom.get("id")) not in used_atomic_ids
+            ]
         packed_atoms += sum(
             int(view.metadata.get("atomic_count") or len(view.atomic_ids))
             for view in scale_selected
@@ -378,16 +382,19 @@ def build_joint_multiscale_packed_calibration_views(
                         "scale_ctx_len": ctx_len,
                         "scale_requested_windows": max_windows,
                         "scale_selection_policy": selection_policy,
+                        "reuse_atoms_across_scales": reuse_atoms_across_scales,
                     },
                 )
             )
         scale_summaries[str(ctx_len)] = {
             **result.summary,
-            "remaining_atoms_after_scale": len(remaining_atoms),
+            "reuse_atoms_across_scales": reuse_atoms_across_scales,
         }
+        if not reuse_atoms_across_scales:
+            scale_summaries[str(ctx_len)]["remaining_atoms_after_scale"] = len(remaining_atoms)
 
     selected = _reindex_views(selected, view_prefix=view_prefix)
-    total_atoms = len(atoms)
+    total_atoms = len(normalized)
     return ViewBuildResult(
         views=selected,
         total_atoms=total_atoms,
@@ -407,7 +414,8 @@ def build_joint_multiscale_packed_calibration_views(
             "packed": True,
             "separator": separator,
             "selection_policy": selection_policy,
-            "remaining_atoms": len(remaining_atoms),
+            "reuse_atoms_across_scales": reuse_atoms_across_scales,
+            "remaining_atoms": None if reuse_atoms_across_scales else len(remaining_atoms),
             "scales": scale_summaries,
         },
     )

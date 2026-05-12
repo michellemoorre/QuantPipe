@@ -48,8 +48,9 @@ PYTHON="${WORKSPACE_VENV}/bin/python"
 EVAL_PROFILE="${EVAL_PROFILE:-standard}"
 SCALES="${SCALES:-5120:22,2048:55,1024:110}"
 VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/joint_multiscale_views_gptq_qep_q5q6_gs64}"
-CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/eval_configs/gptq_qep_q5q6_gs64_joint_multiscale_${EVAL_PROFILE}}"
-SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gptq_qep_q5q6_gs64_joint_multiscale_${EVAL_PROFILE}}"
+HESSIAN_AGGREGATION="${HESSIAN_AGGREGATION:-maca}"
+CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/eval_configs/gptq_qep_q5q6_gs64_joint_multiscale_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
+SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gptq_qep_q5q6_gs64_joint_multiscale_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
 BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_gptq_qep_ud_q4_k_xl_q5_q6_to_q4_text_bartowski_v5_calib141x5120_gs64_dist_proxy_standard.yaml}"
 RAW_DIR="${RAW_DIR:-${MISC_ROOT}/calibration-data/raw}"
 BARTOWSKI_RAW="${BARTOWSKI_RAW:-${RAW_DIR}/bartowski_calibration_datav5.txt}"
@@ -62,7 +63,8 @@ mkdir -p "${VIEW_DIR}" "${CONFIG_DIR}" "${SUMMARY_DIR}"
   --bartowski-raw "${BARTOWSKI_RAW}" \
   --scales "${SCALES}" \
   --selection-policy highest_fill \
-  --atomic-view-policy packed
+  --atomic-view-policy packed \
+  --reuse-atoms-across-scales
 
 mapfile -t CONFIGS < <(
   IFS=',' read -r -a VARIANTS <<< "${VARIANT_SPEC}"
@@ -76,6 +78,7 @@ mapfile -t CONFIGS < <(
     --output-dir "${CONFIG_DIR}" \
     --view-dir "${VIEW_DIR}" \
     --eval-profile "${EVAL_PROFILE}" \
+    --hessian-aggregation "${HESSIAN_AGGREGATION}" \
     --manifest "${CONFIG_DIR}/manifest.json"
 )
 
@@ -94,8 +97,8 @@ done
   --runs-root "${TORSIONQUANT_RUNS_ROOT}" \
   --view-report "${VIEW_DIR}/joint_multiscale_view_report.json" \
   --output-dir "${SUMMARY_DIR}" \
-  --markdown-name "gptq_qep_q5q6_gs64_joint_multiscale_${EVAL_PROFILE}.md" \
-  --csv-name "gptq_qep_q5q6_gs64_joint_multiscale_${EVAL_PROFILE}.csv"
+  --markdown-name "gptq_qep_q5q6_gs64_joint_multiscale_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md" \
+  --csv-name "gptq_qep_q5q6_gs64_joint_multiscale_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.csv"
 
 echo
 echo "===== Joint multiscale view report ====="
@@ -103,4 +106,4 @@ sed -n '1,180p' "${VIEW_DIR}/joint_multiscale_view_report.md"
 
 echo
 echo "===== Joint multiscale KL summary ====="
-sed -n '1,220p' "${SUMMARY_DIR}/gptq_qep_q5q6_gs64_joint_multiscale_${EVAL_PROFILE}.md"
+sed -n '1,220p' "${SUMMARY_DIR}/gptq_qep_q5q6_gs64_joint_multiscale_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md"

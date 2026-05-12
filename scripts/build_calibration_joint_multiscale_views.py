@@ -57,6 +57,16 @@ def main() -> int:
         choices=["packed", "unpacked"],
         default="packed",
     )
+    parser.add_argument(
+        "--reuse-atoms-across-scales",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "For packed atomic views, build each requested scale from the full atomic pool. "
+            "This keeps the joint view counts comparable when a source has too few tokens "
+            "for disjoint 5120/2048/1024 packing."
+        ),
+    )
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -91,6 +101,7 @@ def main() -> int:
                 token_slicer=codec.slice_text,
                 separator=args.separator,
                 selection_policy=args.selection_policy,
+                reuse_atoms_across_scales=args.reuse_atoms_across_scales,
             )
         else:
             result = build_joint_multiscale_unpacked_calibration_views(
@@ -114,6 +125,9 @@ def main() -> int:
         "view_policy": f"joint_multiscale_{args.atomic_view_policy}",
         "selection_policy": args.selection_policy,
         "atomic_view_policy": args.atomic_view_policy,
+        "reuse_atoms_across_scales": (
+            args.reuse_atoms_across_scales if args.atomic_view_policy == "packed" else None
+        ),
         "separator_repr": repr(args.separator),
         "bartowski_raw": str(args.bartowski_raw),
         "variants": {
@@ -342,6 +356,7 @@ def _render_report(summary: dict[str, Any]) -> str:
         f"- Tokenizer: `{summary['tokenizer']}`",
         f"- View policy: `{summary['view_policy']}`",
         f"- Selection policy: `{summary['selection_policy']}`",
+        f"- Reuse atoms across scales: `{summary['reuse_atoms_across_scales']}`",
         f"- Scales: `{summary['scales']}`",
         "",
         "Each artifact is one mixed calibration dataset. It contains all requested scales in a single JSONL, so GPTQ receives one joint list of variable-length calibration batches.",
@@ -361,7 +376,7 @@ def _render_report(summary: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "A0 is generated from the old joined Bartowski token stream with non-overlapping windows when enough tokens are available. A1/A2 default to packed/sliced atomic views and remove already used atomic ids before moving to the next scale.",
+            "A0 is generated from the old joined Bartowski token stream with non-overlapping windows when enough tokens are available. A1/A2 default to packed/sliced atomic views. With `reuse_atoms_across_scales=True`, each scale is packed from the full atomic pool so small sources such as MLX still produce the requested 5120/2048/1024 mix; this intentionally reuses source atoms across scales but does not duplicate short atoms across packed bins within one scale.",
             "",
         ]
     )

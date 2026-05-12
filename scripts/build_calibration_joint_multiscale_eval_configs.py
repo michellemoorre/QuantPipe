@@ -57,11 +57,20 @@ def main() -> None:
     parser.add_argument("--eval-profile", default="standard")
     parser.add_argument(
         "--run-prefix",
-        default="gemma4_e4b_it_bf16_gptq_qep_q5q6_gs64_joint_multiscale",
+        default="gemma4_e4b_it_bf16_gptq_qep_q5q6_gs64_joint_multiscale_maca",
     )
     parser.add_argument(
         "--quant-key-prefix",
-        default="gptq_qep_q5q6_gs64_joint_multiscale",
+        default="gptq_qep_q5q6_gs64_joint_multiscale_maca",
+    )
+    parser.add_argument(
+        "--hessian-aggregation",
+        choices=["token", "maca", "sample_mean", "length_normalized"],
+        default="maca",
+        help=(
+            "GPTQ Hessian aggregation. token is legacy X^T X / total_tokens; "
+            "maca/sample_mean/length_normalized is mean_i(X_i^T X_i / L_i)."
+        ),
     )
     parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
@@ -82,6 +91,7 @@ def main() -> None:
             eval_profile=args.eval_profile,
             run_prefix=args.run_prefix,
             quant_key_prefix=args.quant_key_prefix,
+            hessian_aggregation=args.hessian_aggregation,
         )
         path = args.output_dir / f"{cfg['run']['name']}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -94,6 +104,7 @@ def main() -> None:
                 "config_path": str(path),
                 "run_name": cfg["run"]["name"],
                 "quantize_key": quant_key,
+                "hessian_aggregation": args.hessian_aggregation,
                 "data": cfg["quantize"][quant_key]["data"],
             }
         )
@@ -145,6 +156,7 @@ def _build_config(
     eval_profile: str,
     run_prefix: str,
     quant_key_prefix: str,
+    hessian_aggregation: str,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = variant["slug"]
@@ -159,6 +171,9 @@ def _build_config(
 
     old_quant_key = next(iter(cfg["quantize"]))
     quant_cfg = cfg["quantize"][old_quant_key]
+    gptq_cfg = dict(quant_cfg.get("gptq") or {})
+    gptq_cfg["hessian_aggregation"] = hessian_aggregation
+    quant_cfg["gptq"] = gptq_cfg
     quant_cfg["data"] = {
         "dataset": "json",
         "split": "train",
@@ -179,6 +194,7 @@ def _build_config(
     metadata["calibration_view_variant"] = variant_id
     metadata["calibration_view_description"] = variant["description"]
     metadata["calibration_view_policy"] = "joint_multiscale"
+    metadata["gptq_hessian_aggregation"] = hessian_aggregation
     cfg["metadata"] = metadata
     return cfg
 

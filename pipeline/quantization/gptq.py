@@ -40,7 +40,9 @@ SEQUENTIAL_LAYER_GROUPS = [
 class _HessianStats:
     hessian: torch.Tensor | None = None
     qep_cross: torch.Tensor | None = None
-    samples: int = 0
+    samples: float = 0.0
+    token_count: int = 0
+    sequence_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -328,6 +330,14 @@ def run_gptq_quantization(
     mse = bool(gptq_cfg.get("mse", False))
     hessian_device = str(gptq_cfg.get("hessian_device", "module"))
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
+    hessian_aggregation = str(gptq_cfg.get("hessian_aggregation", "token")).lower()
+    if hessian_aggregation in {"sample_mean", "length_normalized"}:
+        hessian_aggregation = "maca"
+    if hessian_aggregation not in {"token", "maca"}:
+        raise ValueError(
+            "Unsupported gptq.hessian_aggregation: "
+            f"{gptq_cfg.get('hessian_aggregation')!r}. Use token or maca."
+        )
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
     act_order = _resolve_act_order(gptq_cfg)
@@ -418,6 +428,7 @@ def run_gptq_quantization(
                         device=device,
                         samples=layer_samples,
                         hessian_device=hessian_device,
+                        hessian_aggregation=hessian_aggregation,
                         progress_label=f"gptq calibration L{layer_index} {group_name}",
                     )
                     hessian_forward_count += len(layer_samples)
@@ -456,6 +467,8 @@ def run_gptq_quantization(
                                 "method": "gptq",
                                 "group": group_name,
                                 "samples": stats.samples,
+                                "token_count": stats.token_count,
+                                "sequence_count": stats.sequence_count,
                                 **quant_info,
                             }
                         )
@@ -494,6 +507,7 @@ def run_gptq_quantization(
             "percdamp": percdamp,
             "mse": mse,
             "hessian_device": hessian_device,
+            "hessian_aggregation": hessian_aggregation,
             "cache_device": cache_device,
             "rtn_row_chunk_size": rtn_row_chunk_size,
             "rtn_backend": rtn_backend,
@@ -531,7 +545,7 @@ def quantize_weight_gptq(
     *,
     hessian: torch.Tensor,
     qep_cross: torch.Tensor | None = None,
-    samples: int,
+    samples: float,
     module_config: dict[str, Any],
     blocksize: int,
     percdamp: float,
@@ -563,7 +577,7 @@ def quantize_weight_gptq(
         }
 
     W = weight.detach().to(torch.float32).clone()
-    H = (hessian.to(device=W.device, dtype=torch.float32) / max(samples, 1)).clone()
+    H = (hessian.to(device=W.device, dtype=torch.float32) / max(float(samples), 1.0)).clone()
     if H.shape != (W.shape[1], W.shape[1]):
         raise ValueError(
             "GPTQ Hessian shape mismatch: "
@@ -863,11 +877,13 @@ def _compute_qep_delta(
     *,
     hessian: torch.Tensor,
     qep_cross: torch.Tensor,
-    samples: int,
+    samples: float,
     damp: float,
     alpha: float,
 ) -> torch.Tensor:
-    drift_cross = (qep_cross.to(device=W.device, dtype=torch.float32) / max(samples, 1)).clone()
+    drift_cross = (
+        qep_cross.to(device=W.device, dtype=torch.float32) / max(float(samples), 1.0)
+    ).clone()
     if drift_cross.shape != hessian.shape:
         raise ValueError(
             "QEP cross-stat shape mismatch: "
@@ -1041,6 +1057,7 @@ def _collect_layer_hessians(
     device: str,
     samples: list[_LayerInputSample],
     hessian_device: str,
+    hessian_aggregation: str,
     progress_label: str,
 ) -> dict[str, _HessianStats]:
     stats = {name: _HessianStats() for name in modules}
@@ -1110,6 +1127,7 @@ def _collect_layer_hessians(
                         flat,
                         target_flat=target_flat,
                         hessian_device=hessian_device,
+                        hessian_aggregation=hessian_aggregation,
                     )
     finally:
         for handle in handles:
@@ -1134,6 +1152,7 @@ def _accumulate_second_order_stats(
     *,
     target_flat: torch.Tensor | None,
     hessian_device: str,
+    hessian_aggregation: str,
 ) -> None:
     target_device = flat.device if hessian_device == "module" else torch.device(hessian_device)
     flat = flat.to(device=target_device, dtype=torch.float32)
@@ -1143,7 +1162,17 @@ def _accumulate_second_order_stats(
             device=flat.device,
             dtype=torch.float32,
         )
-    entry.hessian.addmm_(flat.t(), flat)
+    row_count = int(flat.shape[0])
+    if hessian_aggregation == "token":
+        sample_weight = 1.0
+        normalizer_increment = float(row_count)
+    elif hessian_aggregation == "maca":
+        sample_weight = 1.0 / max(row_count, 1)
+        normalizer_increment = 1.0
+    else:
+        raise ValueError(f"Unsupported hessian_aggregation: {hessian_aggregation!r}")
+
+    entry.hessian.addmm_(flat.t(), flat, alpha=sample_weight)
     if target_flat is not None:
         target_flat = target_flat.to(device=target_device, dtype=torch.float32)
         if target_flat.shape != flat.shape:
@@ -1153,8 +1182,10 @@ def _accumulate_second_order_stats(
             )
         if entry.qep_cross is None:
             entry.qep_cross = torch.zeros_like(entry.hessian)
-        entry.qep_cross.addmm_((target_flat - flat).t(), flat)
-    entry.samples += int(flat.shape[0])
+        entry.qep_cross.addmm_((target_flat - flat).t(), flat, alpha=sample_weight)
+    entry.samples += normalizer_increment
+    entry.token_count += row_count
+    entry.sequence_count += 1
 
 
 def _propagate_layer_samples(
