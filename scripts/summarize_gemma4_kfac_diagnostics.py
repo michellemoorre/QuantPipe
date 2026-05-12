@@ -142,6 +142,7 @@ def join_run(run: DiagnosticRun) -> list[dict[str, Any]]:
             "assigned_bit_q4_k_m_gguf",
             "assigned_bit_gptq_qep_xl",
             "assigned_bit_q5_to_q4_gs64",
+            "assigned_bit_q5_q6_to_q4_gs64",
             "hessian_rel_error_q4",
             "diag_hessian_rel_error_q4",
             "full_diag_H_error_gap_q4",
@@ -157,6 +158,7 @@ def join_run(run: DiagnosticRun) -> list[dict[str, Any]]:
         assigned_bit = first_float(
             merged.get("assigned_bit_ud_q4_k_xl_gguf"),
             merged.get("assigned_bit_gptq_qep_xl"),
+            merged.get("assigned_bit_q5_q6_to_q4_gs64"),
         )
         merged["assigned_bit_xl_reference"] = assigned_bit
         merged["is_xl_reference_high_bit"] = (
