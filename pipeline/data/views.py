@@ -316,6 +316,103 @@ def build_joint_multiscale_unpacked_calibration_views(
     )
 
 
+def build_joint_multiscale_packed_calibration_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    scales: list[tuple[int, int]],
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None = None,
+    separator: str = "\n\n",
+    selection_policy: str = "highest_fill",
+) -> ViewBuildResult:
+    if not scales:
+        raise ValueError("At least one scale is required.")
+    if selection_policy not in {"highest_fill", "packed_order"}:
+        raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
+
+    remaining_atoms = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    selected: list[CalibrationView] = []
+    scale_summaries: dict[str, Any] = {}
+    omitted_windows = 0
+    packed_atoms = 0
+    sliced_atomic_ids: set[str] = set()
+
+    for scale_index, (ctx_len, max_windows) in enumerate(scales):
+        if ctx_len <= 0 or max_windows < 0:
+            raise ValueError(f"Invalid scale spec: {(ctx_len, max_windows)!r}")
+        result = build_calibration_views(
+            remaining_atoms,
+            view_prefix=f"{view_prefix}_ctx{ctx_len}",
+            ctx_len=ctx_len,
+            token_counter=token_counter,
+            token_slicer=token_slicer,
+            separator=separator,
+            max_windows=max_windows,
+            selection_policy=selection_policy,
+        )
+        scale_selected = result.views
+        used_atomic_ids = {atomic_id for view in scale_selected for atomic_id in view.atomic_ids}
+        remaining_atoms = [
+            atom for atom in remaining_atoms if str(atom.get("id")) not in used_atomic_ids
+        ]
+        packed_atoms += sum(
+            int(view.metadata.get("atomic_count") or len(view.atomic_ids))
+            for view in scale_selected
+            if view.view_type == "packed"
+        )
+        sliced_atomic_ids.update(
+            atomic_id
+            for view in scale_selected
+            if view.view_type != "packed"
+            for atomic_id in view.atomic_ids
+        )
+        omitted_windows += result.omitted_windows
+        for view in scale_selected:
+            selected.append(
+                _with_metadata(
+                    view,
+                    {
+                        "joint_multiscale": True,
+                        "scale_index": scale_index,
+                        "scale_ctx_len": ctx_len,
+                        "scale_requested_windows": max_windows,
+                        "scale_selection_policy": selection_policy,
+                    },
+                )
+            )
+        scale_summaries[str(ctx_len)] = {
+            **result.summary,
+            "remaining_atoms_after_scale": len(remaining_atoms),
+        }
+
+    selected = _reindex_views(selected, view_prefix=view_prefix)
+    total_atoms = len(atoms)
+    return ViewBuildResult(
+        views=selected,
+        total_atoms=total_atoms,
+        packed_atoms=packed_atoms,
+        sliced_atoms=len(sliced_atomic_ids),
+        omitted_windows=omitted_windows,
+        summary={
+            **_summarize_joint_views(
+                selected,
+                total_atoms=total_atoms,
+                packed_atoms=packed_atoms,
+                sliced_atoms=len(sliced_atomic_ids),
+                omitted_windows=omitted_windows,
+                scales=scales,
+            ),
+            "joint_multiscale": True,
+            "packed": True,
+            "separator": separator,
+            "selection_policy": selection_policy,
+            "remaining_atoms": len(remaining_atoms),
+            "scales": scale_summaries,
+        },
+    )
+
+
 def build_source_balanced_views(
     atoms: list[dict[str, Any]],
     *,

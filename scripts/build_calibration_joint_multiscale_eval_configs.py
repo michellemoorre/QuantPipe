@@ -18,12 +18,12 @@ VARIANTS: dict[str, dict[str, str]] = {
     },
     "A1_bartowski_atomic_joint_multiscale": {
         "slug": "a1_bartowski_atomic_jointms",
-        "description": "Bartowski atomic samples, joint 5120/2048/1024 unpacked multiscale views.",
+        "description": "Bartowski atomic samples, joint 5120/2048/1024 packed/sliced multiscale views.",
         "view_file": "A1_bartowski_atomic_joint_multiscale.jsonl",
     },
     "A2_mlx_atomic_joint_multiscale": {
         "slug": "a2_mlx_atomic_jointms",
-        "description": "MLX atomic samples, joint 5120/2048/1024 unpacked multiscale views.",
+        "description": "MLX atomic samples, joint 5120/2048/1024 packed/sliced multiscale views.",
         "view_file": "A2_mlx_atomic_joint_multiscale.jsonl",
     },
 }

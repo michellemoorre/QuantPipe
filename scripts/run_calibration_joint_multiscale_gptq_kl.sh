@@ -61,7 +61,8 @@ mkdir -p "${VIEW_DIR}" "${CONFIG_DIR}" "${SUMMARY_DIR}"
   --output-dir "${VIEW_DIR}" \
   --bartowski-raw "${BARTOWSKI_RAW}" \
   --scales "${SCALES}" \
-  --selection-policy even_spread
+  --selection-policy highest_fill \
+  --atomic-view-policy packed
 
 mapfile -t CONFIGS < <(
   IFS=',' read -r -a VARIANTS <<< "${VARIANT_SPEC}"

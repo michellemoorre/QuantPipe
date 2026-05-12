@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 from pipeline.data.views import (  # noqa: E402
     CalibrationView,
     ViewBuildResult,
+    build_joint_multiscale_packed_calibration_views,
     build_joint_multiscale_unpacked_calibration_views,
 )
 from scripts.build_calibration_packed_per_scale_views import _load_token_codec, _parse_scales  # noqa: E402
@@ -45,10 +46,16 @@ def main() -> int:
     parser.add_argument("--bartowski-url", default=BARTOWSKI_V5_URL)
     parser.add_argument("--tokenizer", default="google/gemma-4-E4B-it")
     parser.add_argument("--scales", default=DEFAULT_SCALES)
+    parser.add_argument("--separator", default="\n\n")
     parser.add_argument(
         "--selection-policy",
-        choices=["even_spread", "source_order", "longest"],
-        default="even_spread",
+        choices=["highest_fill", "packed_order"],
+        default="highest_fill",
+    )
+    parser.add_argument(
+        "--atomic-view-policy",
+        choices=["packed", "unpacked"],
+        default="packed",
     )
     args = parser.parse_args()
 
@@ -74,16 +81,28 @@ def main() -> int:
         "A2_mlx_atomic_joint_multiscale": args.atomic_dir / "mlx_atomic.jsonl",
     }
     for variant_id, atom_path in atom_variants.items():
-        result = build_joint_multiscale_unpacked_calibration_views(
-            _read_jsonl(atom_path),
-            view_prefix=variant_id,
-            scales=scales,
-            token_counter=codec.count,
-            token_slicer=codec.slice_text,
-            selection_policy=args.selection_policy,
-            dedupe_atomic_ids=True,
-            dedupe_text_hash=True,
-        )
+        atoms = _read_jsonl(atom_path)
+        if args.atomic_view_policy == "packed":
+            result = build_joint_multiscale_packed_calibration_views(
+                atoms,
+                view_prefix=variant_id,
+                scales=scales,
+                token_counter=codec.count,
+                token_slicer=codec.slice_text,
+                separator=args.separator,
+                selection_policy=args.selection_policy,
+            )
+        else:
+            result = build_joint_multiscale_unpacked_calibration_views(
+                atoms,
+                view_prefix=variant_id,
+                scales=scales,
+                token_counter=codec.count,
+                token_slicer=codec.slice_text,
+                selection_policy="even_spread",
+                dedupe_atomic_ids=True,
+                dedupe_text_hash=True,
+            )
         path = args.output_dir / f"{variant_id}.jsonl"
         _write_views(path, result.views)
         variants[variant_id] = (path, result)
@@ -92,8 +111,10 @@ def main() -> int:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "tokenizer": args.tokenizer,
         "scales": {str(ctx_len): count for ctx_len, count in scales},
-        "view_policy": "joint_multiscale_unpacked",
+        "view_policy": f"joint_multiscale_{args.atomic_view_policy}",
         "selection_policy": args.selection_policy,
+        "atomic_view_policy": args.atomic_view_policy,
+        "separator_repr": repr(args.separator),
         "bartowski_raw": str(args.bartowski_raw),
         "variants": {
             variant_id: {
@@ -139,15 +160,23 @@ def _build_a0_joined_stream_views(
 
     views: list[CalibrationView] = []
     per_scale: dict[str, Any] = {}
+    total_requested_tokens = sum(ctx_len * count for ctx_len, count in scales)
+    use_nonoverlap = total_requested_tokens <= len(input_ids)
+    cursor = 0
     for scale_index, (ctx_len, count) in enumerate(scales):
-        starts = _even_spread_starts(total_tokens=len(input_ids), ctx_len=ctx_len, count=count)
+        starts: list[int] = []
+        if use_nonoverlap:
+            for _ in range(count):
+                starts.append(cursor)
+                cursor += ctx_len
+        else:
+            starts = _even_spread_starts(total_tokens=len(input_ids), ctx_len=ctx_len, count=count)
         scale_views: list[CalibrationView] = []
         for window_index, start in enumerate(starts):
             end = min(start + ctx_len, len(input_ids))
-            text = codec.tokenizer.decode(input_ids[start:end], skip_special_tokens=False).strip()
+            text, token_len = _decode_window(codec, input_ids[start:end], ctx_len=ctx_len)
             if not text:
                 continue
-            token_len = codec.count(text)
             view = CalibrationView(
                 view_id=f"{view_prefix}_{len(views):06d}",
                 view_type="joined_window",
@@ -166,8 +195,12 @@ def _build_a0_joined_stream_views(
                     "token_start": start,
                     "token_end": end,
                     "source_token_count": len(input_ids),
-                    "window_policy": "even_spread_joined_stream",
-                    "overlap_possible": True,
+                    "window_policy": (
+                        "sequential_nonoverlap_joined_stream"
+                        if use_nonoverlap
+                        else "even_spread_joined_stream"
+                    ),
+                    "overlap_possible": not use_nonoverlap,
                     "fill_ratio": round(token_len / ctx_len, 6),
                     "atomic_count": 1,
                     "region_counts": {"full": 1},
@@ -191,12 +224,26 @@ def _build_a0_joined_stream_views(
         summary={
             **_summarize_variant(views, scales=scales, total_atoms=len(input_ids)),
             "joint_multiscale": True,
-            "unpacked": True,
             "source_token_count": len(input_ids),
-            "window_policy": "even_spread_joined_stream",
+            "requested_token_count": total_requested_tokens,
+            "window_policy": (
+                "sequential_nonoverlap_joined_stream"
+                if use_nonoverlap
+                else "even_spread_joined_stream"
+            ),
             "scales": per_scale,
         },
     )
+
+
+def _decode_window(codec: Any, input_ids: list[int], *, ctx_len: int) -> tuple[str, int]:
+    text = codec.tokenizer.decode(input_ids[:ctx_len], skip_special_tokens=False).strip()
+    encoded = codec.tokenizer(text, add_special_tokens=False)
+    token_ids = list(encoded["input_ids"])
+    if len(token_ids) > ctx_len:
+        text = codec.tokenizer.decode(token_ids[:ctx_len], skip_special_tokens=False).strip()
+        token_ids = list(codec.tokenizer(text, add_special_tokens=False)["input_ids"])
+    return text, min(len(token_ids), ctx_len)
 
 
 def _even_spread_starts(*, total_tokens: int, ctx_len: int, count: int) -> list[int]:
@@ -314,7 +361,7 @@ def _render_report(summary: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "A0 is generated from the old joined Bartowski token stream with even-spread windows per scale. A1/A2 are generated from atomic samples with cross-scale exact atomic-id/text-hash deduplication.",
+            "A0 is generated from the old joined Bartowski token stream with non-overlapping windows when enough tokens are available. A1/A2 default to packed/sliced atomic views and remove already used atomic ids before moving to the next scale.",
             "",
         ]
     )
