@@ -49,6 +49,18 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "description": "Exact-dedup merged pool packed as source-balanced 5120-token views.",
         "view_file": "A4_merged_source_balanced_5120.jsonl",
     },
+    "A5_merged_exact_all_5120": {
+        "slug": "a5_merged_exact_all",
+        "description": "All exact-dedup Bartowski + MLX atomic data packed into 5120-token views.",
+        "view_file": "A5_merged_exact_all_5120.jsonl",
+        "n_samples": None,
+    },
+    "A6_merged_source_balanced_all_5120": {
+        "slug": "a6_merged_balanced_all",
+        "description": "All exact-dedup merged data packed separately by source into 5120-token views.",
+        "view_file": "A6_merged_source_balanced_all_5120.jsonl",
+        "n_samples": None,
+    },
 }
 
 
@@ -94,6 +106,20 @@ def main() -> None:
         help="Prefix for generated quantize keys before _calib_<variant>.",
     )
     parser.add_argument(
+        "--hessian-aggregation",
+        choices=[
+            "token",
+            "maca",
+            "sample_mean",
+            "length_normalized",
+            "fisher",
+            "fisher_emp",
+            "fisher_emp_maca",
+        ],
+        default=None,
+        help="Optional GPTQ Hessian aggregation override.",
+    )
+    parser.add_argument(
         "--manifest",
         type=Path,
         help="Optional JSON manifest path. Defaults to output-dir/manifest.json.",
@@ -120,6 +146,7 @@ def main() -> None:
             eval_profile=args.eval_profile,
             run_prefix=args.run_prefix,
             quant_key_prefix=args.quant_key_prefix,
+            hessian_aggregation=args.hessian_aggregation,
         )
         path = output_dir / f"{cfg['run']['name']}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -130,6 +157,7 @@ def main() -> None:
                 "description": variant["description"],
                 "config_path": str(path),
                 "run_name": cfg["run"]["name"],
+                "hessian_aggregation": args.hessian_aggregation,
                 "data": cfg["quantize"][next(iter(cfg["quantize"]))]["data"],
             }
         )
@@ -182,6 +210,7 @@ def _build_config(
     eval_profile: str,
     run_prefix: str,
     quant_key_prefix: str,
+    hessian_aggregation: str | None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = variant["slug"]
@@ -196,6 +225,10 @@ def _build_config(
 
     old_quant_key = next(iter(cfg["quantize"]))
     quant_cfg = cfg["quantize"][old_quant_key]
+    if hessian_aggregation is not None:
+        gptq_cfg = dict(quant_cfg.get("gptq") or {})
+        gptq_cfg["hessian_aggregation"] = hessian_aggregation
+        quant_cfg["gptq"] = gptq_cfg
     quant_cfg["data"] = _data_config(
         variant=variant,
         view_dir=view_dir,
@@ -212,6 +245,8 @@ def _build_config(
     metadata = dict(cfg.get("metadata") or {})
     metadata["calibration_view_variant"] = variant_id
     metadata["calibration_view_description"] = variant["description"]
+    if hessian_aggregation is not None:
+        metadata["gptq_hessian_aggregation"] = hessian_aggregation
     cfg["metadata"] = metadata
     return cfg
 
@@ -233,7 +268,7 @@ def _data_config(
         "dataset": "json",
         "split": "train",
         "data_files": str(view_dir / variant["view_file"]),
-        "n_samples": n_samples,
+        "n_samples": variant.get("n_samples", n_samples),
         "seq_len": ctx_len,
         "sample_mode": "row_views",
         "format": "plain",

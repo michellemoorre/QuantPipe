@@ -8,6 +8,7 @@ import os
 import sys
 import urllib.request
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from pipeline.data.views import (  # noqa: E402
     ViewBuildResult,
     build_joint_multiscale_packed_calibration_views,
     build_joint_multiscale_unpacked_calibration_views,
+    build_source_balanced_views,
 )
 from scripts.build_calibration_packed_per_scale_views import _load_token_codec, _parse_scales  # noqa: E402
 
@@ -34,7 +36,7 @@ DEFAULT_SCALES = "5120:22,2048:55,1024:110"
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build real joint multiscale A0/A1/A2 calibration view JSONL files."
+        description="Build real joint multiscale A0-A4 calibration view JSONL files."
     )
     parser.add_argument("--atomic-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -89,6 +91,7 @@ def main() -> int:
     atom_variants = {
         "A1_bartowski_atomic_joint_multiscale": args.atomic_dir / "bartowski_atomic.jsonl",
         "A2_mlx_atomic_joint_multiscale": args.atomic_dir / "mlx_atomic.jsonl",
+        "A3_merged_exact_joint_multiscale": args.atomic_dir / "merged_dedup_atomic.jsonl",
     }
     for variant_id, atom_path in atom_variants.items():
         atoms = _read_jsonl(atom_path)
@@ -117,6 +120,19 @@ def main() -> int:
         path = args.output_dir / f"{variant_id}.jsonl"
         _write_views(path, result.views)
         variants[variant_id] = (path, result)
+
+    merged_atoms = _read_jsonl(args.atomic_dir / "merged_dedup_atomic.jsonl")
+    balanced_id = "A4_merged_source_balanced_joint_multiscale"
+    balanced_result = _build_joint_multiscale_source_balanced_views(
+        merged_atoms,
+        view_prefix=balanced_id,
+        scales=scales,
+        codec=codec,
+        separator=args.separator,
+    )
+    balanced_path = args.output_dir / f"{balanced_id}.jsonl"
+    _write_views(balanced_path, balanced_result.views)
+    variants[balanced_id] = (balanced_path, balanced_result)
 
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -278,6 +294,68 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             if line.strip():
                 rows.append(json.loads(line))
     return rows
+
+
+def _build_joint_multiscale_source_balanced_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    scales: list[tuple[int, int]],
+    codec: Any,
+    separator: str,
+) -> ViewBuildResult:
+    views: list[CalibrationView] = []
+    scale_summaries: dict[str, Any] = {}
+    omitted_windows = 0
+    packed_atoms = 0
+    sliced_atoms = 0
+    for scale_index, (ctx_len, max_windows) in enumerate(scales):
+        result = build_source_balanced_views(
+            atoms,
+            view_prefix=f"{view_prefix}_ctx{ctx_len}",
+            ctx_len=ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=separator,
+            max_windows=max_windows,
+        )
+        omitted_windows += result.omitted_windows
+        packed_atoms += result.packed_atoms
+        sliced_atoms += result.sliced_atoms
+        scale_summaries[str(ctx_len)] = result.summary
+        for view in result.views:
+            views.append(
+                replace(
+                    view,
+                    metadata={
+                        **view.metadata,
+                        "joint_multiscale": True,
+                        "scale_index": scale_index,
+                        "scale_ctx_len": ctx_len,
+                        "scale_requested_windows": max_windows,
+                        "source_balanced_joint_multiscale": True,
+                    },
+                )
+            )
+
+    views = [
+        replace(view, view_id=f"{view_prefix}_{index:06d}")
+        for index, view in enumerate(views)
+    ]
+    return ViewBuildResult(
+        views=views,
+        total_atoms=len(atoms),
+        packed_atoms=packed_atoms,
+        sliced_atoms=sliced_atoms,
+        omitted_windows=omitted_windows,
+        summary={
+            **_summarize_variant(views, scales=scales, total_atoms=len(atoms)),
+            "joint_multiscale": True,
+            "source_balanced": True,
+            "separator": separator,
+            "scales": scale_summaries,
+        },
+    )
 
 
 def _write_views(path: Path, views: list[CalibrationView]) -> None:

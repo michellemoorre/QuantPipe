@@ -37,6 +37,12 @@ def main() -> int:
     parser.add_argument("--tokenizer", default="google/gemma-4-E4B-it")
     parser.add_argument("--ctx-len", type=int, default=5120)
     parser.add_argument("--max-windows", type=int, default=22)
+    parser.add_argument(
+        "--include-all-data",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also build uncapped merged exact/source-separated views over all available atomic data.",
+    )
     parser.add_argument("--separator", default="\n\n")
     args = parser.parse_args()
 
@@ -80,6 +86,35 @@ def main() -> int:
     balanced_path = args.output_dir / f"{balanced_id}.jsonl"
     _write_views(balanced_path, balanced.views)
     variants.append((balanced_id, balanced_path, balanced))
+
+    if args.include_all_data:
+        all_exact_id = "A5_merged_exact_all_5120"
+        all_exact = build_calibration_views(
+            merged,
+            view_prefix=all_exact_id,
+            ctx_len=args.ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=args.separator,
+            max_windows=None,
+        )
+        all_exact_path = args.output_dir / f"{all_exact_id}.jsonl"
+        _write_views(all_exact_path, all_exact.views)
+        variants.append((all_exact_id, all_exact_path, all_exact))
+
+        all_balanced_id = "A6_merged_source_balanced_all_5120"
+        all_balanced = build_source_balanced_views(
+            merged,
+            view_prefix=all_balanced_id,
+            ctx_len=args.ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=args.separator,
+            max_windows=None,
+        )
+        all_balanced_path = args.output_dir / f"{all_balanced_id}.jsonl"
+        _write_views(all_balanced_path, all_balanced.views)
+        variants.append((all_balanced_id, all_balanced_path, all_balanced))
 
     a0_path = args.output_dir / "A0_old_bartowski_5120_data_config.json"
     a0_payload = _old_bartowski_data_config(

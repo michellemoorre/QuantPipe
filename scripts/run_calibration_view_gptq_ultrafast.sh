@@ -18,6 +18,7 @@ CTX_LEN="${CTX_LEN:-5120}"
 BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_gptq_ud_q4_k_xl_text_bartowski_v5_calib141x5120_dist_proxy_fast.yaml}"
 RUN_PREFIX="${RUN_PREFIX:-gemma4_e4b_it_bf16_gptq_ud_q4_k_xl}"
 QUANT_KEY_PREFIX="${QUANT_KEY_PREFIX:-gptq_ud_q4_k_xl}"
+HESSIAN_AGGREGATION="${HESSIAN_AGGREGATION:-}"
 
 if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
   # shellcheck disable=SC1091
@@ -44,6 +45,9 @@ mapfile -t CONFIGS < <(
   for variant in "${VARIANTS[@]}"; do
     GENERATOR_ARGS+=(--variant "${variant}")
   done
+  if [ -n "${HESSIAN_AGGREGATION}" ]; then
+    GENERATOR_ARGS+=(--hessian-aggregation "${HESSIAN_AGGREGATION}")
+  fi
   "${PYTHON}" scripts/build_calibration_view_eval_configs.py \
     "${GENERATOR_ARGS[@]}" \
     --base-config "${BASE_CONFIG}" \

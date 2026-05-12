@@ -65,6 +65,29 @@ class _LayerInputSample:
     per_layer_inputs: torch.Tensor | None
 
 
+def _resolve_hessian_aggregation(raw: Any) -> str:
+    value = str(raw or "token").lower().replace("-", "_")
+    aliases = {
+        "sample_mean": "maca",
+        "length_normalized": "maca",
+        "fisher": "fisher_emp_maca",
+        "fisher_emp": "fisher_emp_maca",
+        "fisher_empirical": "fisher_emp_maca",
+        "fisher_empirical_maca": "fisher_emp_maca",
+    }
+    value = aliases.get(value, value)
+    if value not in {"token", "maca", "fisher_emp_maca"}:
+        raise ValueError(
+            "Unsupported gptq.hessian_aggregation: "
+            f"{raw!r}. Use token, maca, or fisher_emp_maca."
+        )
+    return value
+
+
+def _is_fisher_hessian_aggregation(value: str) -> bool:
+    return value.startswith("fisher_")
+
+
 class _StopForward(Exception):
     pass
 
@@ -330,14 +353,7 @@ def run_gptq_quantization(
     mse = bool(gptq_cfg.get("mse", False))
     hessian_device = str(gptq_cfg.get("hessian_device", "module"))
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
-    hessian_aggregation = str(gptq_cfg.get("hessian_aggregation", "token")).lower()
-    if hessian_aggregation in {"sample_mean", "length_normalized"}:
-        hessian_aggregation = "maca"
-    if hessian_aggregation not in {"token", "maca"}:
-        raise ValueError(
-            "Unsupported gptq.hessian_aggregation: "
-            f"{gptq_cfg.get('hessian_aggregation')!r}. Use token or maca."
-        )
+    hessian_aggregation = _resolve_hessian_aggregation(gptq_cfg.get("hessian_aggregation", "token"))
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
     act_order = _resolve_act_order(gptq_cfg)
@@ -419,14 +435,17 @@ def run_gptq_quantization(
                     sequential_groups=sequential_groups,
                 ):
                     collectors = _collect_layer_hessians(
+                        model=model,
                         layer=_layer,
                         reference_layer=reference_layer,
                         layer_prefix=layer_prefix,
+                        layers=layers,
                         decoder_parent=decoder_parent,
                         layer_index=layer_index,
                         modules={name: layer_linears[name] for name in group_names},
                         device=device,
                         samples=layer_samples,
+                        calibration_batches=calibration_batches,
                         hessian_device=hessian_device,
                         hessian_aggregation=hessian_aggregation,
                         progress_label=f"gptq calibration L{layer_index} {group_name}",
@@ -1048,14 +1067,17 @@ def _make_qep_reference_layer(
 
 def _collect_layer_hessians(
     *,
+    model: Any,
     layer: torch.nn.Module,
     reference_layer: torch.nn.Module | None,
     layer_prefix: str,
+    layers: list[torch.nn.Module],
     decoder_parent: torch.nn.Module,
     layer_index: int,
     modules: dict[str, torch.nn.Linear],
     device: str,
     samples: list[_LayerInputSample],
+    calibration_batches: list[dict[str, Any]],
     hessian_device: str,
     hessian_aggregation: str,
     progress_label: str,
@@ -1064,6 +1086,12 @@ def _collect_layer_hessians(
     handles = []
     current_inputs: dict[str, torch.Tensor] = {}
     reference_inputs: dict[str, torch.Tensor] = {}
+    output_grads: dict[str, torch.Tensor] = {}
+    use_fisher = _is_fisher_hessian_aggregation(hessian_aggregation)
+    parameter_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
+    if use_fisher:
+        parameter_requires_grad = [(param, bool(param.requires_grad)) for param in model.parameters()]
+        model.requires_grad_(False)
 
     def _make_capture_hook(store: dict[str, torch.Tensor], module_name: str):
         def _hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
@@ -1073,8 +1101,24 @@ def _collect_layer_hessians(
 
         return _hook
 
+    def _make_output_grad_hook(module_name: str):
+        def _hook(_module: torch.nn.Module, _inputs: tuple[Any, ...], output: Any) -> Any:
+            if not isinstance(output, torch.Tensor):
+                return output
+            tracked = output.detach().requires_grad_(True)
+
+            def _collect_grad(grad: torch.Tensor) -> None:
+                output_grads[module_name] = grad.detach().reshape(-1, grad.shape[-1])
+
+            tracked.register_hook(_collect_grad)
+            return tracked
+
+        return _hook
+
     for name, module in modules.items():
         handles.append(module.register_forward_pre_hook(_make_capture_hook(current_inputs, name)))
+        if use_fisher:
+            handles.append(module.register_forward_hook(_make_output_grad_hook(name)))
     if reference_layer is not None:
         for name in modules:
             suffix = name.removeprefix(layer_prefix + ".")
@@ -1090,48 +1134,101 @@ def _collect_layer_hessians(
             )
 
     try:
-        with torch.no_grad():
-            for sample in log.progress(
-                samples,
-                progress_label,
-                total=len(samples),
-            ):
-                current_inputs.clear()
-                reference_inputs.clear()
-                output = _forward_layer_sample(
-                    layer,
-                    sample,
-                    decoder_parent=decoder_parent,
-                    layer_index=layer_index,
-                    device=device,
+        iterator = log.progress(samples, progress_label, total=len(samples))
+        if use_fisher:
+            if len(calibration_batches) != len(samples):
+                raise RuntimeError(
+                    "Fisher GPTQ requires calibration batch/sample alignment: "
+                    f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
                 )
-                del output
-                if reference_layer is not None:
-                    reference_output = _forward_layer_sample(
-                        reference_layer,
+            with torch.enable_grad():
+                for sample, batch in zip(iterator, calibration_batches):
+                    current_inputs.clear()
+                    reference_inputs.clear()
+                    output_grads.clear()
+                    if reference_layer is not None:
+                        with torch.no_grad():
+                            reference_output = _forward_layer_sample(
+                                reference_layer,
+                                sample,
+                                decoder_parent=decoder_parent,
+                                layer_index=layer_index,
+                                device=device,
+                            )
+                            del reference_output
+                    labels = _labels_from_batch(batch, device=device)
+                    model.zero_grad(set_to_none=True)
+                    loss = _forward_decoder_tail_loss(
+                        model=model,
+                        decoder_parent=decoder_parent,
+                        layers=layers,
+                        start_layer_index=layer_index,
+                        sample=sample,
+                        labels=labels,
+                        device=device,
+                    )
+                    loss.backward()
+                    del loss, labels
+                    for name in modules:
+                        flat = current_inputs.get(name)
+                        grad = output_grads.get(name)
+                        if flat is None or grad is None:
+                            continue
+                        target_flat = reference_inputs.get(name)
+                        if reference_layer is not None and target_flat is None:
+                            raise RuntimeError(f"QEP reference input was not captured for {name}.")
+                        token_weights = grad.square().sum(dim=1) / max(int(grad.shape[-1]), 1)
+                        _accumulate_second_order_stats(
+                            stats[name],
+                            flat,
+                            target_flat=target_flat,
+                            token_weights=token_weights,
+                            hessian_device=hessian_device,
+                            hessian_aggregation=hessian_aggregation,
+                        )
+                    _cleanup_memory()
+        else:
+            with torch.no_grad():
+                for sample in iterator:
+                    current_inputs.clear()
+                    reference_inputs.clear()
+                    output = _forward_layer_sample(
+                        layer,
                         sample,
                         decoder_parent=decoder_parent,
                         layer_index=layer_index,
                         device=device,
                     )
-                    del reference_output
-                for name in modules:
-                    flat = current_inputs.get(name)
-                    if flat is None:
-                        continue
-                    target_flat = reference_inputs.get(name)
-                    if reference_layer is not None and target_flat is None:
-                        raise RuntimeError(f"QEP reference input was not captured for {name}.")
-                    _accumulate_second_order_stats(
-                        stats[name],
-                        flat,
-                        target_flat=target_flat,
-                        hessian_device=hessian_device,
-                        hessian_aggregation=hessian_aggregation,
-                    )
+                    del output
+                    if reference_layer is not None:
+                        reference_output = _forward_layer_sample(
+                            reference_layer,
+                            sample,
+                            decoder_parent=decoder_parent,
+                            layer_index=layer_index,
+                            device=device,
+                        )
+                        del reference_output
+                    for name in modules:
+                        flat = current_inputs.get(name)
+                        if flat is None:
+                            continue
+                        target_flat = reference_inputs.get(name)
+                        if reference_layer is not None and target_flat is None:
+                            raise RuntimeError(f"QEP reference input was not captured for {name}.")
+                        _accumulate_second_order_stats(
+                            stats[name],
+                            flat,
+                            target_flat=target_flat,
+                            token_weights=None,
+                            hessian_device=hessian_device,
+                            hessian_aggregation=hessian_aggregation,
+                        )
     finally:
         for handle in handles:
             handle.remove()
+        for param, requires_grad in parameter_requires_grad:
+            param.requires_grad_(requires_grad)
     return stats
 
 
@@ -1151,28 +1248,44 @@ def _accumulate_second_order_stats(
     flat: torch.Tensor,
     *,
     target_flat: torch.Tensor | None,
+    token_weights: torch.Tensor | None,
     hessian_device: str,
     hessian_aggregation: str,
 ) -> None:
     target_device = flat.device if hessian_device == "module" else torch.device(hessian_device)
     flat = flat.to(device=target_device, dtype=torch.float32)
+    row_count = int(flat.shape[0])
+    if token_weights is not None:
+        weights = token_weights.to(device=target_device, dtype=torch.float32).reshape(-1)
+        aligned_rows = min(row_count, int(weights.numel()))
+        flat = flat[:aligned_rows]
+        weights = weights[:aligned_rows].clamp_min(0.0)
+        row_count = aligned_rows
+        if target_flat is not None:
+            target_flat = target_flat[:aligned_rows]
     if entry.hessian is None:
         entry.hessian = torch.zeros(
             (flat.shape[-1], flat.shape[-1]),
             device=flat.device,
             dtype=torch.float32,
         )
-    row_count = int(flat.shape[0])
     if hessian_aggregation == "token":
         sample_weight = 1.0
         normalizer_increment = float(row_count)
     elif hessian_aggregation == "maca":
         sample_weight = 1.0 / max(row_count, 1)
         normalizer_increment = 1.0
+    elif hessian_aggregation == "fisher_emp_maca":
+        sample_weight = 1.0
+        normalizer_increment = 1.0
     else:
         raise ValueError(f"Unsupported hessian_aggregation: {hessian_aggregation!r}")
 
-    entry.hessian.addmm_(flat.t(), flat, alpha=sample_weight)
+    if token_weights is None:
+        entry.hessian.addmm_(flat.t(), flat, alpha=sample_weight)
+    else:
+        weighted_flat = flat * (weights / max(row_count, 1)).unsqueeze(1)
+        entry.hessian.addmm_(flat.t(), weighted_flat, alpha=sample_weight)
     if target_flat is not None:
         target_flat = target_flat.to(device=target_device, dtype=torch.float32)
         if target_flat.shape != flat.shape:
@@ -1182,7 +1295,10 @@ def _accumulate_second_order_stats(
             )
         if entry.qep_cross is None:
             entry.qep_cross = torch.zeros_like(entry.hessian)
-        entry.qep_cross.addmm_((target_flat - flat).t(), flat, alpha=sample_weight)
+        if token_weights is None:
+            entry.qep_cross.addmm_((target_flat - flat).t(), flat, alpha=sample_weight)
+        else:
+            entry.qep_cross.addmm_((target_flat - flat).t(), weighted_flat, alpha=sample_weight)
     entry.samples += normalizer_increment
     entry.token_count += row_count
     entry.sequence_count += 1
@@ -1513,6 +1629,116 @@ def _restore_model_use_cache(model: Any, previous: bool | None) -> None:
     config = getattr(model, "config", None)
     if config is not None and hasattr(config, "use_cache"):
         setattr(config, "use_cache", previous)
+
+
+def _labels_from_batch(batch: dict[str, Any], *, device: str) -> torch.Tensor:
+    labels = batch["input_ids"].to(device).clone()
+    attention_mask = batch.get("attention_mask")
+    if attention_mask is not None:
+        labels = labels.masked_fill(attention_mask.to(device) == 0, -100)
+    return labels
+
+
+def _forward_decoder_tail_loss(
+    *,
+    model: Any,
+    decoder_parent: torch.nn.Module,
+    layers: list[torch.nn.Module],
+    start_layer_index: int,
+    sample: _LayerInputSample,
+    labels: torch.Tensor,
+    device: str,
+) -> torch.Tensor:
+    import torch.nn.functional as F
+
+    current_sample = sample
+    hidden_states: torch.Tensor | None = None
+    for layer_index in range(start_layer_index, len(layers)):
+        output, updated_kwargs = _forward_layer_sample_with_kwargs(
+            layers[layer_index],
+            current_sample,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
+            device=device,
+        )
+        hidden_states = _extract_layer_hidden_state(output)
+        if layer_index + 1 < len(layers):
+            current_sample = _LayerInputSample(
+                hidden_state=hidden_states,
+                args_tail=current_sample.args_tail,
+                kwargs=_cache_gradient_layer_kwargs(
+                    original=current_sample.kwargs,
+                    updated=updated_kwargs,
+                ),
+                position_embeddings_by_type=current_sample.position_embeddings_by_type,
+                attention_mask_by_type=current_sample.attention_mask_by_type,
+                per_layer_inputs=current_sample.per_layer_inputs,
+            )
+    if hidden_states is None:
+        raise RuntimeError("Fisher GPTQ tail forward did not execute any layers.")
+
+    norm = _resolve_decoder_norm(model=model, decoder_parent=decoder_parent)
+    if norm is not None:
+        hidden_states = norm(hidden_states)
+    lm_head = _resolve_lm_head(model=model)
+    logits = lm_head(hidden_states).float()
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    return F.cross_entropy(
+        shift_logits.view(-1, int(shift_logits.shape[-1])),
+        shift_labels.view(-1),
+        ignore_index=-100,
+    )
+
+
+def _cache_gradient_layer_kwargs(*, original: dict[str, Any], updated: dict[str, Any]) -> dict[str, Any]:
+    cached: dict[str, Any] = {}
+    derived_keys = {"attention_mask", "position_embeddings", "per_layer_input"}
+    for key, value in updated.items():
+        if key in derived_keys:
+            continue
+        if key in original or key == "shared_kv_states":
+            cached[key] = value
+    for key, value in original.items():
+        if key not in cached:
+            cached[key] = value
+    return cached
+
+
+def _resolve_decoder_norm(*, model: Any, decoder_parent: torch.nn.Module) -> Any | None:
+    norm = getattr(decoder_parent, "norm", None)
+    if norm is not None:
+        return norm
+    for name in (
+        "model.language_model.norm",
+        "language_model.norm",
+        "model.norm",
+        "norm",
+    ):
+        try:
+            return get_named_module(model, name)
+        except AttributeError:
+            continue
+    return None
+
+
+def _resolve_lm_head(*, model: Any) -> Any:
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    if callable(get_output_embeddings):
+        lm_head = get_output_embeddings()
+        if lm_head is not None:
+            return lm_head
+    for name in (
+        "lm_head",
+        "model.lm_head",
+        "language_model.lm_head",
+        "model.language_model.lm_head",
+    ):
+        try:
+            return get_named_module(model, name)
+        except AttributeError:
+            continue
+    raise AttributeError("Could not resolve lm_head for Fisher GPTQ.")
 
 
 def _select_gptq_modules(

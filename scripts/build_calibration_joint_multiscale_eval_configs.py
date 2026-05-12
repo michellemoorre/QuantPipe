@@ -26,6 +26,16 @@ VARIANTS: dict[str, dict[str, str]] = {
         "description": "MLX atomic samples, joint 5120/2048/1024 packed/sliced multiscale views.",
         "view_file": "A2_mlx_atomic_joint_multiscale.jsonl",
     },
+    "A3_merged_exact_joint_multiscale": {
+        "slug": "a3_merged_exact_jointms",
+        "description": "Bartowski + MLX exact-dedup atomic samples, joint 5120/2048/1024 packed/sliced multiscale views.",
+        "view_file": "A3_merged_exact_joint_multiscale.jsonl",
+    },
+    "A4_merged_source_balanced_joint_multiscale": {
+        "slug": "a4_merged_balanced_jointms",
+        "description": "Exact-dedup merged pool packed as source-balanced joint 5120/2048/1024 multiscale views.",
+        "view_file": "A4_merged_source_balanced_joint_multiscale.jsonl",
+    },
 }
 
 
@@ -65,11 +75,20 @@ def main() -> None:
     )
     parser.add_argument(
         "--hessian-aggregation",
-        choices=["token", "maca", "sample_mean", "length_normalized"],
+        choices=[
+            "token",
+            "maca",
+            "sample_mean",
+            "length_normalized",
+            "fisher",
+            "fisher_emp",
+            "fisher_emp_maca",
+        ],
         default="maca",
         help=(
             "GPTQ Hessian aggregation. token is legacy X^T X / total_tokens; "
-            "maca/sample_mean/length_normalized is mean_i(X_i^T X_i / L_i)."
+            "maca/sample_mean/length_normalized is mean_i(X_i^T X_i / L_i); "
+            "fisher/fisher_emp/fisher_emp_maca weights X_i by output-gradient norm."
         ),
     )
     parser.add_argument("--manifest", type=Path)
