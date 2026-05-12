@@ -201,6 +201,121 @@ def build_unpacked_calibration_views(
     )
 
 
+def build_joint_multiscale_unpacked_calibration_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    scales: list[tuple[int, int]],
+    token_counter: TokenCounter,
+    token_slicer: TokenSlicer | None = None,
+    selection_policy: str = "even_spread",
+    dedupe_atomic_ids: bool = True,
+    dedupe_text_hash: bool = True,
+) -> ViewBuildResult:
+    if not scales:
+        raise ValueError("At least one scale is required.")
+    if selection_policy not in {"even_spread", "source_order", "longest"}:
+        raise ValueError(f"Unsupported selection_policy: {selection_policy!r}")
+
+    normalized = [_normalize_atom(atom, token_counter=token_counter) for atom in atoms]
+    selected: list[CalibrationView] = []
+    used_atomic_ids: set[str] = set()
+    used_text_hashes: set[str] = set()
+    scale_summaries: dict[str, Any] = {}
+    sliced_atomic_ids: set[str] = set()
+    omitted_windows = 0
+
+    for scale_index, (ctx_len, max_windows) in enumerate(scales):
+        if ctx_len <= 0 or max_windows < 0:
+            raise ValueError(f"Invalid scale spec: {(ctx_len, max_windows)!r}")
+        candidates = build_unpacked_calibration_views(
+            normalized,
+            view_prefix=f"{view_prefix}_ctx{ctx_len}",
+            ctx_len=ctx_len,
+            token_counter=token_counter,
+            token_slicer=token_slicer,
+            max_windows=None,
+            selection_policy=selection_policy,
+        ).views
+        filtered: list[CalibrationView] = []
+        for view in candidates:
+            atomic_ids = set(view.atomic_ids)
+            if dedupe_atomic_ids and atomic_ids & used_atomic_ids:
+                continue
+            if dedupe_text_hash and view.text_hash in used_text_hashes:
+                continue
+            filtered.append(view)
+
+        scale_selected = _select_unpacked_views(
+            filtered,
+            max_windows=max_windows,
+            selection_policy=selection_policy,
+        )
+        scale_sliced_atomic_ids = {
+            atomic_id
+            for view in scale_selected
+            if view.view_type != "atomic_full"
+            for atomic_id in view.atomic_ids
+        }
+        omitted_windows += max(0, len(filtered) - len(scale_selected))
+        for view in scale_selected:
+            used_atomic_ids.update(view.atomic_ids)
+            used_text_hashes.add(view.text_hash)
+            if view.view_type != "atomic_full":
+                sliced_atomic_ids.update(view.atomic_ids)
+            selected.append(
+                _with_metadata(
+                    view,
+                    {
+                        "joint_multiscale": True,
+                        "scale_index": scale_index,
+                        "scale_ctx_len": ctx_len,
+                        "scale_requested_windows": max_windows,
+                        "scale_selection_policy": selection_policy,
+                    },
+                )
+            )
+
+        scale_summaries[str(ctx_len)] = {
+            **_summarize_views(
+                scale_selected,
+                total_atoms=len(normalized),
+                packed_atoms=0,
+                sliced_atoms=len(scale_sliced_atomic_ids),
+                omitted_windows=max(0, len(filtered) - len(scale_selected)),
+                ctx_len=ctx_len,
+                max_windows=max_windows,
+            ),
+            "candidate_views": len(candidates),
+            "available_after_dedupe": len(filtered),
+        }
+
+    selected = _reindex_views(selected, view_prefix=view_prefix)
+    return ViewBuildResult(
+        views=selected,
+        total_atoms=len(normalized),
+        packed_atoms=0,
+        sliced_atoms=len(sliced_atomic_ids),
+        omitted_windows=omitted_windows,
+        summary={
+            **_summarize_joint_views(
+                selected,
+                total_atoms=len(normalized),
+                packed_atoms=0,
+                sliced_atoms=len(sliced_atomic_ids),
+                omitted_windows=omitted_windows,
+                scales=scales,
+            ),
+            "joint_multiscale": True,
+            "unpacked": True,
+            "selection_policy": selection_policy,
+            "dedupe_atomic_ids": dedupe_atomic_ids,
+            "dedupe_text_hash": dedupe_text_hash,
+            "scales": scale_summaries,
+        },
+    )
+
+
 def build_source_balanced_views(
     atoms: list[dict[str, Any]],
     *,
@@ -532,6 +647,12 @@ def _make_view(
     )
 
 
+def _with_metadata(view: CalibrationView, extra_metadata: dict[str, Any]) -> CalibrationView:
+    payload = view.to_json_dict()
+    payload["metadata"] = {**dict(payload.get("metadata") or {}), **extra_metadata}
+    return CalibrationView(**payload)
+
+
 def _normalize_atom(atom: dict[str, Any], *, token_counter: TokenCounter) -> dict[str, Any]:
     normalized = dict(atom)
     token_len = normalized.get("token_len")
@@ -611,6 +732,46 @@ def _summarize_views(
         "view_count": len(views),
         "ctx_len": ctx_len,
         "max_windows": max_windows,
+        "total_atoms": total_atoms,
+        "packed_atoms": packed_atoms,
+        "sliced_atoms": sliced_atoms,
+        "omitted_windows": omitted_windows,
+        "atomic_refs": atomic_refs,
+        "source_counts": dict(sorted(source_counts.items())),
+        "token_min": token_lens[0] if token_lens else 0,
+        "token_p50": _percentile(token_lens, 50),
+        "token_p90": _percentile(token_lens, 90),
+        "token_max": token_lens[-1] if token_lens else 0,
+        "fill_min": round(min(fill_ratios), 6) if fill_ratios else 0,
+        "fill_p50": round(_percentile_float(fill_ratios, 50), 6),
+        "fill_p90": round(_percentile_float(fill_ratios, 90), 6),
+        "fill_below_0_85": sum(1 for ratio in fill_ratios if ratio < 0.85),
+    }
+
+
+def _summarize_joint_views(
+    views: list[CalibrationView],
+    *,
+    total_atoms: int,
+    packed_atoms: int,
+    sliced_atoms: int,
+    omitted_windows: int,
+    scales: list[tuple[int, int]],
+) -> dict[str, Any]:
+    token_lens = sorted(view.token_len for view in views)
+    fill_ratios = [view.token_len / max(view.ctx_len, 1) for view in views]
+    source_counts: Counter[str] = Counter()
+    scale_counts: Counter[str] = Counter()
+    atomic_refs = 0
+    for view in views:
+        source_counts.update(view.source_counts)
+        scale_counts[str(view.ctx_len)] += 1
+        atomic_refs += len(view.atomic_ids)
+    return {
+        "view_count": len(views),
+        "max_ctx_len": max(ctx_len for ctx_len, _ in scales),
+        "scales_requested": {str(ctx_len): count for ctx_len, count in scales},
+        "scale_counts": dict(sorted(scale_counts.items(), key=lambda item: int(item[0]))),
         "total_atoms": total_atoms,
         "packed_atoms": packed_atoms,
         "sliced_atoms": sliced_atoms,

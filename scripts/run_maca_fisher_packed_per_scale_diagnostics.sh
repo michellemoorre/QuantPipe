@@ -39,22 +39,22 @@ fi
 
 cd "${REPO_ROOT}"
 
-VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/multiscale_views_maca_fisher}"
-DIAG_DIR="${DIAG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/maca_fisher_a0_a1_a2_diagnostics}"
-CONFIG_PATH="${CONFIG_PATH:-configs/diagnostics/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_multiscale.yaml}"
-STEP_DIR="${STEP_DIR:-${TORSIONQUANT_RUNS_ROOT}/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_multiscale/steps/diagnose_maca_fisher}"
+VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/packed_per_scale_views_maca_fisher}"
+DIAG_DIR="${DIAG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/maca_fisher_a0_a1_a2_packed_per_scale_diagnostics}"
+CONFIG_PATH="${CONFIG_PATH:-configs/diagnostics/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_packed_per_scale.yaml}"
+STEP_DIR="${STEP_DIR:-${TORSIONQUANT_RUNS_ROOT}/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_packed_per_scale/steps/diagnose_maca_fisher}"
 
-"${WORKSPACE_VENV}/bin/python" scripts/build_calibration_multiscale_views.py \
+"${WORKSPACE_VENV}/bin/python" scripts/build_calibration_packed_per_scale_views.py \
   --atomic-dir "${TORSIONQUANT_RUNS_ROOT}/calibration-data" \
   --output-dir "${VIEW_DIR}" \
   --scales "5120:22,2048:55,1024:110"
 
 bash scripts/run_thestage_pipeline.sh "${CONFIG_PATH}" --force
 
-"${WORKSPACE_VENV}/bin/python" scripts/summarize_maca_fisher_multiscale.py \
+"${WORKSPACE_VENV}/bin/python" scripts/summarize_maca_fisher_diagnostics.py \
   --step-dir "${STEP_DIR}" \
   --output-dir "${DIAG_DIR}"
 
 echo
-echo "===== MaCa/Fisher multiscale report ====="
-sed -n '1,220p' "${DIAG_DIR}/maca_fisher_a0_a1_a2_multiscale.md"
+echo "===== MaCa/Fisher packed per-scale report ====="
+sed -n '1,220p' "${DIAG_DIR}/maca_fisher_a0_a1_a2_packed_per_scale.md"

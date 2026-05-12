@@ -11,9 +11,9 @@ from typing import Any
 
 
 DEFAULT_STEP_DIR = Path(
-    "/workspace/logs/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_multiscale/steps/diagnose_maca_fisher"
+    "/workspace/logs/gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_packed_per_scale/steps/diagnose_maca_fisher"
 )
-DEFAULT_OUTPUT_DIR = Path("/workspace/logs/calibration-data/maca_fisher_a0_a1_a2_diagnostics")
+DEFAULT_OUTPUT_DIR = Path("/workspace/logs/calibration-data/maca_fisher_a0_a1_a2_packed_per_scale_diagnostics")
 
 MODES = [
     ("A_baseline_tail", "token"),
@@ -24,11 +24,11 @@ MODES = [
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Summarize multiscale MaCa/Fisher A diagnostics.")
+    parser = argparse.ArgumentParser(description="Summarize MaCa/Fisher A diagnostics.")
     parser.add_argument("--step-dir", type=Path, default=DEFAULT_STEP_DIR)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument("--markdown-name", default="maca_fisher_a0_a1_a2_multiscale.md")
-    parser.add_argument("--title", default="MaCa/Fisher Multiscale Calibration Diagnostics")
+    parser.add_argument("--markdown-name", default="maca_fisher_a0_a1_a2_packed_per_scale.md")
+    parser.add_argument("--title", default="MaCa/Fisher Packed Per-Scale Calibration Diagnostics")
     parser.add_argument(
         "--scales-note",
         default="`5120/2048/1024` with `22/55/110` windows.",
@@ -174,6 +174,17 @@ def render_markdown(
         f"- Scales: {scales_note}",
         "- Modes: `token = X^T X / total tokens`, `maca = mean_i(X_i^T X_i / L_i)`, `fisher_emp = ||g||^2` weighted, `fisher_true_scalar = (1 - ||p||^2)` weighted.",
         "",
+        "## q4 Weighted Damage",
+        "",
+        "`q4` here means a diagnostic groupwise 4-bit quantize/dequantize of the current layer weight, not QEP and not the production GPTQ solve.",
+        "For a layer weight `W`, the diagnostic builds `Q4(W) = dequantize(quantize_4bit_groupwise(W))` with the configured group size and measures the relative weighted output perturbation on stored calibration activations:",
+        "",
+        "```text",
+        "damage_q4 = sum_t a_t * ||x_t (W - Q4(W))^T||^2 / sum_t a_t * ||x_t W^T||^2",
+        "```",
+        "",
+        "`a_t` is the mode-specific token weight: `1` for token, `1 / L_i` for MaCa, `||g_t||^2` for empirical Fisher, and `1 - ||p_t||^2` for the true-scalar Fisher proxy. Lower values mean that this q4 perturbation is less damaging under that weighting. This is a proxy diagnostic; GPTQ accumulation and quantization are not changed by this report.",
+        "",
         "## By Source And Scale",
         "",
         "| variant | ctx | mode | rows | q4 weighted damage | diag cv | H erank frac | offdiag energy | top5 Jaccard | trace/dim |",
@@ -251,7 +262,7 @@ def render_markdown(
             "## Notes",
             "",
             "- This is diagnostic-only: GPTQ accumulation and quantization are unchanged.",
-            "- `q4 weighted damage` reuses the same row-wise q4 perturbation and changes only the activation Hessian weighting.",
+            "- `q4 weighted damage` reuses the same groupwise q4 perturbation and changes only the activation Hessian weighting.",
             "- Weighted structure metrics are computed on the stored activation tail capped by `output_curvature_weighted_input_max_tokens`.",
             "- Prior 5120 KL anchors for the 22-window smoke were approximately A0 `0.0803`, A1 `0.0852`, A2 `0.0925`.",
         ]

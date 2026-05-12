@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pipeline.data.views import CalibrationView, build_unpacked_calibration_views  # noqa: E402
-from scripts.build_calibration_multiscale_views import _load_token_codec, _parse_scales  # noqa: E402
+from scripts.build_calibration_packed_per_scale_views import _load_token_codec, _parse_scales  # noqa: E402
 
 
 DEFAULT_SCALES = "5120:22,2048:55,1024:110"
@@ -22,7 +22,7 @@ DEFAULT_SCALES = "5120:22,2048:55,1024:110"
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build un-packed atomic calibration views for honest multiscale diagnostics."
+        description="Build un-packed atomic calibration views for unpacked per-scale diagnostics."
     )
     parser.add_argument("--atomic-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -39,8 +39,8 @@ def main() -> int:
     codec = _load_token_codec(args.tokenizer)
     scales = _parse_scales(args.scales)
     atoms_by_variant = {
-        "A1_bartowski_atomic_honest": _read_jsonl(args.atomic_dir / "bartowski_atomic.jsonl"),
-        "A2_mlx_atomic_honest": _read_jsonl(args.atomic_dir / "mlx_atomic.jsonl"),
+        "A1_bartowski_atomic_unpacked": _read_jsonl(args.atomic_dir / "bartowski_atomic.jsonl"),
+        "A2_mlx_atomic_unpacked": _read_jsonl(args.atomic_dir / "mlx_atomic.jsonl"),
     }
 
     summary: dict[str, Any] = {
@@ -77,11 +77,11 @@ def main() -> int:
             }
         summary["scales"][str(ctx_len)] = scale_summary
 
-    (args.output_dir / "honest_multiscale_view_report.json").write_text(
+    (args.output_dir / "unpacked_per_scale_view_report.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    (args.output_dir / "honest_multiscale_view_report.md").write_text(
+    (args.output_dir / "unpacked_per_scale_view_report.md").write_text(
         _render_report(summary),
         encoding="utf-8",
     )
@@ -106,7 +106,7 @@ def _write_views(path: Path, views: list[CalibrationView]) -> None:
 
 def _render_report(summary: dict[str, Any]) -> str:
     lines = [
-        "# Honest Calibration Multiscale View Report",
+        "# Unpacked Per-Scale Calibration View Report",
         "",
         f"- Generated: `{summary['generated_at']}`",
         f"- Tokenizer: `{summary['tokenizer']}`",

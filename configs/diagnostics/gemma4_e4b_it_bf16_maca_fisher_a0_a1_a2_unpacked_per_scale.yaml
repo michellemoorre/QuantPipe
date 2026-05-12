@@ -1,5 +1,5 @@
 run:
-  name: gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_honest_multiscale
+  name: gemma4_e4b_it_bf16_maca_fisher_a0_a1_a2_unpacked_per_scale
   seed: 42
 
 pipeline:
@@ -8,7 +8,7 @@ pipeline:
     use: gemma4_e4b_it_bf16
   - step: diagnose
     name: diagnose_maca_fisher
-    use: maca_fisher_a0_a1_a2_honest_multiscale
+    use: maca_fisher_a0_a1_a2_unpacked_per_scale
 
 load:
   gemma4_e4b_it_bf16:
@@ -19,7 +19,7 @@ load:
     processor: auto
 
 diagnose:
-  maca_fisher_a0_a1_a2_honest_multiscale:
+  maca_fisher_a0_a1_a2_unpacked_per_scale:
     method: gemma4_internal_tables
     include_module_patterns:
       - "model.language_model.*"
@@ -91,62 +91,62 @@ diagnose:
           seq_len: 1024
           sample_mode: joined_chunks
           format: plain
-      - name: A1_bartowski_atomic_honest_5120
+      - name: A1_bartowski_atomic_unpacked_5120
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx5120/A1_bartowski_atomic_honest_5120.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx5120/A1_bartowski_atomic_unpacked_5120.jsonl
           n_samples: null
           seq_len: 5120
           sample_mode: row_views
           format: plain
-      - name: A1_bartowski_atomic_honest_2048
+      - name: A1_bartowski_atomic_unpacked_2048
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx2048/A1_bartowski_atomic_honest_2048.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx2048/A1_bartowski_atomic_unpacked_2048.jsonl
           n_samples: null
           seq_len: 2048
           sample_mode: row_views
           format: plain
-      - name: A1_bartowski_atomic_honest_1024
+      - name: A1_bartowski_atomic_unpacked_1024
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx1024/A1_bartowski_atomic_honest_1024.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx1024/A1_bartowski_atomic_unpacked_1024.jsonl
           n_samples: null
           seq_len: 1024
           sample_mode: row_views
           format: plain
-      - name: A2_mlx_atomic_honest_5120
+      - name: A2_mlx_atomic_unpacked_5120
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx5120/A2_mlx_atomic_honest_5120.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx5120/A2_mlx_atomic_unpacked_5120.jsonl
           n_samples: null
           seq_len: 5120
           sample_mode: row_views
           format: plain
-      - name: A2_mlx_atomic_honest_2048
+      - name: A2_mlx_atomic_unpacked_2048
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx2048/A2_mlx_atomic_honest_2048.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx2048/A2_mlx_atomic_unpacked_2048.jsonl
           n_samples: null
           seq_len: 2048
           sample_mode: row_views
           format: plain
-      - name: A2_mlx_atomic_honest_1024
+      - name: A2_mlx_atomic_unpacked_1024
         kind: token_batches
         data:
           dataset: json
           split: train
-          data_files: /workspace/logs/calibration-data/honest_multiscale_views_maca_fisher/ctx1024/A2_mlx_atomic_honest_1024.jsonl
+          data_files: /workspace/logs/calibration-data/unpacked_per_scale_views_maca_fisher/ctx1024/A2_mlx_atomic_unpacked_1024.jsonl
           n_samples: null
           seq_len: 1024
           sample_mode: row_views

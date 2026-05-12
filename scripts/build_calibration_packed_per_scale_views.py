@@ -21,7 +21,7 @@ DEFAULT_SCALES = "5120:22,2048:55,1024:110"
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build A1/A2 calibration views at several context lengths."
+        description="Build packed A1/A2 calibration views at several context lengths."
     )
     parser.add_argument("--atomic-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -39,8 +39,8 @@ def main() -> int:
     codec = _load_token_codec(args.tokenizer)
     scales = _parse_scales(args.scales)
     atoms_by_variant = {
-        "A1_bartowski_atomic": _read_jsonl(args.atomic_dir / "bartowski_atomic.jsonl"),
-        "A2_mlx_atomic": _read_jsonl(args.atomic_dir / "mlx_atomic.jsonl"),
+        "A1_bartowski_atomic_packed": _read_jsonl(args.atomic_dir / "bartowski_atomic.jsonl"),
+        "A2_mlx_atomic_packed": _read_jsonl(args.atomic_dir / "mlx_atomic.jsonl"),
     }
 
     summary: dict[str, Any] = {
@@ -78,11 +78,11 @@ def main() -> int:
             }
         summary["scales"][str(ctx_len)] = scale_summary
 
-    (args.output_dir / "multiscale_view_report.json").write_text(
+    (args.output_dir / "packed_per_scale_view_report.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    (args.output_dir / "multiscale_view_report.md").write_text(
+    (args.output_dir / "packed_per_scale_view_report.md").write_text(
         _render_report(summary),
         encoding="utf-8",
     )
@@ -208,7 +208,7 @@ def _write_views(path: Path, views: list[CalibrationView]) -> None:
 
 def _render_report(summary: dict[str, Any]) -> str:
     lines = [
-        "# Calibration Multiscale View Report",
+        "# Packed Per-Scale Calibration View Report",
         "",
         f"- Generated: `{summary['generated_at']}`",
         f"- Tokenizer: `{summary['tokenizer']}`",
