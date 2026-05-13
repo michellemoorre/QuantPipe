@@ -81,7 +81,7 @@ def main() -> int:
     parser.add_argument("--prompts-per-request", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reasoning-effort", default="none")
-    parser.add_argument("--max-output-tokens", type=int, default=4096)
+    parser.add_argument("--max-output-tokens", type=int, default=2048)
     parser.add_argument(
         "--temperature",
         type=float,
@@ -250,8 +250,6 @@ def response_schema(*, trace_ids: list[str]) -> dict[str, Any]:
         "properties": {
             "items": {
                 "type": "array",
-                "minItems": len(trace_ids),
-                "maxItems": len(trace_ids),
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -271,14 +269,14 @@ def response_schema(*, trace_ids: list[str]) -> dict[str, Any]:
                             ],
                             "properties": {
                                 "primary_bucket": {"type": "string", "enum": BUCKETS},
-                                "constraints_count": {"type": "integer", "minimum": 2, "maximum": 5},
+                                "constraints_count": {"type": "integer"},
                                 "topic": {"type": "string"},
                                 "difficulty": {"type": "string", "enum": DIFFICULTIES},
                                 "length_target": {"type": "string", "enum": LENGTH_TARGETS},
                                 "response_format": {"type": "string", "enum": RESPONSE_FORMATS},
                             },
                         },
-                        "user_prompt": {"type": "string", "minLength": 40},
+                        "user_prompt": {"type": "string"},
                     },
                 },
             }

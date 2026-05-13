@@ -12,7 +12,7 @@ from scripts.manage_openai_batch import (
     read_dotenv,
     submit_batch,
 )
-from scripts.parse_gemma4_trace_prompt_batch import parse_batch_output
+from scripts.parse_gemma4_trace_prompt_batch import parse_batch_output, read_expected_trace_cards
 from pipeline.data.views import build_calibration_views
 
 
@@ -49,7 +49,10 @@ def test_trace_prompt_batch_requests_use_responses_batch_shape() -> None:
     text_format = first["body"]["text"]["format"]
     assert text_format["type"] == "json_schema"
     assert text_format["strict"] is True
-    assert text_format["schema"]["properties"]["items"]["maxItems"] == 4
+    item_schema = text_format["schema"]["properties"]["items"]
+    assert "maxItems" not in item_schema
+    assert "minItems" not in item_schema
+    assert item_schema["items"]["properties"]["user_prompt"] == {"type": "string"}
 
 
 def test_parse_batch_output_writes_atomic_trace_rows(tmp_path: Path) -> None:
@@ -107,6 +110,72 @@ def test_parse_batch_output_writes_atomic_trace_rows(tmp_path: Path) -> None:
     assert atoms[0]["source"] == "gpt55_ifeval_prompt_only_v0"
     assert atoms[0]["trace_card"]["primary_bucket"] == "json"
     assert atoms[0]["text"].startswith("Draft a strict JSON response")
+
+
+def test_parse_batch_output_validates_expected_trace_cards(tmp_path: Path) -> None:
+    trace_cards_path = tmp_path / "trace_cards.jsonl"
+    trace_cards_path.write_text(
+        json.dumps(
+            {
+                "trace_id": "trace_000000",
+                "primary_bucket": "keywords",
+                "constraints_count": 2,
+                "topic": "release note",
+                "difficulty": "easy",
+                "length_target": "short",
+                "response_format": "bullets",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    batch_output = tmp_path / "batch_output.jsonl"
+    batch_output.write_text(
+        json.dumps(
+            {
+                "custom_id": "gpt55_ifeval_prompt_only_v0_000000",
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "model": "gpt-5.5",
+                        "output_text": json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "trace_id": "trace_000000",
+                                        "trace_card": {
+                                            "primary_bucket": "keywords",
+                                            "constraints_count": 2,
+                                            "topic": "release note",
+                                            "difficulty": "easy",
+                                            "length_target": "short",
+                                            "response_format": "bullets",
+                                        },
+                                        "user_prompt": (
+                                            "Write two bullet points about a release note and include "
+                                            "the word delta exactly once."
+                                        ),
+                                    }
+                                ]
+                            }
+                        ),
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    atoms, report = parse_batch_output(
+        batch_output,
+        allow_errors=False,
+        expected_cards=read_expected_trace_cards(trace_cards_path),
+    )
+
+    assert report["expected_trace_id_count"] == 1
+    assert report["missing_expected_trace_id_count"] == 0
+    assert atoms[0]["trace_card"]["topic"] == "release note"
 
 
 def test_trace_variants_are_registered_for_config_builder() -> None:

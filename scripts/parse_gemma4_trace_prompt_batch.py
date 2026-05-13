@@ -35,6 +35,11 @@ def main() -> int:
     parser.add_argument("--batch-output", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
+        "--trace-cards",
+        type=Path,
+        help="Optional trace card JSONL from build_gemma4_trace_prompt_batch.py for strict metadata checks.",
+    )
+    parser.add_argument(
         "--allow-errors",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -43,7 +48,12 @@ def main() -> int:
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    atoms, report = parse_batch_output(args.batch_output, allow_errors=args.allow_errors)
+    expected_cards = read_expected_trace_cards(args.trace_cards) if args.trace_cards else None
+    atoms, report = parse_batch_output(
+        args.batch_output,
+        allow_errors=args.allow_errors,
+        expected_cards=expected_cards,
+    )
 
     atomic_path = args.output_dir / "gpt55_ifeval_prompt_only_atomic.jsonl"
     report_json_path = args.output_dir / "gpt55_ifeval_prompt_only_parse_report.json"
@@ -65,9 +75,15 @@ def main() -> int:
     return 0
 
 
-def parse_batch_output(path: Path, *, allow_errors: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def parse_batch_output(
+    path: Path,
+    *,
+    allow_errors: bool,
+    expected_cards: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     atoms: list[dict[str, Any]] = []
     seen_prompts: set[str] = set()
+    seen_trace_ids: set[str] = set()
     errors: list[dict[str, Any]] = []
     duplicate_prompts = 0
     usage_totals: Counter[str] = Counter()
@@ -87,6 +103,12 @@ def parse_batch_output(path: Path, *, allow_errors: bool) -> tuple[list[dict[str
                 if not isinstance(items, list):
                     raise ValueError("Response JSON does not contain an items list.")
                 for item_index, item in enumerate(items):
+                    trace_id = str(item.get("trace_id") or "")
+                    if not trace_id:
+                        raise ValueError("Missing trace_id.")
+                    if trace_id in seen_trace_ids:
+                        raise ValueError(f"Duplicate trace_id in batch output: {trace_id}")
+                    seen_trace_ids.add(trace_id)
                     normalized_prompt = normalize_prompt(str(item.get("user_prompt") or ""))
                     if not normalized_prompt:
                         raise ValueError("Empty user_prompt.")
@@ -102,6 +124,7 @@ def parse_batch_output(path: Path, *, allow_errors: bool) -> tuple[list[dict[str
                             batch_line=line_number,
                             item_index=item_index,
                             response_model=str(body.get("model") or ""),
+                            expected_cards=expected_cards,
                         )
                     )
             except Exception as exc:
@@ -109,9 +132,20 @@ def parse_batch_output(path: Path, *, allow_errors: bool) -> tuple[list[dict[str
                 if not allow_errors:
                     raise
 
+    missing_expected_trace_ids = sorted(set(expected_cards or {}) - seen_trace_ids)
+    if missing_expected_trace_ids and not allow_errors:
+        raise ValueError(
+            "Batch output did not contain all expected trace_ids. Missing first entries: "
+            f"{missing_expected_trace_ids[:10]}"
+        )
+
     report = {
         "batch_line_count": line_count,
         "valid_atomic_count": len(atoms),
+        "seen_trace_id_count": len(seen_trace_ids),
+        "expected_trace_id_count": len(expected_cards) if expected_cards is not None else None,
+        "missing_expected_trace_id_count": len(missing_expected_trace_ids),
+        "missing_expected_trace_ids": missing_expected_trace_ids[:50],
         "duplicate_prompt_count": duplicate_prompts,
         "bucket_counts": dict(sorted(Counter(atom["trace_card"]["primary_bucket"] for atom in atoms).items())),
         "usage_totals": dict(sorted(usage_totals.items())),
@@ -129,6 +163,7 @@ def atom_from_item(
     batch_line: int,
     item_index: int,
     response_model: str,
+    expected_cards: dict[str, dict[str, Any]] | None,
 ) -> dict[str, Any]:
     trace_id = str(item.get("trace_id") or "")
     trace_card = item.get("trace_card")
@@ -138,6 +173,15 @@ def atom_from_item(
     if not isinstance(trace_card, dict):
         raise ValueError(f"{trace_id}: missing trace_card object.")
     validate_trace_card(trace_id, trace_card)
+    if expected_cards is not None:
+        expected_card = expected_cards.get(trace_id)
+        if expected_card is None:
+            raise ValueError(f"{trace_id}: trace_id was not present in expected trace cards.")
+        if normalize_trace_card(trace_card) != normalize_trace_card(expected_card):
+            raise ValueError(
+                f"{trace_id}: returned trace_card does not match expected trace card."
+            )
+        trace_card = expected_card
     if len(user_prompt) < 40:
         raise ValueError(f"{trace_id}: user_prompt is too short.")
 
@@ -161,6 +205,36 @@ def atom_from_item(
         "batch_item_index": item_index,
         "response_model": response_model,
         "text_hash": text_hash,
+    }
+
+
+def read_expected_trace_cards(path: Path) -> dict[str, dict[str, Any]]:
+    cards: dict[str, dict[str, Any]] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            card = json.loads(line)
+            trace_id = str(card.get("trace_id") or "")
+            if not trace_id:
+                raise ValueError(f"{path}:{line_number}: missing trace_id.")
+            if trace_id in cards:
+                raise ValueError(f"{path}:{line_number}: duplicate trace_id {trace_id}.")
+            validate_trace_card(trace_id, card)
+            cards[trace_id] = normalize_trace_card(card)
+    if not cards:
+        raise ValueError(f"{path} contained no expected trace cards.")
+    return cards
+
+
+def normalize_trace_card(trace_card: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "primary_bucket": str(trace_card["primary_bucket"]),
+        "constraints_count": int(trace_card["constraints_count"]),
+        "topic": str(trace_card["topic"]),
+        "difficulty": str(trace_card["difficulty"]),
+        "length_target": str(trace_card["length_target"]),
+        "response_format": str(trace_card["response_format"]),
     }
 
 
