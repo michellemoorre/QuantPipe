@@ -437,10 +437,13 @@ def run_gptq_quantization(
         try:
             empirical_fisher_weights = _collect_empirical_fisher_weights(
                 model=model,
+                decoder_parent=decoder_parent,
+                layers=layers,
                 modules={
                     name: linears_by_name[name]
                     for name in sorted(layer_owned_names)
                 },
+                samples=layer_samples,
                 calibration_batches=calibration_batches,
                 device=device,
                 cache_device=cache_device,
@@ -1306,11 +1309,19 @@ def _collect_layer_hessians(
 def _collect_empirical_fisher_weights(
     *,
     model: Any,
+    decoder_parent: torch.nn.Module,
+    layers: list[torch.nn.Module],
     modules: dict[str, torch.nn.Linear],
+    samples: list[_LayerInputSample],
     calibration_batches: list[dict[str, Any]],
     device: str,
     cache_device: str,
 ) -> dict[str, list[_TokenWeightSample]]:
+    if len(calibration_batches) != len(samples):
+        raise RuntimeError(
+            "Empirical Fisher GPTQ requires calibration batch/sample alignment: "
+            f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
+        )
     output_by_name: dict[str, torch.Tensor] = {}
     weights_by_name: dict[str, list[_TokenWeightSample]] = {name: [] for name in modules}
     handles = []
@@ -1336,23 +1347,27 @@ def _collect_empirical_fisher_weights(
     try:
         with torch.enable_grad():
             iterator = log.progress(
-                calibration_batches,
+                zip(samples, calibration_batches),
                 "gptq empirical fisher prepass",
                 total=len(calibration_batches),
             )
-            for batch in iterator:
+            for sample, batch in iterator:
                 output_by_name.clear()
                 labels = _labels_from_batch(batch, device=device)
                 token_weight_normalizer = _next_token_valid_count(labels)
                 model.zero_grad(set_to_none=True)
-                logits = _forward_model_logits_for_loss(model=model, batch=batch, device=device)
-                loss = _causal_lm_cross_entropy(
-                    logits=logits,
+                loss = _forward_decoder_tail_loss(
+                    model=model,
+                    decoder_parent=decoder_parent,
+                    layers=layers,
+                    start_layer_index=0,
+                    sample=sample,
                     labels=labels,
-                    reduction="sum",
+                    device=device,
+                    loss_reduction="sum",
                 )
                 loss.backward()
-                del loss, logits, labels
+                del loss, labels
                 for name in modules:
                     output = output_by_name.get(name)
                     if output is None or output.grad is None:
@@ -1787,51 +1802,6 @@ def _labels_from_batch(batch: dict[str, Any], *, device: str) -> torch.Tensor:
     if attention_mask is not None:
         labels = labels.masked_fill(attention_mask.to(device) == 0, -100)
     return labels
-
-
-def _forward_model_logits_for_loss(
-    *,
-    model: Any,
-    batch: dict[str, Any],
-    device: str,
-) -> torch.Tensor:
-    inputs = {
-        key: value.to(device)
-        for key, value in batch.items()
-        if key != "labels" and isinstance(value, torch.Tensor)
-    }
-    try:
-        outputs = model(**inputs, use_cache=False)
-    except TypeError as exc:
-        if "use_cache" not in str(exc):
-            raise
-        outputs = model(**inputs)
-    logits = getattr(outputs, "logits", None)
-    if logits is None and isinstance(outputs, dict):
-        logits = outputs.get("logits")
-    if logits is None and isinstance(outputs, (tuple, list)) and outputs:
-        logits = outputs[0]
-    if not isinstance(logits, torch.Tensor):
-        raise RuntimeError("Model output did not include logits for empirical Fisher.")
-    return logits.float()
-
-
-def _causal_lm_cross_entropy(
-    *,
-    logits: torch.Tensor,
-    labels: torch.Tensor,
-    reduction: str,
-) -> torch.Tensor:
-    import torch.nn.functional as F
-
-    shift_logits = logits[..., :-1, :].contiguous()
-    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
-    return F.cross_entropy(
-        shift_logits.view(-1, int(shift_logits.shape[-1])),
-        shift_labels.view(-1),
-        ignore_index=-100,
-        reduction=reduction,
-    )
 
 
 def _next_token_valid_count(labels: torch.Tensor) -> float:
