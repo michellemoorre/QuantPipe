@@ -61,6 +61,16 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "view_file": "A6_merged_source_balanced_all_5120.jsonl",
         "n_samples": None,
     },
+    "T0_gpt55_ifeval_prompt_only_5120": {
+        "slug": "t0_gpt55_ifeval_prompt22",
+        "description": "GPT-5.5 generated IFEval-like prompt-only traces rendered with the Gemma4 chat template.",
+        "view_file": "T0_gpt55_ifeval_prompt_only_5120.jsonl",
+    },
+    "T1_a4_plus_gpt55_ifeval_prompt_only_5120": {
+        "slug": "t1_a4_plus_gpt55_ifeval_prompt22",
+        "description": "Mixed A4 calibration prior plus GPT-5.5 generated IFEval-like prompt-only traces.",
+        "view_file": "T1_a4_plus_gpt55_ifeval_prompt_only_5120.jsonl",
+    },
 }
 
 
@@ -73,7 +83,7 @@ def main() -> None:
         type=Path,
         default=Path(
             "configs/gemma4_e4b/"
-            "it_bf16_gptq_ud_q4_k_xl_text_bartowski_v5_calib141x5120_dist_proxy_fast.yaml"
+            "it_bf16_gptq_qep_ud_q4_k_xl_q5_to_q4_text_bartowski_v5_calib141x5120_gs64_dist_proxy_standard.yaml"
         ),
     )
     parser.add_argument(
