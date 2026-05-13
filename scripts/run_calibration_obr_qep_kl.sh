@@ -63,6 +63,9 @@ VIEW_DIR="${VIEW_DIR:-${DEFAULT_VIEW_DIR}}"
 CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/eval_configs/obr_qep_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_${VIEW_FAMILY}_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
 SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/obr_qep_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_${VIEW_FAMILY}_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
 BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_obr_qep_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_checkpoint_dist_proxy_standard.yaml}"
+RUN_PREFIX="${RUN_PREFIX:-gemma4_e4b_it_bf16_obr_qep_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_${VIEW_FAMILY}}"
+OBR_KEY_PREFIX="${OBR_KEY_PREFIX:-obr_qep_q4_attention_qsafe_${VIEW_FAMILY}}"
+QUANT_KEY_PREFIX="${QUANT_KEY_PREFIX:-gptq_qep_q5_to_q4_gs64_after_obr_${VIEW_FAMILY}}"
 RAW_DIR="${RAW_DIR:-${MISC_ROOT}/calibration-data/raw}"
 BARTOWSKI_RAW="${BARTOWSKI_RAW:-${RAW_DIR}/bartowski_calibration_datav5.txt}"
 
@@ -101,6 +104,9 @@ mapfile -t CONFIGS < <(
     --n-samples "${MAX_WINDOWS}" \
     --ctx-len "${CTX_LEN}" \
     --eval-profile "${EVAL_PROFILE}" \
+    --run-prefix "${RUN_PREFIX}" \
+    --obr-key-prefix "${OBR_KEY_PREFIX}" \
+    --quant-key-prefix "${QUANT_KEY_PREFIX}" \
     --hessian-aggregation "${HESSIAN_AGGREGATION}" \
     --prune-score "${PRUNE_SCORE}" \
     --manifest "${CONFIG_DIR}/manifest.json"

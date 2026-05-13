@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import torch
 
 from ..obr_math import (
+    hessian_nm_pruning,
     invert_permutation,
     qep_linear_term,
     resolve_obr_permutation,
@@ -264,7 +265,7 @@ def optimal_brain_restoration_exact_quantopt(
             "mask_s",
             nvtx_layer_idx,
             module_name,
-            "wanda_pruning",
+            f"{prune_score_mode}_pruning",
             rows=W.shape[0],
             columns=W.shape[1],
             prune_n=prune_n,
@@ -272,15 +273,24 @@ def optimal_brain_restoration_exact_quantopt(
         ),
         detail_nvtx,
     ):
-        W_mask = wanda_pruning(
-            weight=mask_weight,
-            scaler_row=scaler_row,
-            sparsity_ratio=sparsity_ratio,
-            prune_n=prune_n,
-            prune_m=prune_m,
-            score_mode=prune_score_mode,
-            ria_alpha=ria_alpha,
-        )
+        if prune_score_mode in {"no_comp", "schur", "maxdet"}:
+            W_mask = hessian_nm_pruning(
+                weight=mask_weight,
+                hessian=XTX,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                score_mode=prune_score_mode,
+            )
+        else:
+            W_mask = wanda_pruning(
+                weight=mask_weight,
+                scaler_row=scaler_row,
+                sparsity_ratio=sparsity_ratio,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                score_mode=prune_score_mode,
+                ria_alpha=ria_alpha,
+            )
         W_bar = W * W_mask
         row_indices = _precompute_row_indices(W_mask, sparsity_ratio, prune_n, prune_m)
     if row_indices is None:

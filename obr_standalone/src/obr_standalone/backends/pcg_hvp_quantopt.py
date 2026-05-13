@@ -8,6 +8,7 @@ import logging
 import torch
 
 from ..obr_math import (
+    hessian_nm_pruning,
     invert_permutation,
     qep_linear_term,
     resolve_obr_permutation,
@@ -234,18 +235,33 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
         qep_term = None
         mask_weight = W
     with _nvtx_range(
-        _profile_label("mask_s", nvtx_layer_idx, module_name, "wanda_pruning", shape=f"{W.shape[0]}x{W.shape[1]}"),
+        _profile_label(
+            "mask_s",
+            nvtx_layer_idx,
+            module_name,
+            f"{prune_score_mode}_pruning",
+            shape=f"{W.shape[0]}x{W.shape[1]}",
+        ),
         detail_nvtx,
     ):
-        W_mask = wanda_pruning(
-            weight=mask_weight,
-            scaler_row=scaler_row,
-            sparsity_ratio=sparsity_ratio,
-            prune_n=prune_n,
-            prune_m=prune_m,
-            score_mode=prune_score_mode,
-            ria_alpha=ria_alpha,
-        )
+        if prune_score_mode in {"no_comp", "schur", "maxdet"}:
+            W_mask = hessian_nm_pruning(
+                weight=mask_weight,
+                hessian=XTX,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                score_mode=prune_score_mode,
+            )
+        else:
+            W_mask = wanda_pruning(
+                weight=mask_weight,
+                scaler_row=scaler_row,
+                sparsity_ratio=sparsity_ratio,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                score_mode=prune_score_mode,
+                ria_alpha=ria_alpha,
+            )
     W_mask_bool = W_mask.bool()
     W_bar = W * W_mask
     row_indices = _precompute_structured_row_indices(W_mask, sparsity_ratio, prune_n, prune_m)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from itertools import combinations
 
 import torch
 
@@ -154,3 +155,134 @@ def wanda_pruning(
         pruned_mask.scatter_(1, indices, True)
 
     return (~pruned_mask).to(weight_abs)
+
+
+def hessian_nm_pruning(
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    prune_n: int,
+    prune_m: int,
+    *,
+    score_mode: str,
+    row_chunk: int = 512,
+    damp: float = 1e-4,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Return a dense keep-mask for Hessian-aware N:M pruning scores.
+
+    ``prune_n`` follows the existing OBR convention: number of columns pruned
+    per ``prune_m`` block. ``schur`` scores candidate pruned columns with the
+    Schur complement conditioned on the retained columns.
+    """
+    prune_n = int(prune_n)
+    prune_m = int(prune_m)
+    if score_mode not in {"no_comp", "schur", "maxdet"}:
+        raise ValueError(f"Unsupported Hessian N:M score mode: {score_mode}")
+    if prune_n <= 0 or prune_m <= 0 or prune_n >= prune_m:
+        raise ValueError(f"Expected 0 < prune_n < prune_m, got {prune_n}:{prune_m}")
+
+    rows, columns = weight.shape
+    if int(row_chunk) <= 0:
+        raise ValueError(f"Expected positive row_chunk, got {row_chunk}")
+    if hessian.ndim != 2 or hessian.shape[0] != hessian.shape[1] or hessian.shape[0] != columns:
+        raise ValueError(
+            f"Expected Hessian with shape ({columns}, {columns}), got {tuple(hessian.shape)}"
+        )
+    if columns % prune_m != 0:
+        raise ValueError(
+            f"Hessian N:M pruning requires columns divisible by prune_m, got {columns} and {prune_m}"
+        )
+
+    groups = columns // prune_m
+    keep_count = prune_m - prune_n
+    device = weight.device
+    weight_grouped = weight.to(dtype).reshape(rows, groups, prune_m)
+    hessian_blocks = _hessian_group_blocks(hessian.to(device=device, dtype=dtype), prune_m)
+    hessian_blocks = 0.5 * (hessian_blocks + hessian_blocks.transpose(-1, -2))
+
+    keep_masks = _nm_keep_masks(keep_count, prune_m, device=device, dtype=dtype)
+    candidate_count = keep_masks.shape[0]
+    keep_idx = keep_masks.bool()
+    prune_idx = ~keep_idx
+    retained_ix = keep_idx.nonzero(as_tuple=False)[:, 1].view(candidate_count, keep_count)
+    pruned_ix = prune_idx.nonzero(as_tuple=False)[:, 1].view(candidate_count, prune_n)
+
+    if score_mode == "maxdet":
+        eye = torch.eye(keep_count, device=device, dtype=dtype)
+        retained_blocks = _candidate_subblocks(hessian_blocks, retained_ix, retained_ix)
+        retained_blocks = retained_blocks + float(damp) * eye
+        logdet = torch.linalg.slogdet(retained_blocks).logabsdet
+        best_candidate = logdet.argmax(0)
+        chosen = keep_masks[best_candidate]
+        return chosen.bool().expand(rows, -1, -1).reshape(rows, columns).to(weight.dtype)
+
+    pruned_blocks = _candidate_subblocks(hessian_blocks, pruned_ix, pruned_ix)
+    if score_mode == "schur":
+        retained_blocks = _candidate_subblocks(hessian_blocks, retained_ix, retained_ix)
+        cross_blocks = _candidate_subblocks(hessian_blocks, pruned_ix, retained_ix)
+        eye = torch.eye(keep_count, device=device, dtype=dtype)
+        retained_blocks = retained_blocks + float(damp) * eye
+        solved = torch.linalg.solve(retained_blocks, cross_blocks.transpose(-1, -2))
+        kernels = pruned_blocks - cross_blocks @ solved
+    else:
+        kernels = pruned_blocks
+    kernels = 0.5 * (kernels + kernels.transpose(-1, -2))
+
+    selected = torch.empty(rows, groups, dtype=torch.long, device=device)
+    for row_start in range(0, rows, int(row_chunk)):
+        row_end = min(row_start + int(row_chunk), rows)
+        batch = weight_grouped[row_start:row_end].unsqueeze(0).expand(
+            candidate_count, -1, -1, -1
+        )
+        gathered = torch.gather(
+            batch,
+            -1,
+            pruned_ix[:, None, None, :].expand(
+                -1,
+                row_end - row_start,
+                groups,
+                -1,
+            ),
+        )
+        scores = torch.einsum("cbgi,cgij,cbgj->cbg", gathered, kernels, gathered)
+        selected[row_start:row_end] = scores.argmin(0)
+
+    chosen = keep_masks[selected]
+    return chosen.bool().reshape(rows, columns).to(weight.dtype)
+
+
+def _nm_keep_masks(
+    keep_count: int,
+    block_size: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    choices = torch.tensor(
+        list(combinations(range(block_size), keep_count)),
+        device=device,
+        dtype=torch.long,
+    )
+    masks = torch.zeros(choices.shape[0], block_size, device=device, dtype=dtype)
+    masks.scatter_(1, choices, 1.0)
+    return masks
+
+
+def _hessian_group_blocks(hessian: torch.Tensor, block_size: int) -> torch.Tensor:
+    groups = hessian.shape[0] // block_size
+    reshaped = hessian.reshape(groups, block_size, groups, block_size)
+    group_idx = torch.arange(groups, device=hessian.device)
+    return reshaped[group_idx, :, group_idx, :]
+
+
+def _candidate_subblocks(
+    blocks: torch.Tensor,
+    row_indices: torch.Tensor,
+    col_indices: torch.Tensor,
+) -> torch.Tensor:
+    return torch.stack(
+        [
+            blocks.index_select(1, rows).index_select(2, cols)
+            for rows, cols in zip(row_indices, col_indices)
+        ]
+    )
