@@ -15,13 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pipeline.data.views import CalibrationView, build_calibration_views  # noqa: E402
+from pipeline.data.views import (  # noqa: E402
+    CalibrationView,
+    build_calibration_views,
+    build_joint_multiscale_packed_calibration_views,
+)
 from scripts.run_gemma4_multiturn_trace_farm import render_messages  # noqa: E402
 
 
 SOURCE_NAME = "gpt55_gemma4_multiturn_v0"
 M0_VARIANT = "M0_gpt55_gemma4_multiturn_trace_only_5120"
 M1_VARIANT = "M1_a4_plus_gpt55_gemma4_multiturn_5120"
+M1_MULTISCALE_VARIANT = "M1_a4_plus_gpt55_gemma4_multiturn_multiscale_budget112640"
 
 
 def main() -> int:
@@ -39,6 +44,14 @@ def main() -> int:
     parser.add_argument("--ctx-len", type=int, default=5120)
     parser.add_argument("--trace-only-max-windows", type=int, default=None)
     parser.add_argument("--mixed-total-windows", type=int, default=22)
+    parser.add_argument(
+        "--multiscale-spec",
+        default=None,
+        help=(
+            "Optional comma-separated ctx:count list for a mixed multiscale M1 view, "
+            "for example 512:14,1024:12,2048:13,5120:13."
+        ),
+    )
     parser.add_argument("--separator", default="\n\n")
     args = parser.parse_args()
 
@@ -94,6 +107,54 @@ def main() -> int:
     m1_path = args.output_dir / f"{M1_VARIANT}.jsonl"
     write_views(m1_path, m1_views)
 
+    variants: dict[str, dict[str, Any]] = {
+        M0_VARIANT: {
+            "artifact": str(m0_path),
+            **summarize_views(m0_views),
+            "build_summary": m0_result.summary,
+        },
+        M1_VARIANT: {
+            "artifact": str(m1_path),
+            **summarize_views(m1_views),
+            "requested_total_windows": args.mixed_total_windows,
+            "actual_trace_windows": len(trace_views),
+            "actual_base_windows": len(selected_base_views),
+            "base_available_windows": len(base_views),
+            "trace_build_summary": trace_result.summary,
+        },
+    }
+
+    if args.multiscale_spec:
+        scales = parse_multiscale_spec(args.multiscale_spec)
+        mixed_atoms = [
+            *rendered_atoms,
+            *base_views_as_atoms(base_views, component="base_prior"),
+        ]
+        mixed_atoms_by_id = {str(atom["id"]): atom for atom in mixed_atoms}
+        multiscale_result = build_joint_multiscale_packed_calibration_views(
+            mixed_atoms,
+            view_prefix=M1_MULTISCALE_VARIANT,
+            scales=scales,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=args.separator,
+            selection_policy="highest_fill",
+            reuse_atoms_across_scales=True,
+        )
+        multiscale_views = annotate_multiscale_views(
+            multiscale_result.views,
+            atoms_by_id=mixed_atoms_by_id,
+        )
+        multiscale_path = args.output_dir / f"{M1_MULTISCALE_VARIANT}.jsonl"
+        write_views(multiscale_path, multiscale_views)
+        variants[M1_MULTISCALE_VARIANT] = {
+            "artifact": str(multiscale_path),
+            **summarize_views(multiscale_views),
+            "requested_scales": [{"ctx_len": ctx_len, "count": count} for ctx_len, count in scales],
+            "token_budget": sum(ctx_len * (count or 0) for ctx_len, count in scales),
+            "build_summary": multiscale_result.summary,
+        }
+
     summary = {
         "generated_at": utc_now(),
         "source": SOURCE_NAME,
@@ -104,22 +165,7 @@ def main() -> int:
         "rendered_atom_count": len(rendered_atoms),
         "rendered_text_sha256": sha256_text("\n".join(str(atom["text"]) for atom in rendered_atoms)),
         "base_view_file": str(args.base_view_file),
-        "variants": {
-            M0_VARIANT: {
-                "artifact": str(m0_path),
-                **summarize_views(m0_views),
-                "build_summary": m0_result.summary,
-            },
-            M1_VARIANT: {
-                "artifact": str(m1_path),
-                **summarize_views(m1_views),
-                "requested_total_windows": args.mixed_total_windows,
-                "actual_trace_windows": len(trace_views),
-                "actual_base_windows": len(selected_base_views),
-                "base_available_windows": len(base_views),
-                "trace_build_summary": trace_result.summary,
-            },
-        },
+        "variants": variants,
     }
     report_json = args.output_dir / "gemma4_multiturn_trace_calibration_view_report.json"
     report_md = args.output_dir / "gemma4_multiturn_trace_calibration_view_report.md"
@@ -191,6 +237,7 @@ def render_multiturn_trace(trace: dict[str, Any], *, codec: ChatCodec) -> dict[s
     return {
         "id": trace_id,
         "source": SOURCE_NAME,
+        "component": "gpt55_gemma4_multiturn",
         "region": "full",
         "text": rendered,
         "token_len": codec.count(rendered),
@@ -246,6 +293,57 @@ def with_component_metadata(
     return CalibrationView(**payload)
 
 
+def annotate_multiscale_views(
+    views: list[CalibrationView],
+    *,
+    atoms_by_id: dict[str, dict[str, Any]],
+) -> list[CalibrationView]:
+    annotated: list[CalibrationView] = []
+    for view in views:
+        payload = view.to_json_dict()
+        metadata = dict(payload.get("metadata") or {})
+        metadata["original_view_id"] = payload.get("view_id")
+        atoms = [
+            atoms_by_id[atomic_id]
+            for atomic_id in payload.get("atomic_ids") or []
+            if atomic_id in atoms_by_id
+        ]
+        component_counts = Counter(str(atom.get("component") or atom.get("source") or "unknown") for atom in atoms)
+        metadata["component_counts"] = dict(sorted(component_counts.items()))
+        trace_atoms = [atom for atom in atoms if atom.get("component") == "gpt55_gemma4_multiturn"]
+        if trace_atoms:
+            metadata["trace_bucket_counts"] = dict(
+                sorted(Counter(str(atom.get("trace_card", {}).get("primary_bucket")) for atom in trace_atoms).items())
+            )
+            metadata["trace_thinking_counts"] = dict(
+                sorted(Counter(str(bool(atom.get("thinking"))).lower() for atom in trace_atoms).items())
+            )
+            metadata["trace_response_format_counts"] = dict(
+                sorted(Counter(str(atom.get("trace_card", {}).get("response_format")) for atom in trace_atoms).items())
+            )
+        payload["metadata"] = metadata
+        annotated.append(CalibrationView(**payload))
+    return annotated
+
+
+def base_views_as_atoms(views: list[CalibrationView], *, component: str) -> list[dict[str, Any]]:
+    atoms: list[dict[str, Any]] = []
+    for index, view in enumerate(views):
+        atoms.append(
+            {
+                "id": f"{component}_{index:06d}_{view.view_id}",
+                "source": component,
+                "component": component,
+                "region": "full",
+                "text": view.text,
+                "token_len": view.token_len,
+                "view_id": view.view_id,
+                "source_counts": view.source_counts,
+            }
+        )
+    return atoms
+
+
 def load_base_views(path: Path) -> list[CalibrationView]:
     return [CalibrationView(**row) for row in read_jsonl(path)]
 
@@ -275,7 +373,12 @@ def summarize_views(views: list[CalibrationView]) -> dict[str, Any]:
     thinking_counts: Counter[str] = Counter()
     for view in views:
         source_counts.update(view.source_counts)
-        component_counts[str((view.metadata or {}).get("mixed_component") or "unknown")] += 1
+        metadata = view.metadata or {}
+        view_component_counts = metadata.get("component_counts")
+        if isinstance(view_component_counts, dict):
+            component_counts.update({str(key): int(value) for key, value in view_component_counts.items()})
+        else:
+            component_counts[str(metadata.get("mixed_component") or "unknown")] += 1
         thinking_counts.update((view.metadata or {}).get("trace_thinking_counts") or {})
     return {
         "view_count": len(views),
@@ -286,6 +389,25 @@ def summarize_views(views: list[CalibrationView]) -> dict[str, Any]:
         "component_counts": dict(sorted(component_counts.items())),
         "trace_thinking_counts": dict(sorted(thinking_counts.items())),
     }
+
+
+def parse_multiscale_spec(raw: str) -> list[tuple[int, int | None]]:
+    scales: list[tuple[int, int | None]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Invalid multiscale item {item!r}; expected ctx:count.")
+        ctx_raw, count_raw = item.split(":", 1)
+        ctx_len = int(ctx_raw)
+        count = None if count_raw.strip().lower() in {"", "all", "none"} else int(count_raw)
+        if ctx_len <= 0 or (count is not None and count < 0):
+            raise ValueError(f"Invalid multiscale item {item!r}.")
+        scales.append((ctx_len, count))
+    if not scales:
+        raise ValueError("--multiscale-spec did not contain any scales.")
+    return scales
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:

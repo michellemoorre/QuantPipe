@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +53,16 @@ class _TokenWeightSample:
 
 
 @dataclass(frozen=True)
+class _FisherWeightConfig:
+    mc_samples: int = 1
+    seed: int = 42
+    clip_quantile: float | None = None
+    mix_with_token: float = 0.0
+    diagnostics: bool = True
+    pareto_diagnostics: bool = False
+
+
+@dataclass(frozen=True)
 class _QEPConfig:
     alpha: float = 0.0
     reference: str = "layer_fp"
@@ -83,13 +94,25 @@ def _resolve_hessian_aggregation(raw: Any) -> str:
         "true_fisher": "fisher_true",
         "fisher_true_scalar": "fisher_true",
         "true_scalar": "fisher_true",
+        "predictive_variance_scalar": "fisher_true",
+        "fisher_mc": "fisher_true_mc",
+        "true_fisher_mc": "fisher_true_mc",
+        "mc_fisher": "fisher_true_mc",
         "fisher_empirical_maca": "fisher_emp_maca",
     }
     value = aliases.get(value, value)
-    if value not in {"token", "maca", "fisher_emp", "fisher_true", "fisher_emp_maca"}:
+    if value not in {
+        "token",
+        "maca",
+        "fisher_emp",
+        "fisher_true",
+        "fisher_true_mc",
+        "fisher_emp_maca",
+    }:
         raise ValueError(
             "Unsupported gptq.hessian_aggregation: "
-            f"{raw!r}. Use token, maca, fisher_emp, fisher_true, or fisher_emp_maca."
+            f"{raw!r}. Use token, maca, fisher_emp, fisher_true, fisher_true_mc, "
+            "or fisher_emp_maca."
         )
     return value
 
@@ -100,6 +123,14 @@ def _is_empirical_fisher_hessian_aggregation(value: str) -> bool:
 
 def _is_true_fisher_hessian_aggregation(value: str) -> bool:
     return value == "fisher_true"
+
+
+def _is_true_mc_fisher_hessian_aggregation(value: str) -> bool:
+    return value == "fisher_true_mc"
+
+
+def _uses_module_fisher_weights(value: str) -> bool:
+    return _is_empirical_fisher_hessian_aggregation(value) or _is_true_mc_fisher_hessian_aggregation(value)
 
 
 class _StopForward(Exception):
@@ -368,6 +399,10 @@ def run_gptq_quantization(
     hessian_device = str(gptq_cfg.get("hessian_device", "module"))
     cache_device = str(gptq_cfg.get("cache_device", "cpu"))
     hessian_aggregation = _resolve_hessian_aggregation(gptq_cfg.get("hessian_aggregation", "token"))
+    fisher_weight_cfg = _resolve_fisher_weight_config(
+        gptq_cfg,
+        hessian_aggregation=hessian_aggregation,
+    )
     rtn_row_chunk_size = int(gptq_cfg.get("rtn_row_chunk_size", 128))
     sequential_groups = bool(gptq_cfg.get("sequential_groups", True))
     act_order = _resolve_act_order(gptq_cfg)
@@ -430,14 +465,16 @@ def run_gptq_quantization(
         _restore_model_use_cache(model, previous_use_cache)
 
     initial_capture_count = len(layer_samples)
-    empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None = None
+    module_fisher_weights: dict[str, list[_TokenWeightSample]] | None = None
+    fisher_weight_diagnostics: dict[str, Any] | None = None
     empirical_fisher_backward_count = 0
+    true_mc_fisher_backward_count = 0
     true_fisher_weights: list[_TokenWeightSample] | None = None
     true_fisher_forward_count = 0
     if _is_empirical_fisher_hessian_aggregation(hessian_aggregation):
         previous_use_cache = _set_model_use_cache(model, False)
         try:
-            empirical_fisher_weights = _collect_empirical_fisher_weights(
+            module_fisher_weights = _collect_empirical_fisher_weights(
                 model=model,
                 decoder_parent=decoder_parent,
                 layers=layers,
@@ -452,7 +489,37 @@ def run_gptq_quantization(
             )
         finally:
             _restore_model_use_cache(model, previous_use_cache)
+        module_fisher_weights, fisher_weight_diagnostics = _postprocess_module_fisher_weights(
+            module_fisher_weights,
+            config=fisher_weight_cfg,
+            kind="empirical_output_grad",
+        )
         empirical_fisher_backward_count = len(calibration_batches)
+    elif _is_true_mc_fisher_hessian_aggregation(hessian_aggregation):
+        previous_use_cache = _set_model_use_cache(model, False)
+        try:
+            module_fisher_weights = _collect_true_mc_fisher_weights(
+                model=model,
+                decoder_parent=decoder_parent,
+                layers=layers,
+                modules={
+                    name: linears_by_name[name]
+                    for name in sorted(layer_owned_names)
+                },
+                samples=layer_samples,
+                calibration_batches=calibration_batches,
+                device=device,
+                cache_device=cache_device,
+                fisher_cfg=fisher_weight_cfg,
+            )
+        finally:
+            _restore_model_use_cache(model, previous_use_cache)
+        module_fisher_weights, fisher_weight_diagnostics = _postprocess_module_fisher_weights(
+            module_fisher_weights,
+            config=fisher_weight_cfg,
+            kind="true_mc_output_grad",
+        )
+        true_mc_fisher_backward_count = len(calibration_batches) * fisher_weight_cfg.mc_samples
     elif _is_true_fisher_hessian_aggregation(hessian_aggregation):
         previous_use_cache = _set_model_use_cache(model, False)
         try:
@@ -501,7 +568,7 @@ def run_gptq_quantization(
                         calibration_batches=calibration_batches,
                         hessian_device=hessian_device,
                         hessian_aggregation=hessian_aggregation,
-                        empirical_fisher_weights=empirical_fisher_weights,
+                        module_fisher_weights=module_fisher_weights,
                         true_fisher_weights=true_fisher_weights,
                         progress_label=f"gptq calibration L{layer_index} {group_name}",
                     )
@@ -598,7 +665,17 @@ def run_gptq_quantization(
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
             "empirical_fisher_backward_passes": empirical_fisher_backward_count,
+            "true_mc_fisher_backward_passes": true_mc_fisher_backward_count,
             "true_fisher_forward_passes": true_fisher_forward_count,
+            "fisher_weight_config": {
+                "mc_samples": fisher_weight_cfg.mc_samples,
+                "seed": fisher_weight_cfg.seed,
+                "clip_quantile": fisher_weight_cfg.clip_quantile,
+                "mix_with_token": fisher_weight_cfg.mix_with_token,
+                "diagnostics": fisher_weight_cfg.diagnostics,
+                "pareto_diagnostics": fisher_weight_cfg.pareto_diagnostics,
+            },
+            "fisher_weight_diagnostics": fisher_weight_diagnostics,
             "propagation_layer_forwards": propagation_forward_count,
             "quantized_modules": len(records),
             "quantized_parameters": total_params,
@@ -832,6 +909,34 @@ def _resolve_qep_config(gptq_cfg: dict[str, Any]) -> _QEPConfig:
     if reference not in {"layer_fp"}:
         raise ValueError(f"Unsupported gptq.qep.reference: {reference!r}")
     return _QEPConfig(alpha=alpha, reference=reference)
+
+
+def _resolve_fisher_weight_config(
+    gptq_cfg: dict[str, Any],
+    *,
+    hessian_aggregation: str,
+) -> _FisherWeightConfig:
+    fisher_cfg = dict(gptq_cfg.get("fisher") or {})
+    default_clip = 0.999 if hessian_aggregation == "fisher_true_mc" else None
+    default_mix = 0.10 if hessian_aggregation == "fisher_true_mc" else 0.0
+    clip_raw = fisher_cfg.get("clip_quantile", fisher_cfg.get("clip_q", default_clip))
+    clip_quantile = None if clip_raw is None else float(clip_raw)
+    if clip_quantile is not None and not (0.0 < clip_quantile <= 1.0):
+        raise ValueError(f"gptq.fisher.clip_quantile must be in (0, 1], got {clip_quantile}.")
+    mix_with_token = float(fisher_cfg.get("mix_with_token", default_mix))
+    if not (0.0 <= mix_with_token <= 1.0):
+        raise ValueError(f"gptq.fisher.mix_with_token must be in [0, 1], got {mix_with_token}.")
+    mc_samples = int(fisher_cfg.get("mc_samples", 1))
+    if mc_samples <= 0:
+        raise ValueError(f"gptq.fisher.mc_samples must be positive, got {mc_samples}.")
+    return _FisherWeightConfig(
+        mc_samples=mc_samples,
+        seed=int(fisher_cfg.get("seed", 42)),
+        clip_quantile=clip_quantile,
+        mix_with_token=mix_with_token,
+        diagnostics=bool(fisher_cfg.get("diagnostics", True)),
+        pareto_diagnostics=bool(fisher_cfg.get("pareto_diagnostics", False)),
+    )
 
 
 def _resolve_k_quant_config(config: dict[str, Any], *, default_row_chunk_size: int) -> dict[str, Any]:
@@ -1137,7 +1242,7 @@ def _collect_layer_hessians(
     calibration_batches: list[dict[str, Any]],
     hessian_device: str,
     hessian_aggregation: str,
-    empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None,
+    module_fisher_weights: dict[str, list[_TokenWeightSample]] | None,
     true_fisher_weights: list[_TokenWeightSample] | None,
     progress_label: str,
 ) -> dict[str, _HessianStats]:
@@ -1145,7 +1250,7 @@ def _collect_layer_hessians(
     handles = []
     current_inputs: dict[str, torch.Tensor] = {}
     reference_inputs: dict[str, torch.Tensor] = {}
-    use_empirical_fisher = _is_empirical_fisher_hessian_aggregation(hessian_aggregation)
+    use_module_fisher = _uses_module_fisher_weights(hessian_aggregation)
     use_true_fisher = _is_true_fisher_hessian_aggregation(hessian_aggregation)
 
     def _make_capture_hook(store: dict[str, torch.Tensor], module_name: str):
@@ -1174,19 +1279,19 @@ def _collect_layer_hessians(
 
     try:
         iterator = log.progress(samples, progress_label, total=len(samples))
-        if use_empirical_fisher:
-            if empirical_fisher_weights is None:
-                raise RuntimeError("Empirical Fisher GPTQ requires precomputed token weights.")
+        if use_module_fisher:
+            if module_fisher_weights is None:
+                raise RuntimeError("Module Fisher GPTQ requires precomputed token weights.")
             if len(calibration_batches) != len(samples):
                 raise RuntimeError(
                     "Fisher GPTQ requires calibration batch/sample alignment: "
                     f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
                 )
             for name in modules:
-                weights = empirical_fisher_weights.get(name)
+                weights = module_fisher_weights.get(name)
                 if weights is None or len(weights) != len(samples):
                     raise RuntimeError(
-                        "Empirical Fisher GPTQ has missing token weights for "
+                        "Module Fisher GPTQ has missing token weights for "
                         f"{name}: {0 if weights is None else len(weights)} vs {len(samples)}."
                     )
             with torch.no_grad():
@@ -1217,7 +1322,7 @@ def _collect_layer_hessians(
                         target_flat = reference_inputs.get(name)
                         if reference_layer is not None and target_flat is None:
                             raise RuntimeError(f"QEP reference input was not captured for {name}.")
-                        weight_sample = empirical_fisher_weights[name][sample_index]
+                        weight_sample = module_fisher_weights[name][sample_index]
                         _accumulate_second_order_stats(
                             stats[name],
                             flat,
@@ -1406,6 +1511,117 @@ def _collect_empirical_fisher_weights(
     return weights_by_name
 
 
+def _collect_true_mc_fisher_weights(
+    *,
+    model: Any,
+    decoder_parent: torch.nn.Module,
+    layers: list[torch.nn.Module],
+    modules: dict[str, torch.nn.Linear],
+    samples: list[_LayerInputSample],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+    cache_device: str,
+    fisher_cfg: _FisherWeightConfig,
+) -> dict[str, list[_TokenWeightSample]]:
+    if len(calibration_batches) != len(samples):
+        raise RuntimeError(
+            "MC Fisher GPTQ requires calibration batch/sample alignment: "
+            f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
+        )
+    weights_by_name: dict[str, list[_TokenWeightSample]] = {name: [] for name in modules}
+    handles = []
+    output_by_name: dict[str, torch.Tensor] = {}
+    parameter_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
+
+    for param in model.parameters():
+        parameter_requires_grad.append((param, param.requires_grad))
+        param.requires_grad_(False)
+
+    def _make_output_hook(module_name: str):
+        def _hook(_module: torch.nn.Module, _inputs: tuple[Any, ...], output: Any) -> Any:
+            if isinstance(output, tuple):
+                if not output:
+                    return output
+                first = output[0]
+                if not isinstance(first, torch.Tensor) or not torch.is_floating_point(first):
+                    return output
+                tracked = first
+                if not tracked.requires_grad:
+                    tracked = first.detach().requires_grad_(True)
+                tracked.retain_grad()
+                output_by_name[module_name] = tracked
+                return (tracked, *output[1:])
+            if not isinstance(output, torch.Tensor) or not torch.is_floating_point(output):
+                return output
+            tracked = output
+            if not tracked.requires_grad:
+                tracked = output.detach().requires_grad_(True)
+            tracked.retain_grad()
+            output_by_name[module_name] = tracked
+            return tracked
+
+        return _hook
+
+    for name, module in modules.items():
+        handles.append(module.register_forward_hook(_make_output_hook(name)))
+
+    try:
+        with torch.enable_grad():
+            iterator = log.progress(
+                zip(samples, calibration_batches),
+                "gptq true MC fisher prepass",
+                total=len(calibration_batches),
+            )
+            for sample_index, (sample, batch) in enumerate(iterator):
+                labels = _labels_from_batch(batch, device=device)
+                token_weight_normalizer = _next_token_valid_count(labels)
+                accumulated: dict[str, torch.Tensor] = {}
+                for mc_index in range(fisher_cfg.mc_samples):
+                    output_by_name.clear()
+                    model.zero_grad(set_to_none=True)
+                    loss = _forward_decoder_tail_loss(
+                        model=model,
+                        decoder_parent=decoder_parent,
+                        layers=layers,
+                        start_layer_index=0,
+                        sample=sample,
+                        labels=labels,
+                        device=device,
+                        loss_reduction="sum",
+                        sample_labels_seed=_mc_sample_seed(fisher_cfg.seed, sample_index, mc_index),
+                    )
+                    loss.backward()
+                    del loss
+                    for name in modules:
+                        output = output_by_name.get(name)
+                        if output is None or output.grad is None:
+                            raise RuntimeError(f"MC Fisher did not collect output grad for {name}.")
+                        grad = output.grad.detach().reshape(-1, output.grad.shape[-1])
+                        token_weights = grad.square().sum(dim=1) / max(int(grad.shape[-1]), 1)
+                        if name in accumulated:
+                            accumulated[name].add_(token_weights)
+                        else:
+                            accumulated[name] = token_weights.clone()
+                    _cleanup_memory()
+
+                for name in modules:
+                    token_weights = accumulated[name] / float(fisher_cfg.mc_samples)
+                    weights_by_name[name].append(
+                        _TokenWeightSample(
+                            weights=_detach_cache_value(token_weights, cache_device=cache_device),
+                            normalizer=token_weight_normalizer,
+                        )
+                    )
+                del labels
+                _cleanup_memory()
+    finally:
+        for handle in handles:
+            handle.remove()
+        for param, requires_grad in parameter_requires_grad:
+            param.requires_grad_(requires_grad)
+    return weights_by_name
+
+
 def _collect_true_fisher_weights(
     *,
     model: Any,
@@ -1456,6 +1672,213 @@ def _collect_true_fisher_weights(
     return weights
 
 
+def _postprocess_module_fisher_weights(
+    weights_by_name: dict[str, list[_TokenWeightSample]],
+    *,
+    config: _FisherWeightConfig,
+    kind: str,
+) -> tuple[dict[str, list[_TokenWeightSample]], dict[str, Any] | None]:
+    if not weights_by_name:
+        return weights_by_name, None
+    processed: dict[str, list[_TokenWeightSample]] = {}
+    module_summaries: list[dict[str, Any]] = []
+    for name, samples in weights_by_name.items():
+        processed_samples, summary = _postprocess_token_weight_samples(samples, config=config)
+        processed[name] = processed_samples
+        module_summaries.append({"name": name, **summary})
+    if not config.diagnostics:
+        return processed, None
+
+    finite_neff = [
+        float(item["neff_ratio"])
+        for item in module_summaries
+        if item.get("neff_ratio") is not None
+    ]
+    finite_pareto = [
+        float(item["pareto_k"])
+        for item in module_summaries
+        if item.get("pareto_k") is not None
+    ]
+    worst_neff = sorted(
+        module_summaries,
+        key=lambda item: (
+            float(item["neff_ratio"]) if item.get("neff_ratio") is not None else float("inf"),
+            str(item["name"]),
+        ),
+    )[:20]
+    worst_top = sorted(
+        module_summaries,
+        key=lambda item: (
+            -float(item["top1_weight_share"] or 0.0),
+            str(item["name"]),
+        ),
+    )[:20]
+    return processed, {
+        "kind": kind,
+        "mc_samples": config.mc_samples,
+        "clip_quantile": config.clip_quantile,
+        "mix_with_token": config.mix_with_token,
+        "module_count": len(module_summaries),
+        "min_neff_ratio": min(finite_neff) if finite_neff else None,
+        "max_pareto_k": max(finite_pareto) if finite_pareto else None,
+        "max_top1_weight_share": max(
+            float(item["top1_weight_share"] or 0.0) for item in module_summaries
+        ),
+        "worst_neff_modules": worst_neff,
+        "highest_top1_share_modules": worst_top,
+    }
+
+
+def _postprocess_token_weight_samples(
+    samples: list[_TokenWeightSample],
+    *,
+    config: _FisherWeightConfig,
+) -> tuple[list[_TokenWeightSample], dict[str, Any]]:
+    if not samples:
+        return samples, _empty_weight_summary()
+    flat = torch.cat(
+        [sample.weights.detach().to(device="cpu", dtype=torch.float32).reshape(-1) for sample in samples]
+    )
+    positive = flat[flat > 0]
+    if positive.numel() == 0:
+        return samples, _empty_weight_summary(total_n=int(flat.numel()))
+
+    clip_threshold: float | None = None
+    if config.clip_quantile is not None:
+        if config.clip_quantile >= 1.0:
+            clip_threshold = float(positive.max().item())
+        else:
+            clip_threshold = float(torch.quantile(positive, float(config.clip_quantile)).item())
+        flat = flat.clamp_max(clip_threshold)
+
+    rescale = config.clip_quantile is not None or config.mix_with_token > 0.0
+    if rescale:
+        rescale_positive = flat[flat > 0]
+        mean = float(rescale_positive.mean().item()) if rescale_positive.numel() else 0.0
+        if mean > 0.0:
+            valid = flat > 0
+            flat = flat / mean
+            if config.mix_with_token > 0.0:
+                baseline = valid.to(dtype=torch.float32)
+                flat = (1.0 - config.mix_with_token) * flat + config.mix_with_token * baseline
+                flat = torch.where(valid, flat, torch.zeros_like(flat))
+
+    processed: list[_TokenWeightSample] = []
+    offset = 0
+    for sample in samples:
+        count = int(sample.weights.numel())
+        reshaped = flat[offset : offset + count].reshape(sample.weights.shape)
+        processed.append(
+            _TokenWeightSample(
+                weights=reshaped.to(device=sample.weights.device, dtype=sample.weights.dtype),
+                normalizer=sample.normalizer,
+            )
+        )
+        offset += count
+
+    summary = _summarize_weight_tensor(
+        flat,
+        clip_threshold=clip_threshold,
+        config=config,
+    )
+    return processed, summary
+
+
+def _summarize_weight_tensor(
+    weights: torch.Tensor,
+    *,
+    clip_threshold: float | None,
+    config: _FisherWeightConfig,
+) -> dict[str, Any]:
+    weights = weights.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    positive = weights[weights > 0]
+    if positive.numel() == 0:
+        return _empty_weight_summary(total_n=int(weights.numel()))
+    n = int(positive.numel())
+    sum_w = float(positive.sum().item())
+    sum_w2 = float(positive.square().sum().item())
+    neff = (sum_w * sum_w / sum_w2) if sum_w2 > 0.0 else 0.0
+    sorted_weights = torch.sort(positive, descending=True).values
+    top1 = float(sorted_weights[0].item() / sum_w) if sum_w > 0.0 else 0.0
+    top20_count = min(20, n)
+    top20 = float(sorted_weights[:top20_count].sum().item() / sum_w) if sum_w > 0.0 else 0.0
+    quantiles = torch.quantile(
+        positive,
+        torch.tensor([0.5, 0.9, 0.99], dtype=torch.float32),
+    )
+    pareto = _psis_diagnostic(positive) if config.pareto_diagnostics else {}
+    return {
+        "total_n": int(weights.numel()),
+        "positive_n": n,
+        "mean": float(positive.mean().item()),
+        "p50": float(quantiles[0].item()),
+        "p90": float(quantiles[1].item()),
+        "p99": float(quantiles[2].item()),
+        "max": float(positive.max().item()),
+        "neff": neff,
+        "neff_ratio": neff / max(float(n), 1.0),
+        "top1_weight_share": top1,
+        "top20_weight_share": top20,
+        "clip_threshold": clip_threshold,
+        "pareto_k": pareto.get("pareto_k"),
+        "pareto_method": pareto.get("pareto_method"),
+        "tail_m": pareto.get("tail_m"),
+    }
+
+
+def _empty_weight_summary(total_n: int = 0) -> dict[str, Any]:
+    return {
+        "total_n": total_n,
+        "positive_n": 0,
+        "mean": None,
+        "p50": None,
+        "p90": None,
+        "p99": None,
+        "max": None,
+        "neff": 0.0,
+        "neff_ratio": None,
+        "top1_weight_share": None,
+        "top20_weight_share": None,
+        "clip_threshold": None,
+        "pareto_k": None,
+        "pareto_method": None,
+        "tail_m": None,
+    }
+
+
+def _psis_diagnostic(positive_weights: torch.Tensor) -> dict[str, Any]:
+    n = int(positive_weights.numel())
+    tail_m = min(max(5, int(0.2 * n)), max(5, int(3 * math.sqrt(max(n, 1)))))
+    if n < 10 or tail_m >= n:
+        return {"tail_m": tail_m, "pareto_k": None, "pareto_method": "insufficient_tail"}
+    log_weights = positive_weights.log().detach().cpu().double().numpy()
+    try:
+        import arviz as az  # type: ignore
+
+        _smoothed, khat = az.psislw(log_weights)
+        khat_value = khat.item() if hasattr(khat, "item") else float(khat)
+        return {"tail_m": tail_m, "pareto_k": float(khat_value), "pareto_method": "arviz.psislw"}
+    except Exception:
+        pass
+
+    sorted_weights = torch.sort(positive_weights.detach().cpu().float()).values
+    threshold = sorted_weights[-tail_m - 1]
+    excess = (sorted_weights[-tail_m:] - threshold).numpy()
+    if float(excess.max()) <= 0.0:
+        return {"tail_m": tail_m, "pareto_k": None, "pareto_method": "flat_tail"}
+    try:
+        from scipy.stats import genpareto  # type: ignore
+
+        shape, _loc, _scale = genpareto.fit(excess, floc=0)
+        return {"tail_m": tail_m, "pareto_k": float(shape), "pareto_method": "scipy.genpareto"}
+    except Exception:
+        return {"tail_m": tail_m, "pareto_k": None, "pareto_method": "unavailable"}
+
+
+def _mc_sample_seed(base_seed: int, sample_index: int, mc_index: int) -> int:
+    return int(base_seed) + 1_000_003 * int(sample_index) + 9_176 * int(mc_index)
+
+
 def _flatten_module_input(inputs: tuple[Any, ...]) -> torch.Tensor | None:
     if not inputs:
         return None
@@ -1500,7 +1923,7 @@ def _accumulate_second_order_stats(
     elif hessian_aggregation == "maca":
         sample_weight = 1.0 / max(row_count, 1)
         normalizer_increment = 1.0
-    elif hessian_aggregation in {"fisher_emp", "fisher_true"}:
+    elif hessian_aggregation in {"fisher_emp", "fisher_true", "fisher_true_mc"}:
         sample_weight = 1.0
         normalizer_increment = float(
             row_count if token_weight_normalizer is None else token_weight_normalizer
@@ -1902,6 +2325,7 @@ def _forward_decoder_tail_loss(
     device: str,
     loss_reduction: str = "mean",
     true_scalar_sink: dict[str, torch.Tensor] | None = None,
+    sample_labels_seed: int | None = None,
 ) -> torch.Tensor:
     import torch.nn.functional as F
 
@@ -1937,7 +2361,14 @@ def _forward_decoder_tail_loss(
     lm_head = _resolve_lm_head(model=model)
     logits = lm_head(hidden_states).float()
     shift_logits = logits[..., :-1, :].contiguous()
-    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    if sample_labels_seed is None:
+        shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    else:
+        shift_labels = _sample_shift_labels(
+            labels=labels,
+            shift_logits=shift_logits,
+            seed=sample_labels_seed,
+        )
     if true_scalar_sink is not None:
         with torch.no_grad():
             true_scalar_sink["value"] = _true_scalar_token_weights(labels, shift_logits)
@@ -1947,6 +2378,25 @@ def _forward_decoder_tail_loss(
         ignore_index=-100,
         reduction=loss_reduction,
     )
+
+
+def _sample_shift_labels(
+    *,
+    labels: torch.Tensor,
+    shift_logits: torch.Tensor,
+    seed: int,
+) -> torch.Tensor:
+    valid = labels[..., 1:].contiguous().to(shift_logits.device) != -100
+    flat_logits = shift_logits.detach().reshape(-1, int(shift_logits.shape[-1]))
+    generator = torch.Generator(device=flat_logits.device)
+    generator.manual_seed(int(seed))
+    sampled = torch.multinomial(
+        torch.softmax(flat_logits, dim=-1),
+        num_samples=1,
+        replacement=True,
+        generator=generator,
+    ).reshape(valid.shape)
+    return sampled.masked_fill(~valid, -100)
 
 
 def _cache_gradient_layer_kwargs(*, original: dict[str, Any], updated: dict[str, Any]) -> dict[str, Any]:

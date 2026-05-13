@@ -94,14 +94,17 @@ def main() -> None:
             "fisher",
             "fisher_emp",
             "fisher_true",
+            "fisher_true_mc",
             "fisher_emp_maca",
+            "predictive_variance_scalar",
         ],
         default="maca",
         help=(
             "GPTQ Hessian aggregation. token is legacy X^T X / total_tokens; "
             "maca/sample_mean/length_normalized is mean_i(X_i^T X_i / L_i); "
             "fisher_emp uses output-gradient norm weights; fisher_true uses "
-            "1 - sum(p^2); fisher_emp_maca is empirical Fisher times MaCa length weighting."
+            "1 - sum(p^2); fisher_true_mc samples from the predictive distribution; "
+            "fisher_emp_maca is empirical Fisher times MaCa length weighting."
         ),
     )
     parser.add_argument("--manifest", type=Path)

@@ -82,6 +82,16 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "description": "A4 calibration prior filled after selected Gemma4 short multi-turn trace windows.",
         "view_file": "M1_a4_plus_gpt55_gemma4_multiturn_5120.jsonl",
     },
+    "M1_a4_plus_gpt55_gemma4_multiturn_multiscale_budget112640": {
+        "slug": "m1_a4_plus_gpt55_gemma4_multiturn_ms112640",
+        "description": (
+            "A4 calibration prior plus selected Gemma4 short multi-turn traces, "
+            "packed as 512/1024/2048/5120 multiscale views with a 112640-token budget."
+        ),
+        "view_file": "M1_a4_plus_gpt55_gemma4_multiturn_multiscale_budget112640.jsonl",
+        "n_samples": None,
+        "view_policy": "multiscale_budget112640",
+    },
 }
 
 
@@ -137,14 +147,21 @@ def main() -> None:
             "fisher",
             "fisher_emp",
             "fisher_true",
+            "fisher_true_mc",
             "fisher_emp_maca",
+            "predictive_variance_scalar",
         ],
         default=None,
         help=(
             "Optional GPTQ Hessian aggregation override: token/uniform, maca, "
-            "fisher_emp, fisher_true, or fisher_emp_maca."
+            "fisher_emp, fisher_true, fisher_true_mc, or fisher_emp_maca."
         ),
     )
+    parser.add_argument("--fisher-clip-quantile", type=float)
+    parser.add_argument("--fisher-mix-with-token", type=float)
+    parser.add_argument("--fisher-mc-samples", type=int)
+    parser.add_argument("--fisher-seed", type=int)
+    parser.add_argument("--fisher-pareto-diagnostics", action="store_true")
     parser.add_argument(
         "--manifest",
         type=Path,
@@ -173,9 +190,15 @@ def main() -> None:
             run_prefix=args.run_prefix,
             quant_key_prefix=args.quant_key_prefix,
             hessian_aggregation=args.hessian_aggregation,
+            fisher_clip_quantile=args.fisher_clip_quantile,
+            fisher_mix_with_token=args.fisher_mix_with_token,
+            fisher_mc_samples=args.fisher_mc_samples,
+            fisher_seed=args.fisher_seed,
+            fisher_pareto_diagnostics=args.fisher_pareto_diagnostics,
         )
         path = output_dir / f"{cfg['run']['name']}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        metadata = cfg.get("metadata") or {}
         manifest.append(
             {
                 "variant": variant_id,
@@ -184,6 +207,9 @@ def main() -> None:
                 "config_path": str(path),
                 "run_name": cfg["run"]["name"],
                 "hessian_aggregation": args.hessian_aggregation,
+                "hessian_slug": metadata.get("gptq_hessian_slug"),
+                "calibration_view_policy": metadata.get("calibration_view_policy"),
+                "fisher": cfg["quantize"][next(iter(cfg["quantize"]))].get("gptq", {}).get("fisher"),
                 "data": cfg["quantize"][next(iter(cfg["quantize"]))]["data"],
             }
         )
@@ -206,7 +232,9 @@ def _select_variants(requested: list[str]) -> list[str]:
     for variant_id, variant in VARIANTS.items():
         aliases[variant_id.lower()] = variant_id
         aliases[variant["slug"].lower()] = variant_id
-        aliases[variant_id.split("_", 1)[0].lower()] = variant_id
+        aliases.setdefault(variant_id.split("_", 1)[0].lower(), variant_id)
+    aliases["m1_ms"] = "M1_a4_plus_gpt55_gemma4_multiturn_multiscale_budget112640"
+    aliases["m1_multiscale"] = "M1_a4_plus_gpt55_gemma4_multiturn_multiscale_budget112640"
 
     selected: list[str] = []
     for raw_name in requested:
@@ -237,12 +265,23 @@ def _build_config(
     run_prefix: str,
     quant_key_prefix: str,
     hessian_aggregation: str | None,
+    fisher_clip_quantile: float | None,
+    fisher_mix_with_token: float | None,
+    fisher_mc_samples: int | None,
+    fisher_seed: int | None,
+    fisher_pareto_diagnostics: bool,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = variant["slug"]
     eval_key = f"dist_proxy_{eval_profile}"
-    run_name = f"{run_prefix}_calib_{slug}_dist_proxy_{eval_profile}"
-    quant_key = f"{quant_key_prefix}_calib_{slug}"
+    hessian_slug = _hessian_slug(
+        hessian_aggregation,
+        fisher_clip_quantile=fisher_clip_quantile,
+        fisher_mix_with_token=fisher_mix_with_token,
+    )
+    suffix = "" if hessian_slug is None else f"_{hessian_slug}"
+    run_name = f"{run_prefix}_calib_{slug}{suffix}_dist_proxy_{eval_profile}"
+    quant_key = f"{quant_key_prefix}_calib_{slug}{suffix}"
 
     cfg["run"]["name"] = run_name
     cfg["pipeline"][1]["name"] = quant_key
@@ -254,6 +293,16 @@ def _build_config(
     if hessian_aggregation is not None:
         gptq_cfg = dict(quant_cfg.get("gptq") or {})
         gptq_cfg["hessian_aggregation"] = hessian_aggregation
+        fisher_cfg = _fisher_config(
+            hessian_aggregation,
+            clip_quantile=fisher_clip_quantile,
+            mix_with_token=fisher_mix_with_token,
+            mc_samples=fisher_mc_samples,
+            seed=fisher_seed,
+            pareto_diagnostics=fisher_pareto_diagnostics,
+        )
+        if fisher_cfg:
+            gptq_cfg["fisher"] = fisher_cfg
         quant_cfg["gptq"] = gptq_cfg
     quant_cfg["data"] = _data_config(
         variant=variant,
@@ -271,8 +320,10 @@ def _build_config(
     metadata = dict(cfg.get("metadata") or {})
     metadata["calibration_view_variant"] = variant_id
     metadata["calibration_view_description"] = variant["description"]
+    metadata["calibration_view_policy"] = variant.get("view_policy", "fixed5120")
     if hessian_aggregation is not None:
         metadata["gptq_hessian_aggregation"] = hessian_aggregation
+        metadata["gptq_hessian_slug"] = hessian_slug
     cfg["metadata"] = metadata
     return cfg
 
@@ -299,6 +350,69 @@ def _data_config(
         "sample_mode": "row_views",
         "format": "plain",
     }
+
+
+def _hessian_slug(
+    hessian_aggregation: str | None,
+    *,
+    fisher_clip_quantile: float | None,
+    fisher_mix_with_token: float | None,
+) -> str | None:
+    if hessian_aggregation is None:
+        return None
+    value = hessian_aggregation.lower().replace("-", "_")
+    aliases = {
+        "uniform": "token",
+        "sample_mean": "maca",
+        "length_normalized": "maca",
+        "predictive_variance_scalar": "predvar_scalar",
+        "fisher_true": "predvar_scalar",
+        "fisher_true_mc": "true_mc",
+        "fisher_emp": "emp",
+        "fisher_emp_maca": "emp_maca",
+    }
+    slug = aliases.get(value, value)
+    if value in {"fisher_true_mc", "fisher_emp", "fisher_emp_maca"}:
+        if fisher_clip_quantile is not None:
+            slug += f"_clip{_compact_number(fisher_clip_quantile)}"
+        if fisher_mix_with_token is not None:
+            slug += f"_mix{_compact_number(fisher_mix_with_token)}"
+    return slug
+
+
+def _fisher_config(
+    hessian_aggregation: str | None,
+    *,
+    clip_quantile: float | None,
+    mix_with_token: float | None,
+    mc_samples: int | None,
+    seed: int | None,
+    pareto_diagnostics: bool,
+) -> dict[str, Any]:
+    if hessian_aggregation is None:
+        return {}
+    value = hessian_aggregation.lower().replace("-", "_")
+    if value not in {"fisher_emp", "fisher_true_mc", "fisher_emp_maca"}:
+        return {}
+    cfg: dict[str, Any] = {"diagnostics": True}
+    if clip_quantile is not None:
+        cfg["clip_quantile"] = clip_quantile
+    if mix_with_token is not None:
+        cfg["mix_with_token"] = mix_with_token
+    if mc_samples is not None:
+        cfg["mc_samples"] = mc_samples
+    if seed is not None:
+        cfg["seed"] = seed
+    if pareto_diagnostics:
+        cfg["pareto_diagnostics"] = True
+    return cfg
+
+
+def _compact_number(value: float) -> str:
+    text = f"{value:g}"
+    if "." not in text:
+        return text
+    return text.replace(".", "p")
 
 
 if __name__ == "__main__":
