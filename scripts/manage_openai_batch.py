@@ -26,11 +26,21 @@ def main() -> int:
     )
     parser.add_argument(
         "command",
-        choices=["submit", "status", "download"],
-        help="submit uploads a JSONL and creates a Batch; status retrieves a Batch; download fetches output/error files.",
+        choices=["submit", "status", "download", "run-one"],
+        help=(
+            "submit uploads a JSONL and creates a Batch; status retrieves a Batch; "
+            "download fetches output/error files; run-one executes one JSONL request "
+            "synchronously for canary inspection."
+        ),
     )
     parser.add_argument("--input-jsonl", type=Path, help="Batch input JSONL file for submit.")
     parser.add_argument("--batch-id", help="Batch id for status/download.")
+    parser.add_argument(
+        "--line-index",
+        type=int,
+        default=0,
+        help="Zero-based JSONL request index for run-one. Default: 0.",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
     parser.add_argument("--api-base", default=DEFAULT_API_BASE)
@@ -67,11 +77,22 @@ def main() -> int:
             api_base=args.api_base,
             dry_run=args.dry_run,
         )
-    else:
+    elif args.command == "download":
         if not args.batch_id:
             raise ValueError("download requires --batch-id.")
         result = download_outputs(
             batch_id=args.batch_id,
+            output_dir=args.output_dir,
+            env_file=args.env_file,
+            api_base=args.api_base,
+            dry_run=args.dry_run,
+        )
+    else:
+        if args.input_jsonl is None:
+            raise ValueError("run-one requires --input-jsonl.")
+        result = run_one_request(
+            input_jsonl=args.input_jsonl,
+            line_index=args.line_index,
             output_dir=args.output_dir,
             env_file=args.env_file,
             api_base=args.api_base,
@@ -195,6 +216,71 @@ def download_outputs(
         downloaded[key] = str(path)
     payload["downloaded"] = downloaded
     write_json(output_dir / f"{batch_id}_download_result.json", payload)
+    return payload
+
+
+def run_one_request(
+    *,
+    input_jsonl: Path,
+    line_index: int,
+    output_dir: Path,
+    env_file: Path,
+    api_base: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    request_row = read_jsonl_request(input_jsonl, line_index=line_index)
+    custom_id = str(request_row.get("custom_id") or f"line_{line_index:06d}")
+    payload = {
+        "command": "run-one",
+        "dry_run": dry_run,
+        "generated_at": utc_now(),
+        "input_jsonl": str(input_jsonl),
+        "input_jsonl_sha256": sha256_file(input_jsonl),
+        "line_index": line_index,
+        "custom_id": custom_id,
+        "api_base": api_base,
+        "env_file": str(env_file),
+    }
+    if dry_run:
+        payload["next_step"] = "Rerun with --no-dry-run to execute this request synchronously."
+        write_json(output_dir / f"{custom_id}_sync_plan.json", payload)
+        return payload
+
+    method = request_row.get("method")
+    url = request_row.get("url")
+    body = request_row.get("body")
+    if method != "POST":
+        raise ValueError(f"run-one only supports POST rows, got {method!r}.")
+    if not isinstance(url, str) or not url.startswith("/"):
+        raise ValueError(f"run-one expected a relative API url, got {url!r}.")
+    if not isinstance(body, dict):
+        raise ValueError("run-one expected request row body to be a JSON object.")
+
+    client = OpenAIBatchClient(api_base=api_base, api_key=resolve_api_key(env_file))
+    response_body = client.request_json(
+        "POST",
+        url,
+        body=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    output_jsonl = output_dir / f"{custom_id}_sync_output.jsonl"
+    wrapped_row = {
+        "custom_id": custom_id,
+        "response": {
+            "status_code": 200,
+            "body": response_body,
+        },
+    }
+    output_jsonl.write_text(json.dumps(wrapped_row, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload.update(
+        {
+            "model": response_body.get("model"),
+            "usage": response_body.get("usage"),
+            "output_jsonl": str(output_jsonl),
+        }
+    )
+    write_json(output_dir / f"{custom_id}_sync_result.json", payload)
     return payload
 
 
@@ -370,6 +456,28 @@ def count_jsonl_lines(path: Path) -> int:
     if line_count == 0:
         raise ValueError(f"{path} contains no JSONL requests.")
     return line_count
+
+
+def read_jsonl_request(path: Path, *, line_index: int) -> dict[str, Any]:
+    if line_index < 0:
+        raise ValueError("--line-index must be non-negative.")
+    if not path.exists():
+        raise FileNotFoundError(path)
+    current_index = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            if not raw_line.strip():
+                continue
+            parsed = json.loads(raw_line)
+            if current_index == line_index:
+                if not isinstance(parsed, dict):
+                    raise TypeError(
+                        f"Expected JSON object on non-empty line {line_index}, "
+                        f"got {type(parsed).__name__}."
+                    )
+                return parsed
+            current_index += 1
+    raise IndexError(f"{path} has only {current_index} non-empty JSONL rows.")
 
 
 def sha256_file(path: Path) -> str:

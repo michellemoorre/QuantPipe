@@ -9,7 +9,9 @@ from scripts.build_gemma4_trace_prompt_batch import build_batch_requests, build_
 from scripts.manage_openai_batch import (
     count_jsonl_lines,
     encode_multipart_form,
+    read_jsonl_request,
     read_dotenv,
+    run_one_request,
     submit_batch,
 )
 from scripts.parse_gemma4_trace_prompt_batch import parse_batch_output, read_expected_trace_cards
@@ -301,6 +303,33 @@ def test_openai_batch_submit_dry_run_writes_plan_without_api_key(tmp_path: Path)
     assert result["request_count"] == 1
     assert "input_jsonl_sha256" in result
     assert (output_dir / "openai_batch_submit_plan.json").exists()
+
+
+def test_openai_batch_run_one_dry_run_selects_jsonl_request(tmp_path: Path) -> None:
+    input_jsonl = tmp_path / "requests.jsonl"
+    rows = [
+        {"custom_id": "a", "method": "POST", "url": "/v1/responses", "body": {"model": "x"}},
+        {"custom_id": "b", "method": "POST", "url": "/v1/responses", "body": {"model": "y"}},
+    ]
+    input_jsonl.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+
+    assert read_jsonl_request(input_jsonl, line_index=1)["custom_id"] == "b"
+    result = run_one_request(
+        input_jsonl=input_jsonl,
+        line_index=1,
+        output_dir=output_dir,
+        env_file=tmp_path / "missing.env",
+        api_base="https://api.openai.com/v1",
+        dry_run=True,
+    )
+
+    assert result["dry_run"] is True
+    assert result["custom_id"] == "b"
+    assert (output_dir / "b_sync_plan.json").exists()
 
 
 def test_openai_batch_jsonl_validation_and_multipart_encoding(tmp_path: Path) -> None:
