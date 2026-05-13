@@ -60,6 +60,7 @@ class _FisherWeightConfig:
     mix_with_token: float = 0.0
     diagnostics: bool = True
     pareto_diagnostics: bool = False
+    store_module_summaries: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,6 +394,7 @@ def run_gptq_quantization(
     }
 
     gptq_cfg = config.get("gptq") or {}
+    diagnostics_only = bool(gptq_cfg.get("diagnostics_only", False))
     blocksize = int(gptq_cfg.get("blocksize", 128))
     percdamp = float(gptq_cfg.get("percdamp", 0.01))
     mse = bool(gptq_cfg.get("mse", False))
@@ -425,31 +427,32 @@ def run_gptq_quantization(
         for name in selected_by_name
         if name not in layer_owned_names
     ]
-    for name in log.progress(extra_names, "gptq rtn fallback weights"):
-        module = selected_by_name[name]
-        weight = getattr(module, "weight", None)
-        if isinstance(weight, torch.nn.Parameter):
-            weight = weight.data
-        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
-            skipped.append({"name": name, "reason": "missing_2d_weight"})
-            continue
-        quant_info = _rtn_quantize_weight_inplace(
-            weight=weight,
-            module_config=config_by_name[name],
-            mse=mse,
-            row_chunk_size=rtn_row_chunk_size,
-            rtn_backend=fallback_rtn_backend,
-            k_cfg=k_cfg,
-        )
-        total_params += int(weight.numel())
-        records.append(
-            {
-                "name": name,
-                "shape": list(weight.shape),
-                "method": "rtn_fallback",
-                **quant_info,
-            }
-        )
+    if not diagnostics_only:
+        for name in log.progress(extra_names, "gptq rtn fallback weights"):
+            module = selected_by_name[name]
+            weight = getattr(module, "weight", None)
+            if isinstance(weight, torch.nn.Parameter):
+                weight = weight.data
+            if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                skipped.append({"name": name, "reason": "missing_2d_weight"})
+                continue
+            quant_info = _rtn_quantize_weight_inplace(
+                weight=weight,
+                module_config=config_by_name[name],
+                mse=mse,
+                row_chunk_size=rtn_row_chunk_size,
+                rtn_backend=fallback_rtn_backend,
+                k_cfg=k_cfg,
+            )
+            total_params += int(weight.numel())
+            records.append(
+                {
+                    "name": name,
+                    "shape": list(weight.shape),
+                    "method": "rtn_fallback",
+                    **quant_info,
+                }
+            )
 
     previous_use_cache = _set_model_use_cache(model, False)
     try:
@@ -535,6 +538,73 @@ def run_gptq_quantization(
         finally:
             _restore_model_use_cache(model, previous_use_cache)
         true_fisher_forward_count = len(calibration_batches)
+
+    if diagnostics_only:
+        meta: dict[str, Any] = {
+            "backend": "torch",
+            "method": "gptq",
+            "quantization_mode": "diagnostics_only",
+            "weights_only": True,
+            "weights": {
+                "type": weights_cfg["type"],
+                "n_bit": int(weights_cfg["n_bit"]),
+                "symmetric": bool(weights_cfg["symmetric"]),
+                "granularity": weights_cfg["granularity"],
+            },
+            "activations": None,
+            "except_layers": except_layers,
+            "calibration_iterations": len(calibration_batches),
+            "model_preflight": preflight_meta,
+            "gptq": {
+                "diagnostics_only": True,
+                "blocksize": blocksize,
+                "percdamp": percdamp,
+                "mse": mse,
+                "hessian_device": hessian_device,
+                "hessian_aggregation": hessian_aggregation,
+                "cache_device": cache_device,
+                "rtn_row_chunk_size": rtn_row_chunk_size,
+                "rtn_backend": rtn_backend,
+                "fallback_rtn_backend": fallback_rtn_backend,
+                "sequential_groups": sequential_groups,
+                "act_order": act_order,
+                "qep": {
+                    "enabled": qep_cfg.enabled,
+                    "alpha": qep_cfg.alpha,
+                    "reference": qep_cfg.reference,
+                    "reference_layer_forwards": 0,
+                },
+                "calibration_mode": "decoder_layer_cache",
+                "initial_decoder_input_captures": initial_capture_count,
+                "hessian_layer_forwards": 0,
+                "empirical_fisher_backward_passes": empirical_fisher_backward_count,
+                "true_mc_fisher_backward_passes": true_mc_fisher_backward_count,
+                "true_fisher_forward_passes": true_fisher_forward_count,
+                "fisher_weight_config": {
+                    "mc_samples": fisher_weight_cfg.mc_samples,
+                    "seed": fisher_weight_cfg.seed,
+                    "clip_quantile": fisher_weight_cfg.clip_quantile,
+                    "mix_with_token": fisher_weight_cfg.mix_with_token,
+                    "diagnostics": fisher_weight_cfg.diagnostics,
+                    "pareto_diagnostics": fisher_weight_cfg.pareto_diagnostics,
+                    "store_module_summaries": fisher_weight_cfg.store_module_summaries,
+                },
+                "fisher_weight_diagnostics": fisher_weight_diagnostics,
+                "propagation_layer_forwards": 0,
+                "quantized_modules": 0,
+                "quantized_parameters": 0,
+                "skipped_modules": skipped[:50],
+                "skipped_count": len(skipped),
+                "modules": [],
+            },
+        }
+        if schedule_meta is not None:
+            meta["weight_schedule"] = schedule_meta
+        if selection_guard["protected_module_patterns"]:
+            meta["selection_guard"] = selection_guard
+        if rtn_backend == "llama_k" or fallback_rtn_backend == "llama_k":
+            meta["gptq"]["llama_k_rtn"] = _llama_k_rtn_meta(k_cfg)
+        return model, meta
 
     hessian_forward_count = 0
     qep_reference_forward_count = 0
@@ -674,6 +744,7 @@ def run_gptq_quantization(
                 "mix_with_token": fisher_weight_cfg.mix_with_token,
                 "diagnostics": fisher_weight_cfg.diagnostics,
                 "pareto_diagnostics": fisher_weight_cfg.pareto_diagnostics,
+                "store_module_summaries": fisher_weight_cfg.store_module_summaries,
             },
             "fisher_weight_diagnostics": fisher_weight_diagnostics,
             "propagation_layer_forwards": propagation_forward_count,
@@ -936,6 +1007,7 @@ def _resolve_fisher_weight_config(
         mix_with_token=mix_with_token,
         diagnostics=bool(fisher_cfg.get("diagnostics", True)),
         pareto_diagnostics=bool(fisher_cfg.get("pareto_diagnostics", False)),
+        store_module_summaries=bool(fisher_cfg.get("store_module_summaries", False)),
     )
 
 
@@ -1726,6 +1798,7 @@ def _postprocess_module_fisher_weights(
         ),
         "worst_neff_modules": worst_neff,
         "highest_top1_share_modules": worst_top,
+        "module_summaries": module_summaries if config.store_module_summaries else None,
     }
 
 
