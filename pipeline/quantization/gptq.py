@@ -46,6 +46,12 @@ class _HessianStats:
 
 
 @dataclass(frozen=True)
+class _TokenWeightSample:
+    weights: torch.Tensor
+    normalizer: float
+
+
+@dataclass(frozen=True)
 class _QEPConfig:
     alpha: float = 0.0
     reference: str = "layer_fp"
@@ -424,6 +430,25 @@ def run_gptq_quantization(
         _restore_model_use_cache(model, previous_use_cache)
 
     initial_capture_count = len(layer_samples)
+    empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None = None
+    empirical_fisher_backward_count = 0
+    if _is_empirical_fisher_hessian_aggregation(hessian_aggregation):
+        previous_use_cache = _set_model_use_cache(model, False)
+        try:
+            empirical_fisher_weights = _collect_empirical_fisher_weights(
+                model=model,
+                modules={
+                    name: linears_by_name[name]
+                    for name in sorted(layer_owned_names)
+                },
+                calibration_batches=calibration_batches,
+                device=device,
+                cache_device=cache_device,
+            )
+        finally:
+            _restore_model_use_cache(model, previous_use_cache)
+        empirical_fisher_backward_count = len(calibration_batches)
+
     hessian_forward_count = 0
     qep_reference_forward_count = 0
     propagation_forward_count = 0
@@ -456,6 +481,7 @@ def run_gptq_quantization(
                         calibration_batches=calibration_batches,
                         hessian_device=hessian_device,
                         hessian_aggregation=hessian_aggregation,
+                        empirical_fisher_weights=empirical_fisher_weights,
                         progress_label=f"gptq calibration L{layer_index} {group_name}",
                     )
                     hessian_forward_count += len(layer_samples)
@@ -550,6 +576,7 @@ def run_gptq_quantization(
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
+            "empirical_fisher_backward_passes": empirical_fisher_backward_count,
             "propagation_layer_forwards": propagation_forward_count,
             "quantized_modules": len(records),
             "quantized_parameters": total_params,
@@ -1088,19 +1115,15 @@ def _collect_layer_hessians(
     calibration_batches: list[dict[str, Any]],
     hessian_device: str,
     hessian_aggregation: str,
+    empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None,
     progress_label: str,
 ) -> dict[str, _HessianStats]:
     stats = {name: _HessianStats() for name in modules}
     handles = []
     current_inputs: dict[str, torch.Tensor] = {}
     reference_inputs: dict[str, torch.Tensor] = {}
-    output_grads: dict[str, torch.Tensor] = {}
     use_empirical_fisher = _is_empirical_fisher_hessian_aggregation(hessian_aggregation)
     use_true_fisher = _is_true_fisher_hessian_aggregation(hessian_aggregation)
-    parameter_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
-    if use_empirical_fisher:
-        parameter_requires_grad = [(param, bool(param.requires_grad)) for param in model.parameters()]
-        model.requires_grad_(False)
 
     def _make_capture_hook(store: dict[str, torch.Tensor], module_name: str):
         def _hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
@@ -1110,24 +1133,8 @@ def _collect_layer_hessians(
 
         return _hook
 
-    def _make_output_grad_hook(module_name: str):
-        def _hook(_module: torch.nn.Module, _inputs: tuple[Any, ...], output: Any) -> Any:
-            if not isinstance(output, torch.Tensor):
-                return output
-            tracked = output.detach().requires_grad_(True)
-
-            def _collect_grad(grad: torch.Tensor) -> None:
-                output_grads[module_name] = grad.detach().reshape(-1, grad.shape[-1])
-
-            tracked.register_hook(_collect_grad)
-            return tracked
-
-        return _hook
-
     for name, module in modules.items():
         handles.append(module.register_forward_pre_hook(_make_capture_hook(current_inputs, name)))
-        if use_empirical_fisher:
-            handles.append(module.register_forward_hook(_make_output_grad_hook(name)))
     if reference_layer is not None:
         for name in modules:
             suffix = name.removeprefix(layer_prefix + ".")
@@ -1145,56 +1152,55 @@ def _collect_layer_hessians(
     try:
         iterator = log.progress(samples, progress_label, total=len(samples))
         if use_empirical_fisher:
+            if empirical_fisher_weights is None:
+                raise RuntimeError("Empirical Fisher GPTQ requires precomputed token weights.")
             if len(calibration_batches) != len(samples):
                 raise RuntimeError(
                     "Fisher GPTQ requires calibration batch/sample alignment: "
                     f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
                 )
-            with torch.enable_grad():
-                for sample, batch in zip(iterator, calibration_batches):
+            for name in modules:
+                weights = empirical_fisher_weights.get(name)
+                if weights is None or len(weights) != len(samples):
+                    raise RuntimeError(
+                        "Empirical Fisher GPTQ has missing token weights for "
+                        f"{name}: {0 if weights is None else len(weights)} vs {len(samples)}."
+                    )
+            with torch.no_grad():
+                for sample_index, sample in enumerate(iterator):
                     current_inputs.clear()
                     reference_inputs.clear()
-                    output_grads.clear()
-                    if reference_layer is not None:
-                        with torch.no_grad():
-                            reference_output = _forward_layer_sample(
-                                reference_layer,
-                                sample,
-                                decoder_parent=decoder_parent,
-                                layer_index=layer_index,
-                                device=device,
-                            )
-                            del reference_output
-                    labels = _labels_from_batch(batch, device=device)
-                    token_weight_normalizer = _next_token_valid_count(labels)
-                    model.zero_grad(set_to_none=True)
-                    loss = _forward_decoder_tail_loss(
-                        model=model,
+                    output = _forward_layer_sample(
+                        layer,
+                        sample,
                         decoder_parent=decoder_parent,
-                        layers=layers,
-                        start_layer_index=layer_index,
-                        sample=sample,
-                        labels=labels,
+                        layer_index=layer_index,
                         device=device,
-                        loss_reduction="sum",
                     )
-                    loss.backward()
-                    del loss, labels
+                    del output
+                    if reference_layer is not None:
+                        reference_output = _forward_layer_sample(
+                            reference_layer,
+                            sample,
+                            decoder_parent=decoder_parent,
+                            layer_index=layer_index,
+                            device=device,
+                        )
+                        del reference_output
                     for name in modules:
                         flat = current_inputs.get(name)
-                        grad = output_grads.get(name)
-                        if flat is None or grad is None:
+                        if flat is None:
                             continue
                         target_flat = reference_inputs.get(name)
                         if reference_layer is not None and target_flat is None:
                             raise RuntimeError(f"QEP reference input was not captured for {name}.")
-                        token_weights = grad.square().sum(dim=1) / max(int(grad.shape[-1]), 1)
+                        weight_sample = empirical_fisher_weights[name][sample_index]
                         _accumulate_second_order_stats(
                             stats[name],
                             flat,
                             target_flat=target_flat,
-                            token_weights=token_weights,
-                            token_weight_normalizer=token_weight_normalizer,
+                            token_weights=weight_sample.weights,
+                            token_weight_normalizer=weight_sample.normalizer,
                             hessian_device=hessian_device,
                             hessian_aggregation=hessian_aggregation,
                         )
@@ -1294,9 +1300,78 @@ def _collect_layer_hessians(
     finally:
         for handle in handles:
             handle.remove()
+    return stats
+
+
+def _collect_empirical_fisher_weights(
+    *,
+    model: Any,
+    modules: dict[str, torch.nn.Linear],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+    cache_device: str,
+) -> dict[str, list[_TokenWeightSample]]:
+    output_by_name: dict[str, torch.Tensor] = {}
+    weights_by_name: dict[str, list[_TokenWeightSample]] = {name: [] for name in modules}
+    handles = []
+    parameter_requires_grad = [(param, bool(param.requires_grad)) for param in model.parameters()]
+    model.requires_grad_(False)
+
+    def _make_output_hook(module_name: str):
+        def _hook(_module: torch.nn.Module, _inputs: tuple[Any, ...], output: Any) -> Any:
+            if not isinstance(output, torch.Tensor) or not torch.is_floating_point(output):
+                return output
+            tracked = output
+            if not tracked.requires_grad:
+                tracked = output.detach().requires_grad_(True)
+            tracked.retain_grad()
+            output_by_name[module_name] = tracked
+            return tracked
+
+        return _hook
+
+    for name, module in modules.items():
+        handles.append(module.register_forward_hook(_make_output_hook(name)))
+
+    try:
+        with torch.enable_grad():
+            iterator = log.progress(
+                calibration_batches,
+                "gptq empirical fisher prepass",
+                total=len(calibration_batches),
+            )
+            for batch in iterator:
+                output_by_name.clear()
+                labels = _labels_from_batch(batch, device=device)
+                token_weight_normalizer = _next_token_valid_count(labels)
+                model.zero_grad(set_to_none=True)
+                logits = _forward_model_logits_for_loss(model=model, batch=batch, device=device)
+                loss = _causal_lm_cross_entropy(
+                    logits=logits,
+                    labels=labels,
+                    reduction="sum",
+                )
+                loss.backward()
+                del loss, logits, labels
+                for name in modules:
+                    output = output_by_name.get(name)
+                    if output is None or output.grad is None:
+                        raise RuntimeError(f"Empirical Fisher did not collect output grad for {name}.")
+                    grad = output.grad.detach().reshape(-1, output.grad.shape[-1])
+                    token_weights = grad.square().sum(dim=1) / max(int(grad.shape[-1]), 1)
+                    weights_by_name[name].append(
+                        _TokenWeightSample(
+                            weights=_detach_cache_value(token_weights, cache_device=cache_device),
+                            normalizer=token_weight_normalizer,
+                        )
+                    )
+                _cleanup_memory()
+    finally:
+        for handle in handles:
+            handle.remove()
         for param, requires_grad in parameter_requires_grad:
             param.requires_grad_(requires_grad)
-    return stats
+    return weights_by_name
 
 
 def _flatten_module_input(inputs: tuple[Any, ...]) -> torch.Tensor | None:
@@ -1712,6 +1787,51 @@ def _labels_from_batch(batch: dict[str, Any], *, device: str) -> torch.Tensor:
     if attention_mask is not None:
         labels = labels.masked_fill(attention_mask.to(device) == 0, -100)
     return labels
+
+
+def _forward_model_logits_for_loss(
+    *,
+    model: Any,
+    batch: dict[str, Any],
+    device: str,
+) -> torch.Tensor:
+    inputs = {
+        key: value.to(device)
+        for key, value in batch.items()
+        if key != "labels" and isinstance(value, torch.Tensor)
+    }
+    try:
+        outputs = model(**inputs, use_cache=False)
+    except TypeError as exc:
+        if "use_cache" not in str(exc):
+            raise
+        outputs = model(**inputs)
+    logits = getattr(outputs, "logits", None)
+    if logits is None and isinstance(outputs, dict):
+        logits = outputs.get("logits")
+    if logits is None and isinstance(outputs, (tuple, list)) and outputs:
+        logits = outputs[0]
+    if not isinstance(logits, torch.Tensor):
+        raise RuntimeError("Model output did not include logits for empirical Fisher.")
+    return logits.float()
+
+
+def _causal_lm_cross_entropy(
+    *,
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    reduction: str,
+) -> torch.Tensor:
+    import torch.nn.functional as F
+
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    return F.cross_entropy(
+        shift_logits.view(-1, int(shift_logits.shape[-1])),
+        shift_labels.view(-1),
+        ignore_index=-100,
+        reduction=reduction,
+    )
 
 
 def _next_token_valid_count(labels: torch.Tensor) -> float:
