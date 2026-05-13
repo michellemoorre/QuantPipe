@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import random
 import sys
@@ -31,8 +32,8 @@ def main() -> int:
     payload = torch.load(args.scores, map_location="cpu", weights_only=False)
     score_rows = payload["rows"]
     row_index_by_id = {row["view_id"]: index for index, row in enumerate(candidates)}
-    target_layers = list(payload["target_layers"])
-    heldout_layers = list(payload["heldout_layers"])
+    target_layers = _normalize_layer_keys(payload["target_layers"])
+    heldout_layers = _normalize_layer_keys(payload["heldout_layers"])
     score_by_id = {row["row_id"]: row["scores"] for row in score_rows}
 
     b0 = [row for row in candidates if row.get("generator") == "G0_a0_consecutive"][: args.select_rows]
@@ -112,6 +113,34 @@ def _greedy_select(*, score_rows: list[dict[str, Any]], target_layers: list[str]
         for layer in target_layers:
             current[layer] = current[layer] + by_id[best_id]["scores"][layer]
     return selected
+
+
+def _normalize_layer_keys(raw_layers: list[Any]) -> list[str]:
+    return [_normalize_layer_key(layer) for layer in raw_layers]
+
+
+def _normalize_layer_key(raw_layer: Any) -> str:
+    if isinstance(raw_layer, str):
+        layer = raw_layer.strip()
+        if layer.startswith("layers."):
+            return layer
+        try:
+            parsed = ast.literal_eval(layer)
+        except (SyntaxError, ValueError):
+            parsed = None
+        if (
+            isinstance(parsed, tuple)
+            and len(parsed) == 2
+            and isinstance(parsed[0], int)
+            and isinstance(parsed[1], str)
+        ):
+            return f"layers.{parsed[0]}.{parsed[1]}"
+        if ":" in layer:
+            index, site = layer.split(":", 1)
+            return f"layers.{int(index)}.{site}"
+    if isinstance(raw_layer, (tuple, list)) and len(raw_layer) == 2:
+        return f"layers.{int(raw_layer[0])}.{str(raw_layer[1])}"
+    raise ValueError(f"Unsupported layer key format: {raw_layer!r}")
 
 
 def _subset_logdet(rows: list[dict[str, Any]], score_by_id: dict[str, Any], layers: list[str], eps: float) -> float:
