@@ -6,6 +6,12 @@ from pathlib import Path
 from scripts.build_calibration_view_eval_configs import _build_config, _select_variants
 from scripts.build_gemma4_trace_calibration_views import annotate_trace_views, render_trace_atom
 from scripts.build_gemma4_trace_prompt_batch import build_batch_requests, build_trace_cards
+from scripts.manage_openai_batch import (
+    count_jsonl_lines,
+    encode_multipart_form,
+    read_dotenv,
+    submit_batch,
+)
 from scripts.parse_gemma4_trace_prompt_batch import parse_batch_output
 from pipeline.data.views import build_calibration_views
 
@@ -185,3 +191,62 @@ def test_trace_view_builder_renders_before_packing() -> None:
     assert views[0].text.startswith("<start_of_turn>user")
     assert views[0].metadata["trace_bucket_counts"] == {"keywords": 1}
     assert views[0].source_counts == {"gpt55_ifeval_prompt_only_v0": 1}
+
+
+def test_openai_batch_dotenv_parser_handles_export_and_quotes(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# comment",
+                "export OPENAI_API_KEY='sk-test'",
+                'OTHER_KEY="value"',
+                "IGNORED",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    assert read_dotenv(env_file) == {
+        "OPENAI_API_KEY": "sk-test",
+        "OTHER_KEY": "value",
+    }
+
+
+def test_openai_batch_submit_dry_run_writes_plan_without_api_key(tmp_path: Path) -> None:
+    input_jsonl = tmp_path / "requests.jsonl"
+    input_jsonl.write_text(json.dumps({"custom_id": "a", "body": {}}) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+
+    result = submit_batch(
+        input_jsonl=input_jsonl,
+        output_dir=output_dir,
+        env_file=tmp_path / "missing.env",
+        api_base="https://api.openai.com/v1",
+        endpoint="/v1/responses",
+        completion_window="24h",
+        dry_run=True,
+    )
+
+    assert result["dry_run"] is True
+    assert result["request_count"] == 1
+    assert "input_jsonl_sha256" in result
+    assert (output_dir / "openai_batch_submit_plan.json").exists()
+
+
+def test_openai_batch_jsonl_validation_and_multipart_encoding(tmp_path: Path) -> None:
+    input_jsonl = tmp_path / "requests.jsonl"
+    input_jsonl.write_text(
+        json.dumps({"custom_id": "a", "body": {}}) + "\n\n",
+        encoding="utf-8",
+    )
+    assert count_jsonl_lines(input_jsonl) == 1
+
+    body, content_type = encode_multipart_form(
+        fields={"purpose": "batch"},
+        files={"file": input_jsonl},
+    )
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert b'name="purpose"' in body
+    assert b'filename="requests.jsonl"' in body
+    assert b'"custom_id": "a"' in body
