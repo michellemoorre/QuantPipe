@@ -109,8 +109,8 @@ def main() -> int:
     payload = {
         "candidate_rows": str(args.candidate_rows),
         "model_id": args.model_id,
-        "target_layers": [str(item) for item in _parse_layer_specs(args.target_layers)],
-        "heldout_layers": [str(item) for item in _parse_layer_specs(args.heldout_layers)],
+        "target_layers": [_layer_key(*item) for item in _parse_layer_specs(args.target_layers)],
+        "heldout_layers": [_layer_key(*item) for item in _parse_layer_specs(args.heldout_layers)],
         "sketch_dim": args.sketch_dim,
         "seed": args.seed,
         "row_count": len(score_rows),
@@ -160,7 +160,7 @@ def _attach_hooks(
         gen.manual_seed(seed + layer_index * 1009 + sum(ord(ch) for ch in site))
         projection = torch.randn(in_dim, sketch_dim, generator=gen, dtype=torch.float32)
         projection = projection / math.sqrt(max(in_dim, 1))
-        key = f"layers.{layer_index}.{site}"
+        key = _layer_key(layer_index, site)
         stores[key] = []
         projections[key] = projection.to(device=device)
 
@@ -193,6 +193,10 @@ def _resolve_module(model: Any, *, layer_index: int, suffix: str) -> Any:
         except AttributeError:
             continue
     raise AttributeError(f"Could not resolve layer {layer_index} site {suffix}.")
+
+
+def _layer_key(layer_index: int, site: str) -> str:
+    return f"layers.{int(layer_index)}.{site}"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
