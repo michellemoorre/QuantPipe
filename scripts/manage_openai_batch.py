@@ -260,7 +260,7 @@ def run_one_request(
     client = OpenAIBatchClient(api_base=api_base, api_key=resolve_api_key(env_file))
     response_body = client.request_json(
         "POST",
-        url,
+        normalize_batch_row_url(url),
         body=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
@@ -478,6 +478,12 @@ def read_jsonl_request(path: Path, *, line_index: int) -> dict[str, Any]:
                 return parsed
             current_index += 1
     raise IndexError(f"{path} has only {current_index} non-empty JSONL rows.")
+
+
+def normalize_batch_row_url(url: str) -> str:
+    if url.startswith("/v1/"):
+        return url[len("/v1") :]
+    return url
 
 
 def sha256_file(path: Path) -> str:

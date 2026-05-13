@@ -9,6 +9,7 @@ from scripts.build_gemma4_trace_prompt_batch import build_batch_requests, build_
 from scripts.manage_openai_batch import (
     count_jsonl_lines,
     encode_multipart_form,
+    normalize_batch_row_url,
     read_jsonl_request,
     read_dotenv,
     run_one_request,
@@ -330,6 +331,11 @@ def test_openai_batch_run_one_dry_run_selects_jsonl_request(tmp_path: Path) -> N
     assert result["dry_run"] is True
     assert result["custom_id"] == "b"
     assert (output_dir / "b_sync_plan.json").exists()
+
+
+def test_openai_batch_run_one_normalizes_batch_url_for_sync_client() -> None:
+    assert normalize_batch_row_url("/v1/responses") == "/responses"
+    assert normalize_batch_row_url("/responses") == "/responses"
 
 
 def test_openai_batch_jsonl_validation_and_multipart_encoding(tmp_path: Path) -> None:
