@@ -45,7 +45,11 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--variant", action="append", default=None)
     parser.add_argument("--eval-profile", default="standard")
-    parser.add_argument("--hessian-aggregation", default="token")
+    parser.add_argument(
+        "--hessian-aggregation",
+        default="token",
+        help="GPTQ Hessian aggregation: token/uniform, maca, fisher_emp, fisher_true, or fisher_emp_maca.",
+    )
     parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
 

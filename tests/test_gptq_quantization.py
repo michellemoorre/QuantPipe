@@ -173,6 +173,59 @@ def test_quantize_weight_gptq_preserves_shape_and_dtype() -> None:
     assert meta["block_size"] == 4
 
 
+def test_hessian_aggregation_modes_are_distinct() -> None:
+    assert gptq_module._resolve_hessian_aggregation("uniform") == "token"
+    assert gptq_module._resolve_hessian_aggregation("sample_mean") == "maca"
+    assert gptq_module._resolve_hessian_aggregation("fisher_emp") == "fisher_emp"
+    assert gptq_module._resolve_hessian_aggregation("fisher") == "fisher_emp"
+    assert gptq_module._resolve_hessian_aggregation("true_fisher") == "fisher_true"
+    assert gptq_module._resolve_hessian_aggregation("fisher_emp_maca") == "fisher_emp_maca"
+
+
+def test_second_order_stats_separate_pure_fisher_from_maca_product() -> None:
+    flat = torch.tensor([[1.0, 0.0], [0.0, 2.0], [3.0, 0.0]])
+    weights = torch.tensor([1.0, 2.0, 0.0])
+
+    pure = gptq_module._HessianStats()
+    gptq_module._accumulate_second_order_stats(
+        pure,
+        flat,
+        target_flat=None,
+        token_weights=weights,
+        token_weight_normalizer=2.0,
+        hessian_device="cpu",
+        hessian_aggregation="fisher_emp",
+    )
+
+    maca_product = gptq_module._HessianStats()
+    gptq_module._accumulate_second_order_stats(
+        maca_product,
+        flat,
+        target_flat=None,
+        token_weights=weights,
+        token_weight_normalizer=2.0,
+        hessian_device="cpu",
+        hessian_aggregation="fisher_emp_maca",
+    )
+
+    torch.testing.assert_close(pure.hessian / pure.samples, torch.diag(torch.tensor([0.5, 4.0])))
+    torch.testing.assert_close(
+        maca_product.hessian / maca_product.samples,
+        torch.diag(torch.tensor([1.0 / 3.0, 8.0 / 3.0])),
+    )
+
+
+def test_true_scalar_token_weights_ignore_masked_next_tokens() -> None:
+    labels = torch.tensor([[1, 2, -100, 4]])
+    shift_logits = torch.zeros(1, 3, 5)
+
+    weights = gptq_module._true_scalar_token_weights(labels, shift_logits)
+
+    assert weights.shape == (4,)
+    assert gptq_module._next_token_valid_count(labels) == 2.0
+    torch.testing.assert_close(weights, torch.tensor([0.8, 0.0, 0.8, 0.0]))
+
+
 def test_run_gptq_quantization_quantizes_layerwise_and_rtn_extras() -> None:
     model = _TinyModel()
     embed_before = model.model.language_model.embed_tokens.weight.detach().clone()

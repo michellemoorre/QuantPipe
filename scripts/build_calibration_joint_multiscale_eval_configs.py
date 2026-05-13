@@ -36,6 +36,16 @@ VARIANTS: dict[str, dict[str, str]] = {
         "description": "Exact-dedup merged pool packed as source-balanced joint 5120/2048/1024 multiscale views.",
         "view_file": "A4_merged_source_balanced_joint_multiscale.jsonl",
     },
+    "A5_merged_exact_all_joint_multiscale": {
+        "slug": "a5_merged_exact_all_jointms",
+        "description": "All exact-dedup Bartowski + MLX atomic data, uncapped joint 5120/2048/1024 multiscale views.",
+        "view_file": "A5_merged_exact_all_joint_multiscale.jsonl",
+    },
+    "A6_merged_source_balanced_all_joint_multiscale": {
+        "slug": "a6_merged_balanced_all_jointms",
+        "description": "All exact-dedup merged data, source-balanced uncapped joint 5120/2048/1024 multiscale views.",
+        "view_file": "A6_merged_source_balanced_all_joint_multiscale.jsonl",
+    },
 }
 
 
@@ -61,34 +71,37 @@ def main() -> None:
         "--variant",
         action="append",
         default=None,
-        help="Variant id, slug, short A0-A2 name, or all. Can be repeated.",
+        help="Variant id, slug, short A0-A6 name, or all. Can be repeated.",
     )
     parser.add_argument("--ctx-len", type=int, default=5120)
     parser.add_argument("--eval-profile", default="standard")
     parser.add_argument(
         "--run-prefix",
-        default="gemma4_e4b_it_bf16_gptq_qep_q5q6_gs64_joint_multiscale_maca",
+        default=None,
     )
     parser.add_argument(
         "--quant-key-prefix",
-        default="gptq_qep_q5q6_gs64_joint_multiscale_maca",
+        default=None,
     )
     parser.add_argument(
         "--hessian-aggregation",
         choices=[
+            "uniform",
             "token",
             "maca",
             "sample_mean",
             "length_normalized",
             "fisher",
             "fisher_emp",
+            "fisher_true",
             "fisher_emp_maca",
         ],
         default="maca",
         help=(
             "GPTQ Hessian aggregation. token is legacy X^T X / total_tokens; "
             "maca/sample_mean/length_normalized is mean_i(X_i^T X_i / L_i); "
-            "fisher/fisher_emp/fisher_emp_maca weights X_i by output-gradient norm."
+            "fisher_emp uses output-gradient norm weights; fisher_true uses "
+            "1 - sum(p^2); fisher_emp_maca is empirical Fisher times MaCa length weighting."
         ),
     )
     parser.add_argument("--manifest", type=Path)
@@ -108,8 +121,10 @@ def main() -> None:
             view_dir=args.view_dir,
             ctx_len=args.ctx_len,
             eval_profile=args.eval_profile,
-            run_prefix=args.run_prefix,
-            quant_key_prefix=args.quant_key_prefix,
+            run_prefix=args.run_prefix
+            or f"gemma4_e4b_it_bf16_gptq_qep_q5q6_gs64_joint_multiscale_{args.hessian_aggregation}",
+            quant_key_prefix=args.quant_key_prefix
+            or f"gptq_qep_q5q6_gs64_joint_multiscale_{args.hessian_aggregation}",
             hessian_aggregation=args.hessian_aggregation,
         )
         path = args.output_dir / f"{cfg['run']['name']}.yaml"

@@ -90,7 +90,7 @@ def main() -> None:
         "--variant",
         action="append",
         default=None,
-        help="Variant id, slug, short A0-A4 name, or all. Can be repeated.",
+        help="Variant id, slug, short A0-A6 name, or all. Can be repeated.",
     )
     parser.add_argument("--n-samples", type=int, default=22)
     parser.add_argument("--ctx-len", type=int, default=5120)
@@ -108,16 +108,21 @@ def main() -> None:
     parser.add_argument(
         "--hessian-aggregation",
         choices=[
+            "uniform",
             "token",
             "maca",
             "sample_mean",
             "length_normalized",
             "fisher",
             "fisher_emp",
+            "fisher_true",
             "fisher_emp_maca",
         ],
         default=None,
-        help="Optional GPTQ Hessian aggregation override.",
+        help=(
+            "Optional GPTQ Hessian aggregation override: token/uniform, maca, "
+            "fisher_emp, fisher_true, or fisher_emp_maca."
+        ),
     )
     parser.add_argument(
         "--manifest",

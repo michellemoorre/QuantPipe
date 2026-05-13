@@ -68,24 +68,32 @@ class _LayerInputSample:
 def _resolve_hessian_aggregation(raw: Any) -> str:
     value = str(raw or "token").lower().replace("-", "_")
     aliases = {
+        "uniform": "token",
         "sample_mean": "maca",
         "length_normalized": "maca",
-        "fisher": "fisher_emp_maca",
-        "fisher_emp": "fisher_emp_maca",
-        "fisher_empirical": "fisher_emp_maca",
+        "fisher": "fisher_emp",
+        "fisher_empirical": "fisher_emp",
+        "empirical_fisher": "fisher_emp",
+        "true_fisher": "fisher_true",
+        "fisher_true_scalar": "fisher_true",
+        "true_scalar": "fisher_true",
         "fisher_empirical_maca": "fisher_emp_maca",
     }
     value = aliases.get(value, value)
-    if value not in {"token", "maca", "fisher_emp_maca"}:
+    if value not in {"token", "maca", "fisher_emp", "fisher_true", "fisher_emp_maca"}:
         raise ValueError(
             "Unsupported gptq.hessian_aggregation: "
-            f"{raw!r}. Use token, maca, or fisher_emp_maca."
+            f"{raw!r}. Use token, maca, fisher_emp, fisher_true, or fisher_emp_maca."
         )
     return value
 
 
-def _is_fisher_hessian_aggregation(value: str) -> bool:
-    return value.startswith("fisher_")
+def _is_empirical_fisher_hessian_aggregation(value: str) -> bool:
+    return value in {"fisher_emp", "fisher_emp_maca"}
+
+
+def _is_true_fisher_hessian_aggregation(value: str) -> bool:
+    return value == "fisher_true"
 
 
 class _StopForward(Exception):
@@ -1087,9 +1095,10 @@ def _collect_layer_hessians(
     current_inputs: dict[str, torch.Tensor] = {}
     reference_inputs: dict[str, torch.Tensor] = {}
     output_grads: dict[str, torch.Tensor] = {}
-    use_fisher = _is_fisher_hessian_aggregation(hessian_aggregation)
+    use_empirical_fisher = _is_empirical_fisher_hessian_aggregation(hessian_aggregation)
+    use_true_fisher = _is_true_fisher_hessian_aggregation(hessian_aggregation)
     parameter_requires_grad: list[tuple[torch.nn.Parameter, bool]] = []
-    if use_fisher:
+    if use_empirical_fisher:
         parameter_requires_grad = [(param, bool(param.requires_grad)) for param in model.parameters()]
         model.requires_grad_(False)
 
@@ -1117,7 +1126,7 @@ def _collect_layer_hessians(
 
     for name, module in modules.items():
         handles.append(module.register_forward_pre_hook(_make_capture_hook(current_inputs, name)))
-        if use_fisher:
+        if use_empirical_fisher:
             handles.append(module.register_forward_hook(_make_output_grad_hook(name)))
     if reference_layer is not None:
         for name in modules:
@@ -1135,7 +1144,7 @@ def _collect_layer_hessians(
 
     try:
         iterator = log.progress(samples, progress_label, total=len(samples))
-        if use_fisher:
+        if use_empirical_fisher:
             if len(calibration_batches) != len(samples):
                 raise RuntimeError(
                     "Fisher GPTQ requires calibration batch/sample alignment: "
@@ -1157,6 +1166,7 @@ def _collect_layer_hessians(
                             )
                             del reference_output
                     labels = _labels_from_batch(batch, device=device)
+                    token_weight_normalizer = _next_token_valid_count(labels)
                     model.zero_grad(set_to_none=True)
                     loss = _forward_decoder_tail_loss(
                         model=model,
@@ -1166,6 +1176,7 @@ def _collect_layer_hessians(
                         sample=sample,
                         labels=labels,
                         device=device,
+                        loss_reduction="sum",
                     )
                     loss.backward()
                     del loss, labels
@@ -1183,6 +1194,61 @@ def _collect_layer_hessians(
                             flat,
                             target_flat=target_flat,
                             token_weights=token_weights,
+                            token_weight_normalizer=token_weight_normalizer,
+                            hessian_device=hessian_device,
+                            hessian_aggregation=hessian_aggregation,
+                        )
+                    _cleanup_memory()
+        elif use_true_fisher:
+            if len(calibration_batches) != len(samples):
+                raise RuntimeError(
+                    "True-Fisher GPTQ requires calibration batch/sample alignment: "
+                    f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
+                )
+            with torch.no_grad():
+                for sample, batch in zip(iterator, calibration_batches):
+                    current_inputs.clear()
+                    reference_inputs.clear()
+                    if reference_layer is not None:
+                        reference_output = _forward_layer_sample(
+                            reference_layer,
+                            sample,
+                            decoder_parent=decoder_parent,
+                            layer_index=layer_index,
+                            device=device,
+                        )
+                        del reference_output
+                    labels = _labels_from_batch(batch, device=device)
+                    true_scalar_state: dict[str, torch.Tensor] = {}
+                    loss = _forward_decoder_tail_loss(
+                        model=model,
+                        decoder_parent=decoder_parent,
+                        layers=layers,
+                        start_layer_index=layer_index,
+                        sample=sample,
+                        labels=labels,
+                        device=device,
+                        true_scalar_sink=true_scalar_state,
+                    )
+                    del loss
+                    token_weights = true_scalar_state.get("value")
+                    if token_weights is None:
+                        raise RuntimeError("True-Fisher GPTQ did not collect token weights.")
+                    token_weight_normalizer = _next_token_valid_count(labels)
+                    del labels
+                    for name in modules:
+                        flat = current_inputs.get(name)
+                        if flat is None:
+                            continue
+                        target_flat = reference_inputs.get(name)
+                        if reference_layer is not None and target_flat is None:
+                            raise RuntimeError(f"QEP reference input was not captured for {name}.")
+                        _accumulate_second_order_stats(
+                            stats[name],
+                            flat,
+                            target_flat=target_flat,
+                            token_weights=token_weights,
+                            token_weight_normalizer=token_weight_normalizer,
                             hessian_device=hessian_device,
                             hessian_aggregation=hessian_aggregation,
                         )
@@ -1221,6 +1287,7 @@ def _collect_layer_hessians(
                             flat,
                             target_flat=target_flat,
                             token_weights=None,
+                            token_weight_normalizer=None,
                             hessian_device=hessian_device,
                             hessian_aggregation=hessian_aggregation,
                         )
@@ -1249,6 +1316,7 @@ def _accumulate_second_order_stats(
     *,
     target_flat: torch.Tensor | None,
     token_weights: torch.Tensor | None,
+    token_weight_normalizer: float | None,
     hessian_device: str,
     hessian_aggregation: str,
 ) -> None:
@@ -1275,6 +1343,11 @@ def _accumulate_second_order_stats(
     elif hessian_aggregation == "maca":
         sample_weight = 1.0 / max(row_count, 1)
         normalizer_increment = 1.0
+    elif hessian_aggregation in {"fisher_emp", "fisher_true"}:
+        sample_weight = 1.0
+        normalizer_increment = float(
+            row_count if token_weight_normalizer is None else token_weight_normalizer
+        )
     elif hessian_aggregation == "fisher_emp_maca":
         sample_weight = 1.0
         normalizer_increment = 1.0
@@ -1284,7 +1357,9 @@ def _accumulate_second_order_stats(
     if token_weights is None:
         entry.hessian.addmm_(flat.t(), flat, alpha=sample_weight)
     else:
-        weighted_flat = flat * (weights / max(row_count, 1)).unsqueeze(1)
+        if hessian_aggregation == "fisher_emp_maca":
+            weights = weights / max(row_count, 1)
+        weighted_flat = flat * weights.unsqueeze(1)
         entry.hessian.addmm_(flat.t(), weighted_flat, alpha=sample_weight)
     if target_flat is not None:
         target_flat = target_flat.to(device=target_device, dtype=torch.float32)
@@ -1639,6 +1714,26 @@ def _labels_from_batch(batch: dict[str, Any], *, device: str) -> torch.Tensor:
     return labels
 
 
+def _next_token_valid_count(labels: torch.Tensor) -> float:
+    if labels.ndim < 2 or labels.shape[-1] <= 1:
+        return float((labels != -100).sum().item())
+    return float((labels[..., 1:] != -100).sum().item())
+
+
+def _true_scalar_token_weights(labels: torch.Tensor, shift_logits: torch.Tensor) -> torch.Tensor:
+    shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    probs = torch.softmax(shift_logits.detach(), dim=-1)
+    valid = shift_labels != -100
+    true_scalar_shift = (1.0 - probs.square().sum(dim=-1)) * valid.to(dtype=torch.float32)
+    true_scalar = torch.zeros(
+        labels.shape,
+        device=shift_logits.device,
+        dtype=torch.float32,
+    )
+    true_scalar[..., :-1] = true_scalar_shift
+    return true_scalar.reshape(-1)
+
+
 def _forward_decoder_tail_loss(
     *,
     model: Any,
@@ -1648,6 +1743,8 @@ def _forward_decoder_tail_loss(
     sample: _LayerInputSample,
     labels: torch.Tensor,
     device: str,
+    loss_reduction: str = "mean",
+    true_scalar_sink: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     import torch.nn.functional as F
 
@@ -1684,10 +1781,14 @@ def _forward_decoder_tail_loss(
     logits = lm_head(hidden_states).float()
     shift_logits = logits[..., :-1, :].contiguous()
     shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+    if true_scalar_sink is not None:
+        with torch.no_grad():
+            true_scalar_sink["value"] = _true_scalar_token_weights(labels, shift_logits)
     return F.cross_entropy(
         shift_logits.view(-1, int(shift_logits.shape[-1])),
         shift_labels.view(-1),
         ignore_index=-100,
+        reduction=loss_reduction,
     )
 
 

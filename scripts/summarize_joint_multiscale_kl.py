@@ -21,6 +21,26 @@ def main() -> int:
     parser.add_argument("--markdown-name", default="gptq_qep_q5q6_gs64_joint_multiscale_standard.md")
     parser.add_argument("--csv-name", default="gptq_qep_q5q6_gs64_joint_multiscale_standard.csv")
     parser.add_argument("--title", default="GPTQ+QEP q5/q6->q4 gs64 Joint Multiscale KL")
+    parser.add_argument(
+        "--calibration-note",
+        default=(
+            "one joint mixed-scale JSONL per dataset; A0-A4 use "
+            "`22@5120 + 55@2048 + 110@1024`, A5/A6 are uncapped all-data views."
+        ),
+    )
+    parser.add_argument(
+        "--hessian-note",
+        default=(
+            "`token` means `X^T X / total_tokens`; `maca` means "
+            "`mean_i(X_i^T X_i / L_i)`; `fisher_emp` weights tokens by "
+            "`||g||^2 / d_out`; `fisher_true` weights by `1 - sum(p^2)`."
+        ),
+    )
+    parser.add_argument(
+        "--quant-note",
+        default="GPTQ+QEP, q5/q6->q4 schedule, group size 64, `qep.alpha=0.5`.",
+    )
+    parser.add_argument("--eval-note", default="`distribution_proxy` profile `standard`.")
     args = parser.parse_args()
 
     manifest = _read_json(args.manifest)
@@ -38,6 +58,10 @@ def main() -> int:
             rows=rows,
             manifest_path=args.manifest,
             view_report_path=args.view_report,
+            calibration_note=args.calibration_note,
+            hessian_note=args.hessian_note,
+            quant_note=args.quant_note,
+            eval_note=args.eval_note,
         ),
         encoding="utf-8",
     )
@@ -130,6 +154,10 @@ def _render_markdown(
     rows: list[dict[str, Any]],
     manifest_path: Path,
     view_report_path: Path | None,
+    calibration_note: str,
+    hessian_note: str,
+    quant_note: str,
+    eval_note: str,
 ) -> str:
     lines = [
         f"# {title}",
@@ -141,10 +169,10 @@ def _render_markdown(
         lines.append(f"- View report: `{view_report_path}`")
     lines.extend(
         [
-            "- Calibration: one joint mixed-scale JSONL per dataset, `22@5120 + 55@2048 + 110@1024`.",
-            "- Hessian aggregation: `maca` means `mean_i(X_i^T X_i / L_i)`; `token` means legacy `X^T X / total_tokens`.",
-            "- Quant: GPTQ+QEP, q5/q6->q4 schedule, group size 64, `qep.alpha=0.5`.",
-            "- Eval: `distribution_proxy` profile `standard`.",
+            f"- Calibration: {calibration_note}",
+            f"- Hessian aggregation: {hessian_note}",
+            f"- Quant: {quant_note}",
+            f"- Eval: {eval_note}",
             "",
             "Lower is better for KL and NLL gap. Higher is better for Top1, EAR, and LCP.",
             "",

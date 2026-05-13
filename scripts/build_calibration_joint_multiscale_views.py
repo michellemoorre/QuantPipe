@@ -36,7 +36,7 @@ DEFAULT_SCALES = "5120:22,2048:55,1024:110"
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build real joint multiscale A0-A4 calibration view JSONL files."
+        description="Build real joint multiscale A0-A6 calibration view JSONL files."
     )
     parser.add_argument("--atomic-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -133,6 +133,46 @@ def main() -> int:
     balanced_path = args.output_dir / f"{balanced_id}.jsonl"
     _write_views(balanced_path, balanced_result.views)
     variants[balanced_id] = (balanced_path, balanced_result)
+
+    all_data_scales = [(ctx_len, None) for ctx_len, _count in scales]
+    exact_all_id = "A5_merged_exact_all_joint_multiscale"
+    if args.atomic_view_policy == "packed":
+        exact_all_result = build_joint_multiscale_packed_calibration_views(
+            merged_atoms,
+            view_prefix=exact_all_id,
+            scales=all_data_scales,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=args.separator,
+            selection_policy=args.selection_policy,
+            reuse_atoms_across_scales=args.reuse_atoms_across_scales,
+        )
+    else:
+        exact_all_result = build_joint_multiscale_unpacked_calibration_views(
+            merged_atoms,
+            view_prefix=exact_all_id,
+            scales=all_data_scales,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            selection_policy="even_spread",
+            dedupe_atomic_ids=True,
+            dedupe_text_hash=True,
+        )
+    exact_all_path = args.output_dir / f"{exact_all_id}.jsonl"
+    _write_views(exact_all_path, exact_all_result.views)
+    variants[exact_all_id] = (exact_all_path, exact_all_result)
+
+    balanced_all_id = "A6_merged_source_balanced_all_joint_multiscale"
+    balanced_all_result = _build_joint_multiscale_source_balanced_views(
+        merged_atoms,
+        view_prefix=balanced_all_id,
+        scales=all_data_scales,
+        codec=codec,
+        separator=args.separator,
+    )
+    balanced_all_path = args.output_dir / f"{balanced_all_id}.jsonl"
+    _write_views(balanced_all_path, balanced_all_result.views)
+    variants[balanced_all_id] = (balanced_all_path, balanced_all_result)
 
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -300,7 +340,7 @@ def _build_joint_multiscale_source_balanced_views(
     atoms: list[dict[str, Any]],
     *,
     view_prefix: str,
-    scales: list[tuple[int, int]],
+    scales: list[tuple[int, int | None]],
     codec: Any,
     separator: str,
 ) -> ViewBuildResult:
@@ -367,7 +407,7 @@ def _write_views(path: Path, views: list[CalibrationView]) -> None:
 def _summarize_variant(
     views: list[CalibrationView],
     *,
-    scales: list[tuple[int, int]],
+    scales: list[tuple[int, int | None]],
     total_atoms: int,
 ) -> dict[str, Any]:
     token_lens = sorted(view.token_len for view in views)
@@ -454,7 +494,7 @@ def _render_report(summary: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "A0 is generated from the old joined Bartowski token stream with non-overlapping windows when enough tokens are available. A1/A2 default to packed/sliced atomic views. With `reuse_atoms_across_scales=True`, each scale is packed from the full atomic pool so small sources such as MLX still produce the requested 5120/2048/1024 mix; this intentionally reuses source atoms across scales but does not duplicate short atoms across packed bins within one scale.",
+            "A0 is generated from the old joined Bartowski token stream with non-overlapping windows when enough tokens are available. A1/A2 default to packed/sliced atomic views. A5/A6 are all-data merged views: each scale is uncapped, so every available packed/sliced window is kept. With `reuse_atoms_across_scales=True`, each scale is packed from the full atomic pool so small sources such as MLX still produce the requested 5120/2048/1024 mix; this intentionally reuses source atoms across scales but does not duplicate short atoms across packed bins within one scale.",
             "",
         ]
     )

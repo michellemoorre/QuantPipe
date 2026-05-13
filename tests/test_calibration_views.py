@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from pipeline.data.views import build_calibration_views, build_source_balanced_views
+from pipeline.data.views import (
+    build_calibration_views,
+    build_joint_multiscale_packed_calibration_views,
+    build_source_balanced_views,
+)
 
 
 def _count_tokens(text: str) -> int:
@@ -112,3 +116,24 @@ def test_source_balanced_views_keeps_odd_budget_remainder() -> None:
 
     assert len(result.views) == 1
     assert sum(result.summary["source_targets"].values()) == 1
+
+
+def test_joint_multiscale_accepts_uncapped_scale() -> None:
+    atoms = [
+        _atom("a1", "bartowski_v5", 6),
+        _atom("a2", "bartowski_v5", 5),
+        _atom("a3", "mlx_v5", 4),
+        _atom("a4", "mlx_v5", 3),
+    ]
+
+    result = build_joint_multiscale_packed_calibration_views(
+        atoms,
+        view_prefix="A5_merged_exact_all_joint_multiscale",
+        scales=[(10, None), (5, 2)],
+        token_counter=_count_tokens,
+        token_slicer=_slice_tokens,
+    )
+
+    assert result.summary["scales_requested"] == {"10": None, "5": 2}
+    assert result.summary["scale_counts"]["10"] == 2
+    assert result.summary["scale_counts"]["5"] == 2

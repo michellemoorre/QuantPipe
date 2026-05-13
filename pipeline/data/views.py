@@ -205,7 +205,7 @@ def build_joint_multiscale_unpacked_calibration_views(
     atoms: list[dict[str, Any]],
     *,
     view_prefix: str,
-    scales: list[tuple[int, int]],
+    scales: list[tuple[int, int | None]],
     token_counter: TokenCounter,
     token_slicer: TokenSlicer | None = None,
     selection_policy: str = "even_spread",
@@ -226,7 +226,7 @@ def build_joint_multiscale_unpacked_calibration_views(
     omitted_windows = 0
 
     for scale_index, (ctx_len, max_windows) in enumerate(scales):
-        if ctx_len <= 0 or max_windows < 0:
+        if ctx_len <= 0 or (max_windows is not None and max_windows < 0):
             raise ValueError(f"Invalid scale spec: {(ctx_len, max_windows)!r}")
         candidates = build_unpacked_calibration_views(
             normalized,
@@ -320,7 +320,7 @@ def build_joint_multiscale_packed_calibration_views(
     atoms: list[dict[str, Any]],
     *,
     view_prefix: str,
-    scales: list[tuple[int, int]],
+    scales: list[tuple[int, int | None]],
     token_counter: TokenCounter,
     token_slicer: TokenSlicer | None = None,
     separator: str = "\n\n",
@@ -341,7 +341,7 @@ def build_joint_multiscale_packed_calibration_views(
     sliced_atomic_ids: set[str] = set()
 
     for scale_index, (ctx_len, max_windows) in enumerate(scales):
-        if ctx_len <= 0 or max_windows < 0:
+        if ctx_len <= 0 or (max_windows is not None and max_windows < 0):
             raise ValueError(f"Invalid scale spec: {(ctx_len, max_windows)!r}")
         scale_atoms = normalized if reuse_atoms_across_scales else remaining_atoms
         result = build_calibration_views(
@@ -887,7 +887,7 @@ def _summarize_joint_views(
     packed_atoms: int,
     sliced_atoms: int,
     omitted_windows: int,
-    scales: list[tuple[int, int]],
+    scales: list[tuple[int, int | None]],
 ) -> dict[str, Any]:
     token_lens = sorted(view.token_len for view in views)
     fill_ratios = [view.token_len / max(view.ctx_len, 1) for view in views]
