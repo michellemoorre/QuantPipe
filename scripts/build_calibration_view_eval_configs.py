@@ -71,6 +71,17 @@ VARIANTS: dict[str, dict[str, Any]] = {
         "description": "Mixed A4 calibration prior plus GPT-5.5 generated IFEval-like prompt-only traces.",
         "view_file": "T1_a4_plus_gpt55_ifeval_prompt_only_5120.jsonl",
     },
+    "M0_gpt55_gemma4_multiturn_trace_only_5120": {
+        "slug": "m0_gpt55_gemma4_multiturn_trace_only",
+        "description": "Selected GPT-5.5 user-simulator / Gemma4 assistant short multi-turn traces.",
+        "view_file": "M0_gpt55_gemma4_multiturn_trace_only_5120.jsonl",
+        "n_samples": None,
+    },
+    "M1_a4_plus_gpt55_gemma4_multiturn_5120": {
+        "slug": "m1_a4_plus_gpt55_gemma4_multiturn22",
+        "description": "A4 calibration prior filled after selected Gemma4 short multi-turn trace windows.",
+        "view_file": "M1_a4_plus_gpt55_gemma4_multiturn_5120.jsonl",
+    },
 }
 
 
