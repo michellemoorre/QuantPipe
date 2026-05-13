@@ -432,6 +432,8 @@ def run_gptq_quantization(
     initial_capture_count = len(layer_samples)
     empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None = None
     empirical_fisher_backward_count = 0
+    true_fisher_weights: list[_TokenWeightSample] | None = None
+    true_fisher_forward_count = 0
     if _is_empirical_fisher_hessian_aggregation(hessian_aggregation):
         previous_use_cache = _set_model_use_cache(model, False)
         try:
@@ -451,6 +453,21 @@ def run_gptq_quantization(
         finally:
             _restore_model_use_cache(model, previous_use_cache)
         empirical_fisher_backward_count = len(calibration_batches)
+    elif _is_true_fisher_hessian_aggregation(hessian_aggregation):
+        previous_use_cache = _set_model_use_cache(model, False)
+        try:
+            true_fisher_weights = _collect_true_fisher_weights(
+                model=model,
+                decoder_parent=decoder_parent,
+                layers=layers,
+                samples=layer_samples,
+                calibration_batches=calibration_batches,
+                device=device,
+                cache_device=cache_device,
+            )
+        finally:
+            _restore_model_use_cache(model, previous_use_cache)
+        true_fisher_forward_count = len(calibration_batches)
 
     hessian_forward_count = 0
     qep_reference_forward_count = 0
@@ -485,6 +502,7 @@ def run_gptq_quantization(
                         hessian_device=hessian_device,
                         hessian_aggregation=hessian_aggregation,
                         empirical_fisher_weights=empirical_fisher_weights,
+                        true_fisher_weights=true_fisher_weights,
                         progress_label=f"gptq calibration L{layer_index} {group_name}",
                     )
                     hessian_forward_count += len(layer_samples)
@@ -580,6 +598,7 @@ def run_gptq_quantization(
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
             "empirical_fisher_backward_passes": empirical_fisher_backward_count,
+            "true_fisher_forward_passes": true_fisher_forward_count,
             "propagation_layer_forwards": propagation_forward_count,
             "quantized_modules": len(records),
             "quantized_parameters": total_params,
@@ -1119,6 +1138,7 @@ def _collect_layer_hessians(
     hessian_device: str,
     hessian_aggregation: str,
     empirical_fisher_weights: dict[str, list[_TokenWeightSample]] | None,
+    true_fisher_weights: list[_TokenWeightSample] | None,
     progress_label: str,
 ) -> dict[str, _HessianStats]:
     stats = {name: _HessianStats() for name in modules}
@@ -1214,10 +1234,24 @@ def _collect_layer_hessians(
                     "True-Fisher GPTQ requires calibration batch/sample alignment: "
                     f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
                 )
+            if true_fisher_weights is None or len(true_fisher_weights) != len(samples):
+                raise RuntimeError(
+                    "True-Fisher GPTQ requires precomputed token weights: "
+                    f"{0 if true_fisher_weights is None else len(true_fisher_weights)} "
+                    f"vs {len(samples)} layer samples."
+                )
             with torch.no_grad():
-                for sample, batch in zip(iterator, calibration_batches):
+                for sample_index, sample in enumerate(iterator):
                     current_inputs.clear()
                     reference_inputs.clear()
+                    output = _forward_layer_sample(
+                        layer,
+                        sample,
+                        decoder_parent=decoder_parent,
+                        layer_index=layer_index,
+                        device=device,
+                    )
+                    del output
                     if reference_layer is not None:
                         reference_output = _forward_layer_sample(
                             reference_layer,
@@ -1227,24 +1261,7 @@ def _collect_layer_hessians(
                             device=device,
                         )
                         del reference_output
-                    labels = _labels_from_batch(batch, device=device)
-                    true_scalar_state: dict[str, torch.Tensor] = {}
-                    loss = _forward_decoder_tail_loss(
-                        model=model,
-                        decoder_parent=decoder_parent,
-                        layers=layers,
-                        start_layer_index=layer_index,
-                        sample=sample,
-                        labels=labels,
-                        device=device,
-                        true_scalar_sink=true_scalar_state,
-                    )
-                    del loss
-                    token_weights = true_scalar_state.get("value")
-                    if token_weights is None:
-                        raise RuntimeError("True-Fisher GPTQ did not collect token weights.")
-                    token_weight_normalizer = _next_token_valid_count(labels)
-                    del labels
+                    weight_sample = true_fisher_weights[sample_index]
                     for name in modules:
                         flat = current_inputs.get(name)
                         if flat is None:
@@ -1256,8 +1273,8 @@ def _collect_layer_hessians(
                             stats[name],
                             flat,
                             target_flat=target_flat,
-                            token_weights=token_weights,
-                            token_weight_normalizer=token_weight_normalizer,
+                            token_weights=weight_sample.weights,
+                            token_weight_normalizer=weight_sample.normalizer,
                             hessian_device=hessian_device,
                             hessian_aggregation=hessian_aggregation,
                         )
@@ -1387,6 +1404,56 @@ def _collect_empirical_fisher_weights(
         for param, requires_grad in parameter_requires_grad:
             param.requires_grad_(requires_grad)
     return weights_by_name
+
+
+def _collect_true_fisher_weights(
+    *,
+    model: Any,
+    decoder_parent: torch.nn.Module,
+    layers: list[torch.nn.Module],
+    samples: list[_LayerInputSample],
+    calibration_batches: list[dict[str, Any]],
+    device: str,
+    cache_device: str,
+) -> list[_TokenWeightSample]:
+    if len(calibration_batches) != len(samples):
+        raise RuntimeError(
+            "True-Fisher GPTQ requires calibration batch/sample alignment: "
+            f"{len(calibration_batches)} batches vs {len(samples)} layer samples."
+        )
+    weights: list[_TokenWeightSample] = []
+    with torch.no_grad():
+        iterator = log.progress(
+            zip(samples, calibration_batches),
+            "gptq true fisher prepass",
+            total=len(calibration_batches),
+        )
+        for sample, batch in iterator:
+            labels = _labels_from_batch(batch, device=device)
+            token_weight_normalizer = _next_token_valid_count(labels)
+            true_scalar_state: dict[str, torch.Tensor] = {}
+            loss = _forward_decoder_tail_loss(
+                model=model,
+                decoder_parent=decoder_parent,
+                layers=layers,
+                start_layer_index=0,
+                sample=sample,
+                labels=labels,
+                device=device,
+                true_scalar_sink=true_scalar_state,
+            )
+            del loss, labels
+            token_weights = true_scalar_state.get("value")
+            if token_weights is None:
+                raise RuntimeError("True-Fisher GPTQ did not collect token weights.")
+            weights.append(
+                _TokenWeightSample(
+                    weights=_detach_cache_value(token_weights, cache_device=cache_device),
+                    normalizer=token_weight_normalizer,
+                )
+            )
+            _cleanup_memory()
+    return weights
 
 
 def _flatten_module_input(inputs: tuple[Any, ...]) -> torch.Tensor | None:

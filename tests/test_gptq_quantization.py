@@ -315,6 +315,46 @@ def test_empirical_fisher_uses_single_prepass_for_token_weights() -> None:
     assert records["model.language_model.layers.0.mlp.down_proj"]["samples"] > 0
 
 
+def test_true_fisher_uses_single_prepass_for_token_weights() -> None:
+    model = _TinyModel()
+
+    _quantized_model, meta = run_gptq_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "gptq",
+            "exclude_lm_head": True,
+            "include_module_patterns": ["model.language_model.*"],
+            "extra_weight_module_patterns": ["model.language_model.embed_tokens"],
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "gptq": {
+                "blocksize": 4,
+                "percdamp": 0.01,
+                "hessian_device": "cpu",
+                "cache_device": "cpu",
+                "sequential_groups": True,
+                "hessian_aggregation": "fisher_true",
+            },
+        },
+        calibration_batches=[{"input_ids": torch.tensor([[0, 1, 2, 3]])}],
+        device="cpu",
+    )
+
+    assert meta["gptq"]["true_fisher_forward_passes"] == 1
+    assert meta["gptq"]["empirical_fisher_backward_passes"] == 0
+    assert meta["gptq"]["hessian_layer_forwards"] == 2
+    assert meta["gptq"]["propagation_layer_forwards"] == 1
+    assert model.lm_head.forward_count == 1
+    records = {record["name"]: record for record in meta["gptq"]["modules"]}
+    assert records["model.language_model.layers.0.mlp.up_proj"]["samples"] > 0
+    assert records["model.language_model.layers.0.mlp.down_proj"]["samples"] > 0
+
+
 def test_run_gptq_quantization_can_use_llama_k_rtn_backend(monkeypatch) -> None:
     model = _TinyModel()
     calls: list[dict[str, object]] = []
