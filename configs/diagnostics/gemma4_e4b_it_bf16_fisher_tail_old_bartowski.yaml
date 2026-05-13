@@ -1,0 +1,41 @@
+run:
+  name: gemma4_e4b_it_bf16_fisher_tail_old_bartowski
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16
+  - step: diagnose
+    name: diagnose_fisher_tail
+    use: fisher_tail_old_bartowski
+
+load:
+  gemma4_e4b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+diagnose:
+  fisher_tail_old_bartowski:
+    method: fisher_tail_weights
+    cache_device: cpu
+    layers: [0, 1, 8, 19, 22, 23, 33, 36, 41]
+    module_suffixes:
+      - self_attn.q_proj
+      - self_attn.o_proj
+    top_k: 20
+    hist_bins: 80
+    plot_png: true
+    report_dir: /workspace/logs/calibration-data/fisher_tail_old_bartowski
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 141
+      seq_len: 5120
+      sample_mode: joined_chunks
+      format: plain
