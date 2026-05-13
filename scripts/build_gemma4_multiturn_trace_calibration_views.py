@@ -18,7 +18,6 @@ if str(ROOT) not in sys.path:
 from pipeline.data.views import (  # noqa: E402
     CalibrationView,
     build_calibration_views,
-    build_joint_multiscale_packed_calibration_views,
 )
 from scripts.run_gemma4_multiturn_trace_farm import render_messages  # noqa: E402
 
@@ -126,24 +125,13 @@ def main() -> int:
 
     if args.multiscale_spec:
         scales = parse_multiscale_spec(args.multiscale_spec)
-        mixed_atoms = [
-            *rendered_atoms,
-            *base_views_as_atoms(base_views, component="base_prior"),
-        ]
-        mixed_atoms_by_id = {str(atom["id"]): atom for atom in mixed_atoms}
-        multiscale_result = build_joint_multiscale_packed_calibration_views(
-            mixed_atoms,
+        multiscale_views, multiscale_summary = build_trace_first_multiscale_views(
+            trace_atoms=rendered_atoms,
+            base_atoms=base_views_as_atoms(base_views, component="base_prior"),
             view_prefix=M1_MULTISCALE_VARIANT,
             scales=scales,
-            token_counter=codec.count,
-            token_slicer=codec.slice_text,
+            codec=codec,
             separator=args.separator,
-            selection_policy="highest_fill",
-            reuse_atoms_across_scales=True,
-        )
-        multiscale_views = annotate_multiscale_views(
-            multiscale_result.views,
-            atoms_by_id=mixed_atoms_by_id,
         )
         multiscale_path = args.output_dir / f"{M1_MULTISCALE_VARIANT}.jsonl"
         write_views(multiscale_path, multiscale_views)
@@ -152,7 +140,7 @@ def main() -> int:
             **summarize_views(multiscale_views),
             "requested_scales": [{"ctx_len": ctx_len, "count": count} for ctx_len, count in scales],
             "token_budget": sum(ctx_len * (count or 0) for ctx_len, count in scales),
-            "build_summary": multiscale_result.summary,
+            "build_summary": multiscale_summary,
         }
 
     summary = {
@@ -324,6 +312,122 @@ def annotate_multiscale_views(
         payload["metadata"] = metadata
         annotated.append(CalibrationView(**payload))
     return annotated
+
+
+def build_trace_first_multiscale_views(
+    *,
+    trace_atoms: list[dict[str, Any]],
+    base_atoms: list[dict[str, Any]],
+    view_prefix: str,
+    scales: list[tuple[int, int | None]],
+    codec: ChatCodec,
+    separator: str,
+) -> tuple[list[CalibrationView], dict[str, Any]]:
+    views: list[CalibrationView] = []
+    scale_summaries: dict[str, Any] = {}
+    scale_counts: dict[str, int] = {}
+    trace_atoms_by_id = {str(atom["id"]): atom for atom in trace_atoms}
+    for scale_index, (ctx_len, requested) in enumerate(scales):
+        trace_result = build_calibration_views(
+            trace_atoms,
+            view_prefix=f"{view_prefix}_trace_ctx{ctx_len}",
+            ctx_len=ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=separator,
+            max_windows=requested,
+            selection_policy="highest_fill",
+        )
+        trace_views = [
+            with_scale_metadata(
+                with_component_metadata(
+                    view,
+                    component="gpt55_gemma4_multiturn",
+                    atoms_by_id=trace_atoms_by_id,
+                ),
+                scale_index=scale_index,
+                ctx_len=ctx_len,
+                requested=requested,
+                component="gpt55_gemma4_multiturn",
+            )
+            for view in trace_result.views
+        ]
+        base_needed = None if requested is None else max(requested - len(trace_views), 0)
+        base_result = build_calibration_views(
+            base_atoms,
+            view_prefix=f"{view_prefix}_base_ctx{ctx_len}",
+            ctx_len=ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=separator,
+            max_windows=base_needed,
+            selection_policy="highest_fill",
+        )
+        base_views = [
+            with_scale_metadata(
+                with_component_metadata(view, component="base_prior", atoms_by_id={}),
+                scale_index=scale_index,
+                ctx_len=ctx_len,
+                requested=requested,
+                component="base_prior",
+            )
+            for view in base_result.views
+        ]
+        selected = [*trace_views, *base_views]
+        views.extend(selected)
+        scale_counts[str(ctx_len)] = len(selected)
+        scale_summaries[str(ctx_len)] = {
+            "requested_windows": requested,
+            "trace_windows": len(trace_views),
+            "base_windows": len(base_views),
+            "trace_summary": trace_result.summary,
+            "base_summary": base_result.summary,
+        }
+
+    reindexed = reindex_views(views, view_prefix=view_prefix)
+    token_lens = sorted(view.token_len for view in reindexed)
+    summary = {
+        "view_count": len(reindexed),
+        "max_ctx_len": max((ctx_len for ctx_len, _count in scales), default=None),
+        "scales_requested": {str(ctx_len): count for ctx_len, count in scales},
+        "scale_counts": scale_counts,
+        "token_min": token_lens[0] if token_lens else None,
+        "token_p50": token_lens[len(token_lens) // 2] if token_lens else None,
+        "token_p90": token_lens[min(len(token_lens) - 1, int(0.9 * (len(token_lens) - 1)))] if token_lens else None,
+        "token_max": token_lens[-1] if token_lens else None,
+        "joint_multiscale": True,
+        "packed": True,
+        "selection_policy": "trace_first_then_base_highest_fill",
+        "reuse_atoms_across_scales": True,
+        "scales": scale_summaries,
+    }
+    return reindexed, summary
+
+
+def with_scale_metadata(
+    view: CalibrationView,
+    *,
+    scale_index: int,
+    ctx_len: int,
+    requested: int | None,
+    component: str,
+) -> CalibrationView:
+    payload = view.to_json_dict()
+    metadata = dict(payload.get("metadata") or {})
+    component_counts = dict(metadata.get("component_counts") or {})
+    component_counts[component] = int(component_counts.get(component, 0)) + 1
+    metadata.update(
+        {
+            "joint_multiscale": True,
+            "scale_index": scale_index,
+            "scale_ctx_len": ctx_len,
+            "scale_requested_windows": requested,
+            "scale_selection_policy": "trace_first_then_base_highest_fill",
+            "component_counts": component_counts,
+        }
+    )
+    payload["metadata"] = metadata
+    return CalibrationView(**payload)
 
 
 def base_views_as_atoms(views: list[CalibrationView], *, component: str) -> list[dict[str, Any]]:
