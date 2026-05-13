@@ -26,11 +26,11 @@ def main() -> int:
     )
     parser.add_argument(
         "command",
-        choices=["submit", "status", "download", "run-one"],
+        choices=["submit", "status", "download", "cancel", "run-one"],
         help=(
             "submit uploads a JSONL and creates a Batch; status retrieves a Batch; "
-            "download fetches output/error files; run-one executes one JSONL request "
-            "synchronously for canary inspection."
+            "download fetches output/error files; cancel requests Batch cancellation; "
+            "run-one executes one JSONL request synchronously for canary inspection."
         ),
     )
     parser.add_argument("--input-jsonl", type=Path, help="Batch input JSONL file for submit.")
@@ -81,6 +81,16 @@ def main() -> int:
         if not args.batch_id:
             raise ValueError("download requires --batch-id.")
         result = download_outputs(
+            batch_id=args.batch_id,
+            output_dir=args.output_dir,
+            env_file=args.env_file,
+            api_base=args.api_base,
+            dry_run=args.dry_run,
+        )
+    elif args.command == "cancel":
+        if not args.batch_id:
+            raise ValueError("cancel requires --batch-id.")
+        result = cancel_batch(
             batch_id=args.batch_id,
             output_dir=args.output_dir,
             env_file=args.env_file,
@@ -219,6 +229,35 @@ def download_outputs(
     return payload
 
 
+def cancel_batch(
+    *,
+    batch_id: str,
+    output_dir: Path,
+    env_file: Path,
+    api_base: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "command": "cancel",
+        "dry_run": dry_run,
+        "generated_at": utc_now(),
+        "batch_id": batch_id,
+        "api_base": api_base,
+        "env_file": str(env_file),
+    }
+    if dry_run:
+        payload["next_step"] = "Rerun with --no-dry-run to request Batch cancellation."
+        write_json(output_dir / f"{batch_id}_cancel_plan.json", payload)
+        return payload
+
+    client = OpenAIBatchClient(api_base=api_base, api_key=resolve_api_key(env_file))
+    batch_payload = client.cancel_batch(batch_id)
+    payload["batch"] = redact_object(batch_payload)
+    write_json(output_dir / f"{batch_id}_cancel_result.json", payload)
+    return payload
+
+
 def run_one_request(
     *,
     input_jsonl: Path,
@@ -323,6 +362,9 @@ class OpenAIBatchClient:
 
     def retrieve_batch(self, batch_id: str) -> dict[str, Any]:
         return self.request_json("GET", f"/batches/{urllib.parse.quote(batch_id)}")
+
+    def cancel_batch(self, batch_id: str) -> dict[str, Any]:
+        return self.request_json("POST", f"/batches/{urllib.parse.quote(batch_id)}/cancel")
 
     def download_file_content(self, file_id: str) -> bytes:
         return self.request_bytes("GET", f"/files/{urllib.parse.quote(file_id)}/content")

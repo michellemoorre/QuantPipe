@@ -7,6 +7,7 @@ from scripts.build_calibration_view_eval_configs import _build_config, _select_v
 from scripts.build_gemma4_trace_calibration_views import annotate_trace_views, render_trace_atom
 from scripts.build_gemma4_trace_prompt_batch import build_batch_requests, build_trace_cards
 from scripts.manage_openai_batch import (
+    cancel_batch,
     count_jsonl_lines,
     encode_multipart_form,
     normalize_batch_row_url,
@@ -304,6 +305,22 @@ def test_openai_batch_submit_dry_run_writes_plan_without_api_key(tmp_path: Path)
     assert result["request_count"] == 1
     assert "input_jsonl_sha256" in result
     assert (output_dir / "openai_batch_submit_plan.json").exists()
+
+
+def test_openai_batch_cancel_dry_run_writes_plan_without_api_key(tmp_path: Path) -> None:
+    output_dir = tmp_path / "out"
+
+    result = cancel_batch(
+        batch_id="batch_test",
+        output_dir=output_dir,
+        env_file=tmp_path / "missing.env",
+        api_base="https://api.openai.com/v1",
+        dry_run=True,
+    )
+
+    assert result["dry_run"] is True
+    assert result["batch_id"] == "batch_test"
+    assert (output_dir / "batch_test_cancel_plan.json").exists()
 
 
 def test_openai_batch_run_one_dry_run_selects_jsonl_request(tmp_path: Path) -> None:
