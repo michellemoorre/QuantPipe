@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import gc
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -234,15 +236,50 @@ def obr_kwargs(config: StandaloneConfig) -> dict[str, object]:
     }
 
 
+def module_weight_spec(config: StandaloneConfig, module_name: str) -> dict[str, Any]:
+    specs = config.compression.module_weight_specs or {}
+    spec: dict[str, Any] = {}
+    if module_name in specs:
+        spec = dict(specs[module_name])
+    else:
+        module_lower = module_name.lower()
+        for pattern, pattern_spec in specs.items():
+            if fnmatch.fnmatchcase(module_lower, str(pattern).lower()):
+                spec = dict(pattern_spec)
+
+    granularity = spec.get("granularity") if isinstance(spec.get("granularity"), dict) else {}
+    bits = int(spec.get("n_bit", spec.get("bits", spec.get("w_bits", config.compression.w_bits))))
+    symmetric = bool(
+        spec.get(
+            "symmetric",
+            spec.get("sym", spec.get("w_symmetric", config.compression.w_symmetric)),
+        )
+    )
+    group_size = int(
+        spec.get(
+            "group_size",
+            spec.get(
+                "block_size",
+                granularity.get("block_size", config.compression.w_groupsize),
+            ),
+        )
+    )
+    return {
+        "n_bit": bits,
+        "symmetric": symmetric,
+        "group_size": group_size,
+    }
+
+
 def configure_weight_quantizer(config: StandaloneConfig, module_name: str) -> WeightQuantizer:
-    del module_name
+    spec = module_weight_spec(config, module_name)
     quantizer = WeightQuantizer()
     quantizer.configure(
-        config.compression.w_bits,
+        spec["n_bit"],
         perchannel=True,
-        sym=True,
+        sym=spec["symmetric"],
         mse=config.compression.w_clip,
-        weight_groupsize=config.compression.w_groupsize,
+        weight_groupsize=spec["group_size"],
     )
     return quantizer
 

@@ -37,6 +37,16 @@ def main() -> None:
     parser.add_argument("--obr-key-prefix", default=None)
     parser.add_argument("--hessian-aggregation", default="token")
     parser.add_argument("--prune-score", default="wanda")
+    parser.add_argument("--obr-backend-name", default=None)
+    parser.add_argument(
+        "--obr-apply-weight-schedule",
+        action="store_true",
+        help=(
+            "When building OBR configs, copy the provided weight schedule into "
+            "the OBR compression config so sparse modules use the same per-module "
+            "bit-width/symmetry/group-size settings as the post-OBR quantizer."
+        ),
+    )
     parser.add_argument(
         "--obr-target-profile",
         choices=["base", "all_layer_proj_except_embed_ple"],
@@ -96,6 +106,8 @@ def main() -> None:
                 hessian_aggregation=args.hessian_aggregation,
                 prune_score=args.prune_score,
                 obr_target_profile=args.obr_target_profile,
+                obr_backend_name=args.obr_backend_name,
+                obr_apply_weight_schedule=bool(args.obr_apply_weight_schedule),
                 schedule_override=schedule_override,
                 schedule_tag=schedule_tag,
             )
@@ -244,6 +256,8 @@ def _build_obr_config(
     hessian_aggregation: str,
     prune_score: str,
     obr_target_profile: str,
+    obr_backend_name: str | None,
+    obr_apply_weight_schedule: bool,
     schedule_override: dict[str, Any] | None,
     schedule_tag: str | None,
 ) -> dict[str, Any]:
@@ -269,13 +283,25 @@ def _build_obr_config(
     old_obr_key = next(iter(cfg["obr"]))
     obr_cfg = cfg["obr"][old_obr_key]
     obr_cfg["data"] = copy.deepcopy(data_cfg)
-    compression_cfg = dict(obr_cfg.get("compression") or {})
-    compression_cfg["prune_score"] = prune_score
-    obr_cfg["compression"] = compression_cfg
-    cfg["obr"] = {obr_key: obr_cfg}
-
     old_quant_key = next(iter(cfg["quantize"]))
     quant_cfg = cfg["quantize"][old_quant_key]
+    compression_cfg = dict(obr_cfg.get("compression") or {})
+    compression_cfg["prune_score"] = prune_score
+    if obr_apply_weight_schedule:
+        schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
+        if not isinstance(schedule_for_obr, dict):
+            raise ValueError(
+                "--obr-apply-weight-schedule requires either --weight-schedule-json "
+                "or a weight_schedule in the base quantize config"
+            )
+        _apply_obr_weight_schedule(compression_cfg, schedule_for_obr)
+    obr_cfg["compression"] = compression_cfg
+    if obr_backend_name:
+        backend_cfg = dict(obr_cfg.get("backend") or {})
+        backend_cfg["name"] = obr_backend_name
+        obr_cfg["backend"] = backend_cfg
+    cfg["obr"] = {obr_key: obr_cfg}
+
     gptq_cfg = dict(quant_cfg.get("gptq") or {})
     gptq_cfg["hessian_aggregation"] = hessian_aggregation
     quant_cfg["gptq"] = gptq_cfg
@@ -299,6 +325,10 @@ def _build_obr_config(
     metadata.update(_variant_metadata(variant))
     metadata["obr_prune_score"] = prune_score
     metadata["obr_target_profile"] = obr_target_profile
+    if obr_backend_name:
+        metadata["obr_backend_name"] = obr_backend_name
+    if obr_apply_weight_schedule:
+        metadata["obr_applies_weight_schedule"] = True
     metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
     if schedule_tag:
         metadata["weight_schedule_tag"] = schedule_tag
@@ -360,6 +390,63 @@ def _apply_obr_target_profile(
                 match["allow_missing"] = True
                 group["match"] = match
         quant_cfg["weight_schedule"] = schedule_cfg
+
+
+def _apply_obr_weight_schedule(
+    compression_cfg: dict[str, Any],
+    schedule_cfg: dict[str, Any],
+) -> None:
+    default_weights = ((schedule_cfg.get("default") or {}).get("weights") or {})
+    if default_weights:
+        _copy_obr_weight_fields(compression_cfg, default_weights)
+
+    module_specs = dict(compression_cfg.get("module_weight_specs") or {})
+    for group in schedule_cfg.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        weights = group.get("weights")
+        if not isinstance(weights, dict):
+            continue
+        spec = _obr_weight_spec_from_weights(weights)
+        match = group.get("match")
+        if not isinstance(match, dict):
+            continue
+        for pattern in match.get("patterns") or []:
+            module_specs[str(pattern)] = dict(spec)
+        layer_prefix = str(match.get("layer_prefix") or "model.language_model.layers")
+        suffixes = [str(suffix) for suffix in match.get("suffixes") or []]
+        for layer_index in _resolve_match_layers(match):
+            for suffix in suffixes:
+                module_specs[f"{layer_prefix}.{layer_index}.{suffix}"] = dict(spec)
+    if module_specs:
+        compression_cfg["module_weight_specs"] = module_specs
+
+
+def _copy_obr_weight_fields(target: dict[str, Any], weights: dict[str, Any]) -> None:
+    spec = _obr_weight_spec_from_weights(weights)
+    target["w_bits"] = spec["n_bit"]
+    target["w_symmetric"] = spec["symmetric"]
+    target["w_groupsize"] = spec["group_size"]
+
+
+def _obr_weight_spec_from_weights(weights: dict[str, Any]) -> dict[str, Any]:
+    granularity = weights.get("granularity") if isinstance(weights.get("granularity"), dict) else {}
+    return {
+        "n_bit": int(weights.get("n_bit", 4)),
+        "symmetric": bool(weights.get("symmetric", False)),
+        "group_size": int(granularity.get("block_size", weights.get("group_size", 64))),
+    }
+
+
+def _resolve_match_layers(match: dict[str, Any]) -> list[int]:
+    layers = [int(layer) for layer in match.get("layers") or []]
+    if "layer_range" in match:
+        raw_range = list(match["layer_range"])
+        if len(raw_range) != 2:
+            raise ValueError("weight_schedule match.layer_range must have [start, end].")
+        start, end = int(raw_range[0]), int(raw_range[1])
+        layers.extend(range(start, end + 1))
+    return sorted(set(layers))
 
 
 def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]:

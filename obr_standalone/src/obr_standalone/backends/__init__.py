@@ -7,6 +7,7 @@ from importlib import import_module
 
 _BACKEND_MODULES = {
     "exact_quantopt": "obr_standalone.backends.exact_quantopt",
+    "experimental_sparse_quantopt": "obr_standalone.backends.experimental_sparse_quantopt",
     "grad_kfac_pcg": "obr_standalone.backends.grad_kfac_pcg",
     "pcg_hvp": "obr_standalone.backends.pcg_hvp",
     "pcg_hvp_strict": "obr_standalone.backends.pcg_hvp_strict",

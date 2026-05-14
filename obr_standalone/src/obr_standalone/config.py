@@ -37,7 +37,9 @@ class CalibrationConfig:
 class CompressionConfig:
     w_bits: int = 4
     w_groupsize: int = 64
+    w_symmetric: bool = True
     w_clip: bool = True
+    module_weight_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     sparsity_ratio: Optional[float] = None
     prune_n: int = 4
     prune_m: int = 8

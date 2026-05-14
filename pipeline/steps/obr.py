@@ -61,6 +61,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         SEQUENTIAL_GROUPS,
         cleanup_memory,
         configure_weight_quantizer,
+        module_weight_spec,
         obr_kwargs,
         resolve_module,
         sync_device,
@@ -225,6 +226,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     wrapper_cls=OBRWrapper,
                     resolve_module=resolve_module,
                     configure_weight_quantizer=configure_weight_quantizer,
+                    module_weight_spec=module_weight_spec,
                     obr_kwargs=obr_kwargs,
                     forward_layer_sample=_forward_layer_sample,
                     sync_device=sync_device,
@@ -253,6 +255,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     "sparsity": zeros / params if params else 0.0,
                     "group": _group_index,
                     "backend": standalone_config.backend.name,
+                    "weights": module_weight_spec(standalone_config, full_name),
                 }
 
         layer_results.append(layer_result)
@@ -279,12 +282,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         "weights": {
             "type": "int",
             "n_bit": int(standalone_config.compression.w_bits),
-            "symmetric": True,
+            "symmetric": bool(standalone_config.compression.w_symmetric),
             "granularity": {
                 "type": "block",
                 "axis": 0,
                 "block_size": int(standalone_config.compression.w_groupsize),
             },
+            "module_weight_specs": dict(standalone_config.compression.module_weight_specs or {}),
         },
         "activations": None,
         "artifacts_dir": artifacts.step_dir,
@@ -599,6 +603,7 @@ def _run_standalone_group(
     wrapper_cls: Any,
     resolve_module: Any,
     configure_weight_quantizer: Any,
+    module_weight_spec: Any,
     obr_kwargs: Any,
     forward_layer_sample: Any,
     sync_device: Any,
@@ -629,8 +634,10 @@ def _run_standalone_group(
     for relative_name in relative_names:
         module = resolve_module(layer, relative_name)
         wrapper = wrapper_cls(module)
-        wrapper.quantizer = configure_weight_quantizer(standalone_config, relative_name)
-        wrapper.name = f"{layer_prefix}.{relative_name}"
+        full_name = f"{layer_prefix}.{relative_name}"
+        wrapper.quantizer = configure_weight_quantizer(standalone_config, full_name)
+        wrapper.name = full_name
+        wrapper.weight_spec = module_weight_spec(standalone_config, full_name)
         wrappers[relative_name] = wrapper
         handles.append(
             module.register_forward_hook(
@@ -700,6 +707,10 @@ def _run_standalone_group(
                 "module": f"{layer_prefix}.{relative_name}",
                 "method_s": method_s,
                 "backend": standalone_config.backend.name,
+                "weights": dict(getattr(wrapper, "weight_spec", {}) or {}),
+                "backend_stats": dict(
+                    getattr(wrapper, "experimental_sparse_quantopt_stats", {}) or {}
+                ),
                 "nsamples": int(wrapper.nsamples),
             }
         )
