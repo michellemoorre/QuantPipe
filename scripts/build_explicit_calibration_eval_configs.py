@@ -37,6 +37,16 @@ def main() -> None:
     parser.add_argument("--obr-key-prefix", default=None)
     parser.add_argument("--hessian-aggregation", default="token")
     parser.add_argument("--prune-score", default="wanda")
+    parser.add_argument(
+        "--obr-target-profile",
+        choices=["base", "all_layer_proj_except_embed_ple"],
+        default="base",
+        help=(
+            "OBR target override. all_layer_proj_except_embed_ple prunes every "
+            "decoder projection module and leaves token embeddings plus PLE-style "
+            "modules for the post-OBR quantization/protection path."
+        ),
+    )
     parser.add_argument("--weight-schedule-json", type=Path, default=None)
     parser.add_argument("--weight-schedule-tag", default=None)
     parser.add_argument("--manifest", type=Path)
@@ -85,6 +95,7 @@ def main() -> None:
                 quant_key_prefix=args.quant_key_prefix or "gptq_qep_q5_to_q4_gs64_after_obr_explicit",
                 hessian_aggregation=args.hessian_aggregation,
                 prune_score=args.prune_score,
+                obr_target_profile=args.obr_target_profile,
                 schedule_override=schedule_override,
                 schedule_tag=schedule_tag,
             )
@@ -232,6 +243,7 @@ def _build_obr_config(
     quant_key_prefix: str,
     hessian_aggregation: str,
     prune_score: str,
+    obr_target_profile: str,
     schedule_override: dict[str, Any] | None,
     schedule_tag: str | None,
 ) -> dict[str, Any]:
@@ -270,6 +282,12 @@ def _build_obr_config(
     if schedule_override is not None:
         quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
     quant_cfg["data"] = copy.deepcopy(data_cfg)
+    if obr_target_profile != "base":
+        _apply_obr_target_profile(
+            profile=obr_target_profile,
+            obr_cfg=obr_cfg,
+            quant_cfg=quant_cfg,
+        )
     cfg["quantize"] = {quant_key: quant_cfg}
 
     old_eval_key = next(iter(cfg["eval"]))
@@ -280,11 +298,67 @@ def _build_obr_config(
     metadata = dict(cfg.get("metadata") or {})
     metadata.update(_variant_metadata(variant))
     metadata["obr_prune_score"] = prune_score
+    metadata["obr_target_profile"] = obr_target_profile
     metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
     if schedule_tag:
         metadata["weight_schedule_tag"] = schedule_tag
     cfg["metadata"] = metadata
     return cfg
+
+
+ALL_LAYER_PROJECTION_PATTERNS = [
+    "model.language_model.layers.*.self_attn.k_proj",
+    "model.language_model.layers.*.self_attn.v_proj",
+    "model.language_model.layers.*.self_attn.q_proj",
+    "model.language_model.layers.*.self_attn.o_proj",
+    "model.language_model.layers.*.mlp.gate_proj",
+    "model.language_model.layers.*.mlp.up_proj",
+    "model.language_model.layers.*.mlp.down_proj",
+]
+
+PLE_PROTECTED_PATTERNS = [
+    "model.language_model.per_layer_model_projection",
+    "model.language_model.per_layer_projection_norm",
+    "model.language_model.layers.*.per_layer_input_gate",
+    "model.language_model.layers.*.per_layer_projection",
+    "model.language_model.layers.*.post_per_layer_input_norm",
+]
+
+
+def _apply_obr_target_profile(
+    *,
+    profile: str,
+    obr_cfg: dict[str, Any],
+    quant_cfg: dict[str, Any],
+) -> None:
+    if profile != "all_layer_proj_except_embed_ple":
+        raise ValueError(f"Unsupported OBR target profile: {profile!r}")
+
+    obr_cfg["include_module_patterns"] = list(ALL_LAYER_PROJECTION_PATTERNS)
+    obr_cfg["exclude_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
+    obr_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
+    obr_cfg["require_protected_module_match"] = True
+    obr_execution = dict(obr_cfg.get("execution") or {})
+    obr_execution["groups"] = [0, 1, 2, 3]
+    obr_cfg["execution"] = obr_execution
+
+    quant_cfg["exclude_module_patterns"] = [
+        *ALL_LAYER_PROJECTION_PATTERNS,
+        *PLE_PROTECTED_PATTERNS,
+    ]
+    quant_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
+    quant_cfg["require_protected_module_match"] = True
+
+    schedule_cfg = quant_cfg.get("weight_schedule")
+    if isinstance(schedule_cfg, dict):
+        schedule_cfg = copy.deepcopy(schedule_cfg)
+        schedule_cfg["variant"] = f"{schedule_cfg.get('variant', 'schedule')}_{profile}"
+        for group in schedule_cfg.get("groups") or []:
+            if isinstance(group, dict):
+                match = dict(group.get("match") or {})
+                match["allow_empty"] = True
+                group["match"] = match
+        quant_cfg["weight_schedule"] = schedule_cfg
 
 
 def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]:
