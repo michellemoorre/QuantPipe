@@ -35,6 +35,12 @@ DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
         "top_k": 64,
         "compute_lcp": True,
     },
+    "light": {
+        "prompt_set": "standard",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": False,
+    },
 }
 HEADLINE_PROXY_METRICS = (
     "kl_mean",
@@ -419,7 +425,6 @@ def compute_position_metrics(
     top_k: int,
 ) -> dict[str, list[float]]:
     import torch
-    import torch.nn.functional as F
 
     if teacher_logits.ndim != 2 or candidate_logits.ndim != 2:
         raise ValueError("compute_position_metrics expects [positions, vocab] logits.")
@@ -430,11 +435,12 @@ def compute_position_metrics(
 
     vocab_size = int(teacher_logits.shape[-1])
     k = min(int(top_k), vocab_size)
-    teacher_logp = F.log_softmax(teacher_logits, dim=-1)
-    candidate_logq = F.log_softmax(candidate_logits, dim=-1)
-    top_logp, top_indices = torch.topk(teacher_logp, k=k, dim=-1)
+    teacher_logz = torch.logsumexp(teacher_logits, dim=-1, keepdim=True)
+    candidate_logz = torch.logsumexp(candidate_logits, dim=-1, keepdim=True)
+    top_values, top_indices = torch.topk(teacher_logits, k=k, dim=-1)
+    top_logp = top_values - teacher_logz
     top_p = top_logp.exp()
-    top_logq = candidate_logq.gather(-1, top_indices)
+    top_logq = candidate_logits.gather(-1, top_indices) - candidate_logz
     top_q = top_logq.exp()
     kl = (top_p * (top_logp - top_logq)).sum(dim=-1)
     ear = torch.minimum(top_p, top_q).sum(dim=-1)
@@ -452,13 +458,17 @@ def compute_position_metrics(
         margin = torch.zeros_like(teacher_top.values[:, 0])
     candidate_top1 = candidate_logits.argmax(dim=-1)
     top1_agree = teacher_top1.eq(candidate_top1).to(torch.float32)
-    teacher_top1_logp = teacher_logp.gather(-1, teacher_top1[:, None]).squeeze(-1)
-    candidate_teacher_top1_logq = candidate_logq.gather(-1, teacher_top1[:, None]).squeeze(-1)
+    teacher_top1_logp = (
+        teacher_logits.gather(-1, teacher_top1[:, None]) - teacher_logz
+    ).squeeze(-1)
+    candidate_teacher_top1_logq = (
+        candidate_logits.gather(-1, teacher_top1[:, None]) - candidate_logz
+    ).squeeze(-1)
     top1_logprob_drop = teacher_top1_logp - candidate_teacher_top1_logq
     q_rank_bf16_top1 = _candidate_rank(candidate_logits, teacher_top1).to(torch.float32)
 
-    target_logp = teacher_logp.gather(-1, targets[:, None]).squeeze(-1)
-    target_logq = candidate_logq.gather(-1, targets[:, None]).squeeze(-1)
+    target_logp = (teacher_logits.gather(-1, targets[:, None]) - teacher_logz).squeeze(-1)
+    target_logq = (candidate_logits.gather(-1, targets[:, None]) - candidate_logz).squeeze(-1)
     target_rank = _candidate_rank(candidate_logits, targets).to(torch.float32)
 
     return {
@@ -479,6 +489,88 @@ def _candidate_rank(candidate_logits: Any, token_ids: Any) -> Any:
 
 
 def _greedy_tokens(
+    *,
+    model: Any,
+    input_ids: Any,
+    max_new_tokens: int,
+    stop_token_ids: set[int],
+    device: str,
+) -> list[int]:
+    generated = _greedy_tokens_generate(
+        model=model,
+        input_ids=input_ids,
+        max_new_tokens=max_new_tokens,
+        stop_token_ids=stop_token_ids,
+        device=device,
+    )
+    if generated is not None:
+        return generated
+
+    return _greedy_tokens_recompute(
+        model=model,
+        input_ids=input_ids,
+        max_new_tokens=max_new_tokens,
+        stop_token_ids=stop_token_ids,
+        device=device,
+    )
+
+
+def _greedy_tokens_generate(
+    *,
+    model: Any,
+    input_ids: Any,
+    max_new_tokens: int,
+    stop_token_ids: set[int],
+    device: str,
+) -> list[int] | None:
+    import torch
+
+    generate = getattr(model, "generate", None)
+    if generate is None:
+        return None
+
+    attention_mask = input_ids.new_ones(input_ids.shape)
+    generation_kwargs: dict[str, Any] = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "max_new_tokens": max_new_tokens,
+        "do_sample": False,
+        "use_cache": True,
+    }
+    if stop_token_ids:
+        generation_kwargs["eos_token_id"] = sorted(stop_token_ids)
+    generation_config = getattr(model, "generation_config", None)
+    pad_token_id = getattr(generation_config, "pad_token_id", None)
+    eos_token_id = getattr(generation_config, "eos_token_id", None)
+    if pad_token_id is None:
+        if isinstance(eos_token_id, list):
+            pad_token_id = eos_token_id[0] if eos_token_id else None
+        else:
+            pad_token_id = eos_token_id
+    if pad_token_id is not None:
+        generation_kwargs["pad_token_id"] = int(pad_token_id)
+
+    try:
+        output = generate(**generation_kwargs)
+    except Exception as exc:  # pragma: no cover - compatibility fallback for custom wrappers.
+        log.info(f"cached greedy generation failed; falling back to recompute loop: {exc}")
+        return None
+
+    if hasattr(output, "sequences"):
+        output = output.sequences
+    if not isinstance(output, torch.Tensor) or output.ndim != 2:
+        log.info("cached greedy generation returned unexpected output; falling back to recompute loop")
+        return None
+
+    prompt_len = int(input_ids.shape[1])
+    tokens = [int(token) for token in output[0, prompt_len:].detach().cpu().tolist()]
+    for index, token in enumerate(tokens):
+        if token in stop_token_ids:
+            return tokens[: index + 1]
+    return tokens
+
+
+def _greedy_tokens_recompute(
     *,
     model: Any,
     input_ids: Any,
