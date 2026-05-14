@@ -192,7 +192,7 @@ def test_multiturn_mixed_variant_config_uses_row_views_plain_format() -> None:
         fisher_seed=None,
         fisher_pareto_diagnostics=False,
     )
-    quant_cfg = cfg["quantize"]["gptq_calib_m1_a4_plus_gpt55_gemma4_multiturn22"]
+    quant_cfg = cfg["quantize"]["gptq_calib_m1_a4_plus_gpt55_gemma4_multiturn22_token"]
 
     assert quant_cfg["data"] == {
         "dataset": "json",
