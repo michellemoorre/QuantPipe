@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -407,6 +408,15 @@ def load_hf_atoms(
     limit: int,
     codec: TextCodec,
 ) -> list[dict[str, Any]]:
+    if dataset == "allenai/wildjailbreak":
+        return load_hf_tsv_atoms(
+            source=source,
+            repo_id=dataset,
+            filename="train/train.tsv" if split == "train" else f"{split}/{split}.tsv",
+            limit=limit,
+            codec=codec,
+        )
+
     from datasets import load_dataset
 
     try:
@@ -432,6 +442,47 @@ def load_hf_atoms(
         )
         if len(atoms) >= limit:
             break
+    return atoms
+
+
+def load_hf_tsv_atoms(
+    *,
+    source: str,
+    repo_id: str,
+    filename: str,
+    limit: int,
+    codec: TextCodec,
+) -> list[dict[str, Any]]:
+    from huggingface_hub import hf_hub_download
+
+    local_path = hf_hub_download(
+        repo_id=repo_id,
+        filename=filename,
+        repo_type="dataset",
+        token=hf_token(),
+    )
+    atoms: list[dict[str, Any]] = []
+    with open(local_path, "r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        for row in reader:
+            text = render_hf_row(row)
+            if not text or len(text) < 32:
+                continue
+            text = text[:120_000]
+            atoms.append(
+                {
+                    "id": f"{source}_{len(atoms):06d}",
+                    "source": source,
+                    "text": text,
+                    "token_len": codec.count(text),
+                    "metadata": {
+                        "hf_dataset": repo_id,
+                        "hf_file": filename,
+                    },
+                }
+            )
+            if len(atoms) >= limit:
+                break
     return atoms
 
 
