@@ -186,6 +186,11 @@ def test_multiturn_mixed_variant_config_uses_row_views_plain_format() -> None:
         run_prefix="gemma4",
         quant_key_prefix="gptq",
         hessian_aggregation="token",
+        fisher_clip_quantile=None,
+        fisher_mix_with_token=None,
+        fisher_mc_samples=None,
+        fisher_seed=None,
+        fisher_pareto_diagnostics=False,
     )
     quant_cfg = cfg["quantize"]["gptq_calib_m1_a4_plus_gpt55_gemma4_multiturn22"]
 
