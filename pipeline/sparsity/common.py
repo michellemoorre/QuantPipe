@@ -11,6 +11,7 @@ from pipeline.selectors import (
     filter_named_modules,
     iter_named_linear_modules,
     resolve_excluded_module_names,
+    resolve_included_module_names,
     validate_protected_module_selection,
 )
 
@@ -71,7 +72,12 @@ def resolve_sparse_module_selection(
     method: str,
 ) -> tuple[set[str], list[tuple[str, Any]], dict[str, Any]]:
     exclude = resolve_excluded_module_names(config)
-    named_modules = filter_named_modules(iter_named_linear_modules(model), exclude=exclude)
+    include = resolve_included_module_names(config)
+    named_modules = filter_named_modules(
+        iter_named_linear_modules(model),
+        exclude=exclude,
+        include=include,
+    )
     if not named_modules:
         raise ValueError(f"{method} sparsify did not find any eligible torch.nn.Linear modules.")
     selection_guard = validate_protected_module_selection(
