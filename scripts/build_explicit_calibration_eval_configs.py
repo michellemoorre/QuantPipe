@@ -37,12 +37,24 @@ def main() -> None:
     parser.add_argument("--obr-key-prefix", default=None)
     parser.add_argument("--hessian-aggregation", default="token")
     parser.add_argument("--prune-score", default="wanda")
+    parser.add_argument("--weight-schedule-json", type=Path, default=None)
+    parser.add_argument("--weight-schedule-tag", default=None)
     parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
 
     base_config = _load_yaml(args.base_config or _default_base(args.mode))
     variants = _load_variants(args.variant_manifest)
     selected = _select_variants(variants, args.variant or ["all"])
+    schedule_override = (
+        _load_weight_schedule_json(args.weight_schedule_json, tag=args.weight_schedule_tag)
+        if args.weight_schedule_json
+        else None
+    )
+    schedule_tag = (
+        _slugify(args.weight_schedule_tag or args.weight_schedule_json.stem)
+        if args.weight_schedule_json
+        else None
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: list[dict[str, Any]] = []
@@ -57,6 +69,8 @@ def main() -> None:
                 run_prefix=args.run_prefix or "gemma4_e4b_it_bf16_gptq_explicit",
                 quant_key_prefix=args.quant_key_prefix or "gptq_explicit",
                 hessian_aggregation=args.hessian_aggregation,
+                schedule_override=schedule_override,
+                schedule_tag=schedule_tag,
             )
             if args.mode == "gptq"
             else _build_obr_config(
@@ -71,6 +85,8 @@ def main() -> None:
                 quant_key_prefix=args.quant_key_prefix or "gptq_qep_q5_to_q4_gs64_after_obr_explicit",
                 hessian_aggregation=args.hessian_aggregation,
                 prune_score=args.prune_score,
+                schedule_override=schedule_override,
+                schedule_tag=schedule_tag,
             )
         )
         path = args.output_dir / f"{cfg['run']['name']}.yaml"
@@ -163,12 +179,15 @@ def _build_gptq_config(
     run_prefix: str,
     quant_key_prefix: str,
     hessian_aggregation: str,
+    schedule_override: dict[str, Any] | None,
+    schedule_tag: str | None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = str(variant["slug"])
     eval_key = f"dist_proxy_{eval_profile}"
-    run_name = f"{run_prefix}_calib_{slug}_dist_proxy_{eval_profile}"
-    quant_key = f"{quant_key_prefix}_{hessian_aggregation}_calib_{slug}"
+    schedule_part = f"_{schedule_tag}" if schedule_tag else ""
+    run_name = f"{run_prefix}{schedule_part}_calib_{slug}_dist_proxy_{eval_profile}"
+    quant_key = f"{quant_key_prefix}{schedule_part}_{hessian_aggregation}_calib_{slug}"
 
     cfg["run"]["name"] = run_name
     quant_step = _find_pipeline_step(cfg, "quantize")
@@ -182,6 +201,8 @@ def _build_gptq_config(
     gptq_cfg = dict(quant_cfg.get("gptq") or {})
     gptq_cfg["hessian_aggregation"] = hessian_aggregation
     quant_cfg["gptq"] = gptq_cfg
+    if schedule_override is not None:
+        quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
     quant_cfg["data"] = _data_config(variant=variant, view_dir=view_dir, ctx_len=ctx_len)
     cfg["quantize"] = {quant_key: quant_cfg}
 
@@ -193,6 +214,8 @@ def _build_gptq_config(
     metadata = dict(cfg.get("metadata") or {})
     metadata.update(_variant_metadata(variant))
     metadata["gptq_hessian_aggregation"] = hessian_aggregation
+    if schedule_tag:
+        metadata["weight_schedule_tag"] = schedule_tag
     cfg["metadata"] = metadata
     return cfg
 
@@ -209,13 +232,16 @@ def _build_obr_config(
     quant_key_prefix: str,
     hessian_aggregation: str,
     prune_score: str,
+    schedule_override: dict[str, Any] | None,
+    schedule_tag: str | None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
     slug = str(variant["slug"])
     eval_key = f"dist_proxy_{eval_profile}"
-    run_name = f"{run_prefix}_{prune_score}_{hessian_aggregation}_calib_{slug}_dist_proxy_{eval_profile}"
+    schedule_part = f"_{schedule_tag}" if schedule_tag else ""
+    run_name = f"{run_prefix}{schedule_part}_{prune_score}_{hessian_aggregation}_calib_{slug}_dist_proxy_{eval_profile}"
     obr_key = f"{obr_key_prefix}_{prune_score}_{slug}"
-    quant_key = f"{quant_key_prefix}_{hessian_aggregation}_{slug}"
+    quant_key = f"{quant_key_prefix}{schedule_part}_{hessian_aggregation}_{slug}"
     data_cfg = _data_config(variant=variant, view_dir=view_dir, ctx_len=ctx_len)
 
     cfg["run"]["name"] = run_name
@@ -241,6 +267,8 @@ def _build_obr_config(
     gptq_cfg = dict(quant_cfg.get("gptq") or {})
     gptq_cfg["hessian_aggregation"] = hessian_aggregation
     quant_cfg["gptq"] = gptq_cfg
+    if schedule_override is not None:
+        quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
     quant_cfg["data"] = copy.deepcopy(data_cfg)
     cfg["quantize"] = {quant_key: quant_cfg}
 
@@ -253,8 +281,77 @@ def _build_obr_config(
     metadata.update(_variant_metadata(variant))
     metadata["obr_prune_score"] = prune_score
     metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
+    if schedule_tag:
+        metadata["weight_schedule_tag"] = schedule_tag
     cfg["metadata"] = metadata
     return cfg
+
+
+def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        loaded = json.load(handle)
+    modules = loaded.get("modules") if isinstance(loaded, dict) else None
+    if not isinstance(modules, dict):
+        raise ValueError(f"Expected {{'modules': {{...}}}} in {path}")
+
+    grouped: dict[tuple[int, bool, int], list[str]] = {}
+    for module_name, spec in modules.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid schedule entry for {module_name}: {spec!r}")
+        n_bit = int(spec["n_bit"])
+        symmetric = bool(spec.get("symmetric", False))
+        group_size = int(spec.get("group_size", 64))
+        grouped.setdefault((n_bit, symmetric, group_size), []).append(str(module_name))
+
+    groups: list[dict[str, Any]] = []
+    for (n_bit, symmetric, group_size), module_names in sorted(grouped.items()):
+        if n_bit == 4 and not symmetric and group_size == 64:
+            continue
+        groups.append(
+            {
+                "name": f"{_slugify(tag or path.stem)}_w{n_bit}_g{group_size}",
+                "weights": {
+                    "n_bit": n_bit,
+                    "symmetric": symmetric,
+                    "granularity": {
+                        "type": "block",
+                        "axis": 0,
+                        "block_size": group_size,
+                    },
+                },
+                "match": {
+                    "patterns": sorted(module_names),
+                },
+            }
+        )
+
+    return {
+        "source": "json",
+        "file": str(path),
+        "variant": _slugify(tag or path.stem),
+        "default": {
+            "weights": {
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {
+                    "type": "block",
+                    "axis": 0,
+                    "block_size": 64,
+                },
+            }
+        },
+        "groups": groups,
+    }
+
+
+def _slugify(value: str) -> str:
+    result = []
+    for char in value.lower():
+        if char.isalnum():
+            result.append(char)
+        elif result and result[-1] != "_":
+            result.append("_")
+    return "".join(result).strip("_")
 
 
 def _data_config(*, variant: dict[str, Any], view_dir: Path, ctx_len: int) -> dict[str, Any]:

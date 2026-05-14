@@ -49,6 +49,8 @@ EVAL_PROFILE="${EVAL_PROFILE:-light}"
 CTX_LEN="${CTX_LEN:-5120}"
 HESSIAN_AGGREGATION="${HESSIAN_AGGREGATION:-token}"
 PRUNE_SCORE="${PRUNE_SCORE:-schur}"
+WEIGHT_SCHEDULE_JSON="${WEIGHT_SCHEDULE_JSON:-}"
+WEIGHT_SCHEDULE_TAG="${WEIGHT_SCHEDULE_TAG:-}"
 VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/views}"
 CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/eval_configs/obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
 SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
@@ -64,6 +66,12 @@ IFS=',' read -r -a VARIANTS <<< "${VARIANT_SPEC}"
 for variant in "${VARIANTS[@]}"; do
   GENERATOR_ARGS+=(--variant "${variant}")
 done
+if [ -n "${WEIGHT_SCHEDULE_JSON}" ]; then
+  GENERATOR_ARGS+=(--weight-schedule-json "${WEIGHT_SCHEDULE_JSON}")
+fi
+if [ -n "${WEIGHT_SCHEDULE_TAG}" ]; then
+  GENERATOR_ARGS+=(--weight-schedule-tag "${WEIGHT_SCHEDULE_TAG}")
+fi
 
 mapfile -t CONFIGS < <(
   "${PYTHON}" scripts/build_explicit_calibration_eval_configs.py \
