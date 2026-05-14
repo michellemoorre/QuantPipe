@@ -53,6 +53,12 @@ def main() -> int:
     parser.add_argument("--conversation-turns", type=int, default=None)
     parser.add_argument("--min-trace-chars", type=int, default=0)
     parser.add_argument("--min-user-chars", type=int, default=40)
+    parser.add_argument(
+        "--stop-on-openai-quota",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stop the run on insufficient_quota instead of marking every remaining trace rejected.",
+    )
     parser.add_argument("--max-traces", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
@@ -107,9 +113,17 @@ def main() -> int:
     usage_totals: Counter[str] = Counter()
 
     with output_path.open("a" if args.resume else "w", encoding="utf-8") as handle:
-        for card in cards:
+        for card_index, card in enumerate(cards, start=1):
             trace_id = str(card["trace_id"])
             if trace_id in existing_ids:
+                print_progress(
+                    event="trace_skip_existing",
+                    trace_id=trace_id,
+                    index=card_index,
+                    total=len(cards),
+                    valid=len(generated),
+                    rejected=len(rejected),
+                )
                 continue
             try:
                 trace, usage = generate_trace(
@@ -127,12 +141,50 @@ def main() -> int:
                 quality = trace["quality"]
                 if not quality["valid"]:
                     rejected.append({"trace_id": trace_id, "reasons": quality["reasons"]})
+                    print_progress(
+                        event="trace_rejected",
+                        trace_id=trace_id,
+                        index=card_index,
+                        total=len(cards),
+                        valid=len(generated),
+                        rejected=len(rejected),
+                        reasons=quality["reasons"],
+                    )
                     continue
                 handle.write(json.dumps(trace, ensure_ascii=False) + "\n")
                 handle.flush()
                 generated.append(trace)
+                print_progress(
+                    event="trace_valid",
+                    trace_id=trace_id,
+                    index=card_index,
+                    total=len(cards),
+                    valid=len(generated),
+                    rejected=len(rejected),
+                    trace_chars=len(render_plain_transcript(trace)),
+                )
             except Exception as exc:
-                rejected.append({"trace_id": trace_id, "error": str(exc)})
+                error = str(exc)
+                rejected.append({"trace_id": trace_id, "error": error})
+                print_progress(
+                    event="trace_error",
+                    trace_id=trace_id,
+                    index=card_index,
+                    total=len(cards),
+                    valid=len(generated),
+                    rejected=len(rejected),
+                    error=redact_error(error),
+                )
+                if args.stop_on_openai_quota and is_openai_quota_error(exc):
+                    print_progress(
+                        event="stop_openai_quota",
+                        trace_id=trace_id,
+                        index=card_index,
+                        total=len(cards),
+                        valid=len(generated),
+                        rejected=len(rejected),
+                    )
+                    break
 
     report = build_report(
         traces=[*read_jsonl(output_path)],
@@ -270,6 +322,19 @@ def parse_user_simulator_json(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(checks, list):
         raise ValueError("OpenAI user simulator returned missing intended_checks.")
     return parsed
+
+
+def is_openai_quota_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "insufficient_quota" in text or "exceeded your current quota" in text
+
+
+def redact_error(error: str, *, max_chars: int = 500) -> str:
+    return error[:max_chars]
+
+
+def print_progress(**payload: Any) -> None:
+    print(json.dumps({"event": "gpt55_multiturn_trace_farm", **payload}, ensure_ascii=False), flush=True)
 
 
 def build_user_prompt(
