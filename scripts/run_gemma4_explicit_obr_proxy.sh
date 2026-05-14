@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VARIANT_SPEC="${1:-U_light_logdet128_joint_multiscale}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+REPO_ROOT="${REPO_ROOT:-}"
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
+MISC_ROOT="${MISC_ROOT:-${WORKSPACE_ROOT}/misc}"
+WORKSPACE_ENV_PATH="${WORKSPACE_ENV_PATH:-${MISC_ROOT}/.local/.env}"
+WORKSPACE_VENV="${WORKSPACE_VENV:-${MISC_ROOT}/.venv}"
+DEFAULT_RUNS_ROOT="${WORKSPACE_ROOT}/logs"
+
+if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+  DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+fi
+
+if [ -z "${REPO_ROOT}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+
+if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
+  # shellcheck disable=SC1091
+  . /etc/profile.d/torsionquant_workspace.sh
+elif [ -f "${WORKSPACE_ENV_PATH}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${WORKSPACE_ENV_PATH}"
+  set +a
+fi
+
+export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
+export WORKSPACE_VENV="${WORKSPACE_VENV}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${MISC_ROOT}/cache/uv}"
+
+if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
+  echo "Missing ${WORKSPACE_VENV}/bin/python"
+  echo "Run bash scripts/setup_thestage_container.sh once on this container first."
+  exit 1
+fi
+
+cd "${REPO_ROOT}"
+
+PYTHON="${WORKSPACE_VENV}/bin/python"
+EVAL_PROFILE="${EVAL_PROFILE:-light}"
+CTX_LEN="${CTX_LEN:-5120}"
+HESSIAN_AGGREGATION="${HESSIAN_AGGREGATION:-token}"
+PRUNE_SCORE="${PRUNE_SCORE:-schur}"
+VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/views}"
+CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/eval_configs/obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
+SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
+BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_obr_qep_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_checkpoint_dist_proxy_standard.yaml}"
+RUN_PREFIX="${RUN_PREFIX:-gemma4_e4b_it_bf16_obr_q4_attention_qsafe_gptq_qep_q5_to_q4_gs64_ultimate}"
+OBR_KEY_PREFIX="${OBR_KEY_PREFIX:-obr_q4_attention_qsafe_ultimate}"
+QUANT_KEY_PREFIX="${QUANT_KEY_PREFIX:-gptq_qep_q5_to_q4_gs64_after_obr_ultimate}"
+
+mkdir -p "${CONFIG_DIR}" "${SUMMARY_DIR}"
+
+GENERATOR_ARGS=()
+IFS=',' read -r -a VARIANTS <<< "${VARIANT_SPEC}"
+for variant in "${VARIANTS[@]}"; do
+  GENERATOR_ARGS+=(--variant "${variant}")
+done
+
+mapfile -t CONFIGS < <(
+  "${PYTHON}" scripts/build_explicit_calibration_eval_configs.py \
+    --mode obr \
+    --variant-manifest "${VIEW_DIR}/variant_manifest.json" \
+    --base-config "${BASE_CONFIG}" \
+    --output-dir "${CONFIG_DIR}" \
+    --view-dir "${VIEW_DIR}" \
+    "${GENERATOR_ARGS[@]}" \
+    --ctx-len "${CTX_LEN}" \
+    --eval-profile "${EVAL_PROFILE}" \
+    --run-prefix "${RUN_PREFIX}" \
+    --obr-key-prefix "${OBR_KEY_PREFIX}" \
+    --quant-key-prefix "${QUANT_KEY_PREFIX}" \
+    --hessian-aggregation "${HESSIAN_AGGREGATION}" \
+    --prune-score "${PRUNE_SCORE}" \
+    --manifest "${CONFIG_DIR}/manifest.json"
+)
+
+if [ "${#CONFIGS[@]}" -eq 0 ]; then
+  echo "No configs were generated for variants ${VARIANT_SPEC}"
+  exit 1
+fi
+
+for config_path in "${CONFIGS[@]}"; do
+  echo "Running ${config_path}"
+  bash scripts/run_thestage_pipeline.sh "${config_path}" "$@"
+done
+
+"${PYTHON}" scripts/summarize_joint_multiscale_kl.py \
+  --manifest "${CONFIG_DIR}/manifest.json" \
+  --runs-root "${TORSIONQUANT_RUNS_ROOT}" \
+  --view-report "${VIEW_DIR}/calibration_view_report.json" \
+  --output-dir "${SUMMARY_DIR}" \
+  --title "Gemma4 Ultimate OBR ${PRUNE_SCORE} + GPTQ ${HESSIAN_AGGREGATION} ${EVAL_PROFILE} Proxy" \
+  --calibration-note "Explicit calibration view variant(s) from ${VIEW_DIR}; usually joint multiscale for target OBR." \
+  --hessian-note "Post-OBR GPTQ Hessian aggregation is ${HESSIAN_AGGREGATION}; OBR pruning score is ${PRUNE_SCORE}." \
+  --quant-note "OBR q4 attention qsafe followed by GPTQ+QEP q5->q4, group size 64." \
+  --eval-note "distribution_proxy profile ${EVAL_PROFILE}." \
+  --markdown-name "obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md" \
+  --csv-name "obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.csv"
+
+sed -n '1,120p' "${SUMMARY_DIR}/obr_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md"
