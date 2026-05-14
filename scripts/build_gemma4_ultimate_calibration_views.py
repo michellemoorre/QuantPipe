@@ -922,17 +922,73 @@ def build_multiscale_from_views(
         }
         for view in views
     ]
-    result = build_joint_multiscale_packed_calibration_views(
-        atoms,
-        view_prefix=view_prefix,
-        scales=scales,
-        token_counter=codec.count,
-        token_slicer=codec.slice_text,
-        separator=separator,
-        selection_policy="highest_fill",
-        reuse_atoms_across_scales=True,
-    )
-    return result.views
+    if not atoms:
+        return []
+
+    source_counts = Counter(str(atom["source"]) for atom in atoms)
+    ratios = {source: count / len(atoms) for source, count in source_counts.items()}
+    grouped_atoms: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for atom in atoms:
+        grouped_atoms[str(atom["source"])].append(atom)
+
+    selected: list[CalibrationView] = []
+    for scale_index, (ctx_len, requested) in enumerate(scales):
+        candidates_by_source: dict[str, list[CalibrationView]] = {}
+        for source, source_atoms in sorted(grouped_atoms.items()):
+            result = build_calibration_views(
+                source_atoms,
+                view_prefix=f"{view_prefix}_{source}_ctx{ctx_len}",
+                ctx_len=ctx_len,
+                token_counter=codec.count,
+                token_slicer=codec.slice_text,
+                separator=separator,
+                max_windows=None,
+                selection_policy="highest_fill",
+            )
+            candidates_by_source[source] = result.views
+
+        targets = source_targets(
+            {source: len(candidates) for source, candidates in candidates_by_source.items()},
+            requested,
+            ratios,
+        )
+        scale_selected: list[CalibrationView] = []
+        used_hashes: set[str] = set()
+        for source, target in sorted(targets.items()):
+            for view in candidates_by_source[source][:target]:
+                if view.text_hash in used_hashes:
+                    continue
+                scale_selected.append(view)
+                used_hashes.add(view.text_hash)
+
+        if len(scale_selected) < requested:
+            for source in sorted(candidates_by_source):
+                for view in candidates_by_source[source]:
+                    if view.text_hash in used_hashes:
+                        continue
+                    scale_selected.append(view)
+                    used_hashes.add(view.text_hash)
+                    if len(scale_selected) >= requested:
+                        break
+                if len(scale_selected) >= requested:
+                    break
+
+        for view in scale_selected[:requested]:
+            selected.append(
+                with_metadata(
+                    view,
+                    {
+                        "joint_multiscale": True,
+                        "scale_index": scale_index,
+                        "scale_ctx_len": ctx_len,
+                        "scale_requested_windows": requested,
+                        "scale_selection_policy": "source_ratio_preserving_highest_fill",
+                        "reuse_atoms_across_scales": True,
+                    },
+                )
+            )
+
+    return reindex_views(selected, view_prefix=view_prefix)
 
 
 def with_metadata(view: CalibrationView, extra: dict[str, Any]) -> CalibrationView:
