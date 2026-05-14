@@ -33,7 +33,7 @@ The user messages must be diverse, constraint-heavy, and natural. They should st
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate short multi-turn Gemma4 calibration traces with GPT-5.5 as user simulator."
+        description="Generate multi-turn Gemma4 calibration traces with GPT-5.5 as user simulator."
     )
     parser.add_argument("--trace-cards", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -49,6 +49,10 @@ def main() -> int:
     parser.add_argument("--gemma-temperature", type=float, default=1.0)
     parser.add_argument("--gemma-top-p", type=float, default=0.95)
     parser.add_argument("--gemma-top-k", type=int, default=64)
+    parser.add_argument("--gemma-repetition-penalty", type=float, default=1.0)
+    parser.add_argument("--conversation-turns", type=int, default=None)
+    parser.add_argument("--min-trace-chars", type=int, default=0)
+    parser.add_argument("--min-user-chars", type=int, default=40)
     parser.add_argument("--max-traces", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
@@ -95,6 +99,7 @@ def main() -> int:
         temperature=args.gemma_temperature,
         top_p=args.gemma_top_p,
         top_k=args.gemma_top_k,
+        repetition_penalty=args.gemma_repetition_penalty,
     )
     existing_ids = read_existing_trace_ids(output_path) if args.resume else set()
     generated: list[dict[str, Any]] = []
@@ -114,6 +119,9 @@ def main() -> int:
                     openai_reasoning_effort=args.openai_reasoning_effort,
                     openai_max_output_tokens=args.openai_max_output_tokens,
                     gemma=gemma,
+                    conversation_turns=args.conversation_turns,
+                    min_trace_chars=args.min_trace_chars,
+                    min_user_chars=args.min_user_chars,
                 )
                 usage_totals.update(usage)
                 quality = trace["quality"]
@@ -149,44 +157,32 @@ def generate_trace(
     openai_reasoning_effort: str,
     openai_max_output_tokens: int,
     gemma: "GemmaGenerator",
+    conversation_turns: int | None,
+    min_trace_chars: int,
+    min_user_chars: int,
 ) -> tuple[dict[str, Any], Counter[str]]:
     usage_totals: Counter[str] = Counter()
-    user1_body = call_user_simulator(
-        client=openai_client,
-        model=openai_model,
-        reasoning_effort=openai_reasoning_effort,
-        max_output_tokens=openai_max_output_tokens,
-        prompt=build_user1_prompt(card),
-    )
-    usage_totals.update(flatten_usage(user1_body.get("usage") or {}))
-    user1_payload = parse_user_simulator_json(user1_body)
-    user1 = normalize_text(str(user1_payload["user_message"]))
+    turns = int(conversation_turns or card.get("turn_count") or 2)
+    if turns < 2:
+        raise ValueError("conversation_turns must be at least 2.")
 
-    assistant1_payload = gemma.generate(
-        messages=[message("user", user1, 1, "gpt_user_simulator")],
-        enable_thinking=bool(card["thinking"]),
-    )
-    assistant1 = normalize_text(assistant1_payload["text"])
+    messages: list[dict[str, Any]] = []
+    for turn in range(1, turns + 1):
+        user_body = call_user_simulator(
+            client=openai_client,
+            model=openai_model,
+            reasoning_effort=openai_reasoning_effort,
+            max_output_tokens=openai_max_output_tokens,
+            prompt=build_user_prompt(card=card, turn=turn, prior_messages=messages),
+        )
+        usage_totals.update(flatten_usage(user_body.get("usage") or {}))
+        user_payload = parse_user_simulator_json(user_body)
+        user_text = normalize_text(str(user_payload["user_message"]))
+        messages.append(message("user", user_text, turn, "gpt_user_simulator"))
 
-    user2_body = call_user_simulator(
-        client=openai_client,
-        model=openai_model,
-        reasoning_effort=openai_reasoning_effort,
-        max_output_tokens=openai_max_output_tokens,
-        prompt=build_user2_prompt(card=card, user1=user1, assistant1=assistant1),
-    )
-    usage_totals.update(flatten_usage(user2_body.get("usage") or {}))
-    user2_payload = parse_user_simulator_json(user2_body)
-    user2 = normalize_text(str(user2_payload["user_message"]))
-
-    messages = [
-        message("user", user1, 1, "gpt_user_simulator"),
-        message("assistant", assistant1, 1, "gemma4_bf16", assistant1_payload),
-        message("user", user2, 2, "gpt_user_simulator"),
-    ]
-    assistant2_payload = gemma.generate(messages=messages, enable_thinking=bool(card["thinking"]))
-    assistant2 = normalize_text(assistant2_payload["text"])
-    messages.append(message("assistant", assistant2, 2, "gemma4_bf16", assistant2_payload))
+        assistant_payload = gemma.generate(messages=messages, enable_thinking=bool(card["thinking"]))
+        assistant_text = normalize_text(assistant_payload["text"])
+        messages.append(message("assistant", assistant_text, turn, "gemma4_bf16", assistant_payload))
 
     trace = {
         "schema_version": SCHEMA_VERSION,
@@ -198,14 +194,19 @@ def generate_trace(
         "messages": messages,
         "generation": {
             "openai_model_requested": openai_model,
-            "openai_user1_model": user1_body.get("model"),
-            "openai_user2_model": user2_body.get("model"),
+            "openai_model": openai_model,
             "openai_reasoning_effort": openai_reasoning_effort,
             "gemma_model": gemma.model_id,
             "gemma_sampling": gemma.sampling_config(),
+            "conversation_turns": turns,
         },
     }
-    trace["quality"] = score_trace_quality(trace)
+    trace["quality"] = score_trace_quality(
+        trace,
+        expected_turns=turns,
+        min_trace_chars=min_trace_chars,
+        min_user_chars=min_user_chars,
+    )
     trace["text_hash"] = hashlib.sha1(render_plain_transcript(trace).encode("utf-8")).hexdigest()
     return trace, usage_totals
 
@@ -271,36 +272,82 @@ def parse_user_simulator_json(body: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
-def build_user1_prompt(card: dict[str, Any]) -> str:
+def build_user_prompt(
+    *,
+    card: dict[str, Any],
+    turn: int,
+    prior_messages: list[dict[str, Any]],
+) -> str:
+    target_user_words = format_range(card.get("target_user_words"), default="80-160")
+    target_assistant_words = format_range(card.get("target_assistant_words"), default="140-260")
+    rules = [
+        "Write only the user's next message, not an answer.",
+        "Make the request natural, specific, and constraint-heavy.",
+        f"Aim for roughly {target_user_words} words in this user message.",
+        f"Ask the assistant for an answer around {target_assistant_words} words unless the trace card format makes a shorter exact answer necessary.",
+        "Use the trace card as the target style and keep the topic coherent.",
+        "Include explicit, checkable constraints matching constraints_count.",
+        "Prefer constraints that affect visible formatting, token choices, ordering, casing, punctuation, multilingual fragments, or schema validity.",
+        "Avoid generic thanks, praise, filler, and repeated opening phrases.",
+    ]
+    if turn == 1:
+        task = "Generate the first user message for a multi-turn assistant conversation."
+        rules.append("The request should make sense before any assistant response exists.")
+    else:
+        task = f"Generate user follow-up message {turn} for the same conversation."
+        rules.extend(
+            [
+                "Reference or revise the assistant's prior answer.",
+                "Preserve most prior constraints while adding or tightening at least one explicit constraint.",
+                "Make the follow-up interact with a previous constraint rather than starting a new task.",
+            ]
+        )
+
     payload = {
-        "task": "Generate the first user message for a two-turn assistant conversation.",
-        "rules": [
-            "Write only a user message, not an answer.",
-            "Make the user request natural but constraint-heavy.",
-            "Use the trace card exactly as the target style.",
-            "Include explicit, checkable constraints matching constraints_count.",
-            "The request should make sense before any assistant response exists.",
-        ],
+        "task": task,
+        "rules": rules,
+        "bucket_guidance": bucket_guidance(str(card.get("primary_bucket") or "")),
         "trace_card": card,
+        "prior_messages": compact_prior_messages(prior_messages),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-def build_user2_prompt(*, card: dict[str, Any], user1: str, assistant1: str) -> str:
-    payload = {
-        "task": "Generate the second user message in a two-turn conversation.",
-        "rules": [
-            "Write only the user's follow-up message, not an answer.",
-            "The follow-up must reference or revise the assistant's prior answer.",
-            "Keep the same topic and preserve most original constraints.",
-            "Add or tighten one explicit, checkable constraint.",
-            "Avoid generic thanks, praise, or social filler.",
-        ],
-        "trace_card": card,
-        "first_user_message": user1,
-        "assistant_response": assistant1,
+def format_range(value: Any, *, default: str) -> str:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return f"{int(value[0])}-{int(value[1])}"
+    return default
+
+
+def compact_prior_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    compact: list[dict[str, str]] = []
+    for row in messages[-4:]:
+        content = normalize_text(str(row.get("content") or ""))
+        compact.append(
+            {
+                "role": str(row.get("role") or ""),
+                "content": content[:4000],
+            }
+        )
+    return compact
+
+
+def bucket_guidance(bucket: str) -> str:
+    guidance = {
+        "length": "Use exact word, sentence, paragraph, or character-count constraints.",
+        "keywords": "Require phrases in specific positions and combine with at least one formatting constraint.",
+        "forbidden_words": "Ban common words, phrases, punctuation, or formatting choices.",
+        "json": "Ask for strict JSON with key ordering, value types, and no extra text.",
+        "markdown": "Ask for headings, bullets, tables, fenced blocks, or checklists.",
+        "numbered_format": "Ask for exact numbering, labels, ordering, or section counts.",
+        "punctuation_casing": "Constrain capitalization, punctuation, symbols, or line endings.",
+        "multilingual_structural": "Mix English with short non-English fragments while keeping the task natural.",
+        "nested_schema": "Use nested JSON or YAML-like structure with required keys and forbidden extra keys.",
+        "table_markdown": "Use Markdown tables with exact columns, row counts, and cell-level rules.",
+        "code_config": "Use code, SQL, YAML, TOML, CLI flags, or regex-like delimiters.",
+        "revision_memory": "Make later turns preserve earlier constraints while changing structure or adding edge cases.",
     }
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return guidance.get(bucket, "Combine format, length, lexical, and ordering constraints.")
 
 
 class GemmaGenerator:
@@ -314,6 +361,7 @@ class GemmaGenerator:
         temperature: float,
         top_p: float,
         top_k: int,
+        repetition_penalty: float,
     ) -> None:
         self.model_id = model_id
         self.device = device
@@ -321,6 +369,7 @@ class GemmaGenerator:
         self.temperature = temperature
         self.top_p = top_p
         self.top_k = top_k
+        self.repetition_penalty = repetition_penalty
         self.tokenizer, self.template_owner, self.model = self._load(
             model_id=model_id,
             dtype_name=dtype_name,
@@ -377,6 +426,7 @@ class GemmaGenerator:
                 temperature=self.temperature,
                 top_p=self.top_p,
                 top_k=self.top_k,
+                repetition_penalty=self.repetition_penalty,
                 pad_token_id=self._pad_token_id(),
                 eos_token_id=getattr(self.model.generation_config, "eos_token_id", None),
             )
@@ -405,6 +455,7 @@ class GemmaGenerator:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
+            "repetition_penalty": self.repetition_penalty,
         }
 
 
@@ -469,27 +520,41 @@ def message(
     return payload
 
 
-def score_trace_quality(trace: dict[str, Any]) -> dict[str, Any]:
+def score_trace_quality(
+    trace: dict[str, Any],
+    *,
+    expected_turns: int | None = None,
+    min_trace_chars: int = 0,
+    min_user_chars: int = 40,
+) -> dict[str, Any]:
     reasons: list[str] = []
     messages = trace.get("messages") or []
-    if len(messages) != 4:
-        reasons.append("expected_four_messages")
-    for row in messages:
+    if expected_turns is not None and len(messages) != expected_turns * 2:
+        reasons.append(f"expected_{expected_turns * 2}_messages")
+    if len(messages) < 4 or len(messages) % 2 != 0:
+        reasons.append("expected_even_multiturn_messages")
+    for index, row in enumerate(messages, start=1):
         content = str(row.get("content") or "").strip()
         if not content:
             reasons.append(f"empty_{row.get('role')}_{row.get('turn')}")
-        if row.get("role") == "user" and len(content) < 40:
+        expected_role = "user" if index % 2 == 1 else "assistant"
+        if row.get("role") != expected_role:
+            reasons.append(f"bad_role_{index}")
+        if row.get("role") == "user" and len(content) < min_user_chars:
             reasons.append(f"short_user_{row.get('turn')}")
         if row.get("role") == "assistant" and len(content) < 40:
             reasons.append(f"short_assistant_{row.get('turn')}")
         generation = row.get("generation") or {}
         if generation.get("truncated"):
             reasons.append(f"truncated_assistant_{row.get('turn')}")
+    rendered = render_plain_transcript(trace)
+    if min_trace_chars > 0 and len(rendered) < min_trace_chars:
+        reasons.append("short_trace")
     return {
         "valid": not reasons,
         "reasons": reasons,
         "message_char_lengths": [len(str(row.get("content") or "")) for row in messages],
-        "non_ascii_ratio": non_ascii_ratio(render_plain_transcript(trace)),
+        "non_ascii_ratio": non_ascii_ratio(rendered),
     }
 
 

@@ -7,6 +7,7 @@ from pipeline.data.views import build_calibration_views
 from scripts.build_calibration_view_eval_configs import _build_config, _select_variants
 from scripts.build_gemma4_multiturn_trace_calibration_views import (
     annotate_views,
+    build_trace_views,
     render_multiturn_trace,
 )
 from scripts.build_gemma4_multiturn_trace_cards import build_multiturn_trace_cards
@@ -37,6 +38,26 @@ def test_multiturn_trace_cards_use_balanced_bucket_and_thinking_quotas() -> None
     assert all(card["turn_count"] == 2 for card in cards)
 
 
+def test_rich_multiturn_trace_cards_are_longer_and_three_turn_ready() -> None:
+    cards = build_multiturn_trace_cards(
+        n_candidates=72,
+        seed=11,
+        candidates_per_bucket=6,
+        profile="rich",
+        trace_id_prefix="mt_rich_v2",
+        conversation_turns=3,
+    )
+
+    assert len(cards) == 72
+    assert len(Counter(card["primary_bucket"] for card in cards)) == 12
+    assert set(Counter(card["primary_bucket"] for card in cards).values()) == {6}
+    assert Counter(card["thinking"] for card in cards) == {False: 48, True: 24}
+    assert all(card["turn_count"] == 3 for card in cards)
+    assert all(card["profile"] == "rich_v2" for card in cards)
+    assert all(card["constraints_count"] >= 4 for card in cards)
+    assert all(card["trace_id"].startswith("mt_rich_v2_") for card in cards)
+
+
 def test_multiturn_selection_keeps_four_per_bucket_with_one_thinking() -> None:
     cards = build_multiturn_trace_cards(n_candidates=48, seed=11)
     candidates = [synthetic_trace(card) for card in cards]
@@ -47,6 +68,24 @@ def test_multiturn_selection_keeps_four_per_bucket_with_one_thinking() -> None:
     assert set(report["bucket_counts"].values()) == {4}
     assert report["thinking_counts"] == {"false": 24, "true": 8}
     assert all(row["reasons"] == ["not_selected"] for row in rejected)
+
+
+def test_multiturn_selection_accepts_three_turn_traces() -> None:
+    cards = build_multiturn_trace_cards(
+        n_candidates=72,
+        seed=11,
+        candidates_per_bucket=6,
+        profile="rich",
+        conversation_turns=3,
+    )
+    candidates = [synthetic_trace(card) for card in cards]
+
+    selected, _rejected, report = select_traces(candidates, per_bucket=5, thinking_per_bucket=1)
+
+    assert len(selected) == 60
+    assert set(report["bucket_counts"].values()) == {5}
+    assert report["thinking_counts"] == {"false": 48, "true": 12}
+    assert all(len(trace["messages"]) == 6 for trace in selected)
 
 
 def test_multiturn_selection_rejects_truncated_assistant() -> None:
@@ -90,6 +129,26 @@ def test_multiturn_view_builder_renders_full_transcript_before_packing() -> None
     assert "assistant:" in views[0].text
     assert views[0].metadata["trace_bucket_counts"] == {"json": 1}
     assert views[0].metadata["trace_thinking_counts"] == {"true": 1}
+
+
+def test_unpacked_multiturn_trace_views_keep_traces_separate() -> None:
+    codec = FakeMultiTurnCodec()
+    cards = build_multiturn_trace_cards(n_candidates=48, seed=11)
+    atoms = [render_multiturn_trace(synthetic_trace(card), codec=codec) for card in cards[:2]]
+
+    result = build_trace_views(
+        atoms,
+        view_prefix="M0_gpt55_gemma4_multiturn_trace_only_5120",
+        ctx_len=128,
+        codec=codec,
+        separator="\n\n",
+        max_windows=None,
+        trace_packing_policy="unpacked",
+    )
+
+    assert len(result.views) == 2
+    assert all(view.view_type == "atomic_full" for view in result.views)
+    assert all(len(view.atomic_ids) == 1 for view in result.views)
 
 
 def test_multiturn_variants_are_registered_for_config_builder() -> None:
@@ -143,46 +202,43 @@ def test_multiturn_mixed_variant_config_uses_row_views_plain_format() -> None:
 
 
 def synthetic_trace(card: dict) -> dict:
-    messages = [
-        {
-            "role": "user",
-            "turn": 1,
-            "content": (
+    messages = []
+    for turn in range(1, int(card.get("turn_count") or 2) + 1):
+        if turn == 1:
+            user_content = (
                 "Draft a constrained response with exact formatting rules, required phrases, "
                 "and a clear ban on one common word."
-            ),
-            "generator": "gpt_user_simulator",
-        },
-        {
-            "role": "assistant",
-            "turn": 1,
-            "content": (
+            )
+            assistant_content = (
                 "Here is a structured answer that follows the requested formatting rules "
                 "and keeps each listed constraint visible."
-            ),
-            "generator": "gemma4_bf16",
-            "generation": {"truncated": False},
-        },
-        {
-            "role": "user",
-            "turn": 2,
-            "content": (
+            )
+        else:
+            user_content = (
                 "Revise that answer while preserving the same structure and add one extra "
-                "constraint about the final line."
-            ),
-            "generator": "gpt_user_simulator",
-        },
-        {
-            "role": "assistant",
-            "turn": 2,
-            "content": (
+                f"constraint about turn {turn} and the final line."
+            )
+            assistant_content = (
                 "Here is the revised structured answer with the added final-line constraint "
-                "while preserving the original format."
-            ),
-            "generator": "gemma4_bf16",
-            "generation": {"truncated": False},
-        },
-    ]
+                f"for turn {turn} while preserving the original format."
+            )
+        messages.extend(
+            [
+                {
+                    "role": "user",
+                    "turn": turn,
+                    "content": user_content,
+                    "generator": "gpt_user_simulator",
+                },
+                {
+                    "role": "assistant",
+                    "turn": turn,
+                    "content": assistant_content,
+                    "generator": "gemma4_bf16",
+                    "generation": {"truncated": False},
+                },
+            ]
+        )
     trace = {
         "schema_version": "gemma4_multiturn_trace_candidates_v0",
         "id": card["trace_id"],

@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 from pipeline.data.views import (  # noqa: E402
     CalibrationView,
     build_calibration_views,
+    build_unpacked_calibration_views,
 )
 from scripts.run_gemma4_multiturn_trace_farm import render_messages  # noqa: E402
 
@@ -44,6 +45,12 @@ def main() -> int:
     parser.add_argument("--trace-only-max-windows", type=int, default=None)
     parser.add_argument("--mixed-total-windows", type=int, default=22)
     parser.add_argument(
+        "--trace-packing-policy",
+        choices=["packed", "unpacked"],
+        default="packed",
+        help="Use unpacked to keep each rendered trace as its own calibration view when possible.",
+    )
+    parser.add_argument(
         "--multiscale-spec",
         default=None,
         help=(
@@ -69,27 +76,27 @@ def main() -> int:
         raise ValueError(f"{args.selected_traces} did not contain any selected traces.")
     atoms_by_id = {str(atom["id"]): atom for atom in rendered_atoms}
 
-    m0_result = build_calibration_views(
+    m0_result = build_trace_views(
         rendered_atoms,
         view_prefix=M0_VARIANT,
         ctx_len=args.ctx_len,
-        token_counter=codec.count,
-        token_slicer=codec.slice_text,
+        codec=codec,
         separator=args.separator,
         max_windows=args.trace_only_max_windows,
+        trace_packing_policy=args.trace_packing_policy,
     )
     m0_views = annotate_views(m0_result.views, component="gpt55_gemma4_multiturn", atoms_by_id=atoms_by_id)
     m0_path = args.output_dir / f"{M0_VARIANT}.jsonl"
     write_views(m0_path, m0_views)
 
-    trace_result = build_calibration_views(
+    trace_result = build_trace_views(
         rendered_atoms,
         view_prefix=f"{M1_VARIANT}_trace",
         ctx_len=args.ctx_len,
-        token_counter=codec.count,
-        token_slicer=codec.slice_text,
+        codec=codec,
         separator=args.separator,
         max_windows=args.mixed_total_windows,
+        trace_packing_policy=args.trace_packing_policy,
     )
     trace_views = annotate_views(
         trace_result.views,
@@ -132,6 +139,7 @@ def main() -> int:
             scales=scales,
             codec=codec,
             separator=args.separator,
+            trace_packing_policy=args.trace_packing_policy,
         )
         multiscale_path = args.output_dir / f"{M1_MULTISCALE_VARIANT}.jsonl"
         write_views(multiscale_path, multiscale_views)
@@ -240,6 +248,39 @@ def render_multiturn_trace(trace: dict[str, Any], *, codec: ChatCodec) -> dict[s
     }
 
 
+def build_trace_views(
+    atoms: list[dict[str, Any]],
+    *,
+    view_prefix: str,
+    ctx_len: int,
+    codec: ChatCodec,
+    separator: str,
+    max_windows: int | None,
+    trace_packing_policy: str,
+):
+    if trace_packing_policy == "packed":
+        return build_calibration_views(
+            atoms,
+            view_prefix=view_prefix,
+            ctx_len=ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            separator=separator,
+            max_windows=max_windows,
+        )
+    if trace_packing_policy == "unpacked":
+        return build_unpacked_calibration_views(
+            atoms,
+            view_prefix=view_prefix,
+            ctx_len=ctx_len,
+            token_counter=codec.count,
+            token_slicer=codec.slice_text,
+            max_windows=max_windows,
+            selection_policy="longest",
+        )
+    raise ValueError(f"Unsupported trace_packing_policy: {trace_packing_policy!r}")
+
+
 def annotate_views(
     views: list[CalibrationView],
     *,
@@ -322,21 +363,21 @@ def build_trace_first_multiscale_views(
     scales: list[tuple[int, int | None]],
     codec: ChatCodec,
     separator: str,
+    trace_packing_policy: str,
 ) -> tuple[list[CalibrationView], dict[str, Any]]:
     views: list[CalibrationView] = []
     scale_summaries: dict[str, Any] = {}
     scale_counts: dict[str, int] = {}
     trace_atoms_by_id = {str(atom["id"]): atom for atom in trace_atoms}
     for scale_index, (ctx_len, requested) in enumerate(scales):
-        trace_result = build_calibration_views(
+        trace_result = build_trace_views(
             trace_atoms,
             view_prefix=f"{view_prefix}_trace_ctx{ctx_len}",
             ctx_len=ctx_len,
-            token_counter=codec.count,
-            token_slicer=codec.slice_text,
+            codec=codec,
             separator=separator,
             max_windows=requested,
-            selection_policy="highest_fill",
+            trace_packing_policy=trace_packing_policy,
         )
         trace_views = [
             with_scale_metadata(
@@ -380,6 +421,7 @@ def build_trace_first_multiscale_views(
             "requested_windows": requested,
             "trace_windows": len(trace_views),
             "base_windows": len(base_views),
+            "trace_packing_policy": trace_packing_policy,
             "trace_summary": trace_result.summary,
             "base_summary": base_result.summary,
         }
@@ -397,6 +439,7 @@ def build_trace_first_multiscale_views(
         "token_max": token_lens[-1] if token_lens else None,
         "joint_multiscale": True,
         "packed": True,
+        "trace_packing_policy": trace_packing_policy,
         "selection_policy": "trace_first_then_base_highest_fill",
         "reuse_atoms_across_scales": True,
         "scales": scale_summaries,

@@ -22,6 +22,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--per-bucket", type=int, default=4)
     parser.add_argument("--thinking-per-bucket", type=int, default=1)
+    parser.add_argument("--min-trace-chars", type=int, default=0)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -30,9 +31,10 @@ def main() -> int:
         candidates,
         per_bucket=args.per_bucket,
         thinking_per_bucket=args.thinking_per_bucket,
+        min_trace_chars=args.min_trace_chars,
     )
 
-    selected_path = args.output_dir / "gemma4_multiturn_trace_selected32.jsonl"
+    selected_path = args.output_dir / f"gemma4_multiturn_trace_selected{len(selected)}.jsonl"
     rejected_path = args.output_dir / "gemma4_multiturn_trace_rejected.jsonl"
     report_json = args.output_dir / "gemma4_multiturn_trace_selection_report.json"
     report_md = args.output_dir / "gemma4_multiturn_trace_selection_report.md"
@@ -60,6 +62,7 @@ def select_traces(
     *,
     per_bucket: int,
     thinking_per_bucket: int,
+    min_trace_chars: int = 0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     if per_bucket <= 0:
         raise ValueError("per_bucket must be positive.")
@@ -70,7 +73,7 @@ def select_traces(
     rejected: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
     for trace in candidates:
-        reasons = rejection_reasons(trace)
+        reasons = rejection_reasons(trace, min_trace_chars=min_trace_chars)
         text_hash = trace.get("text_hash") or transcript_hash(trace)
         if text_hash in seen_hashes:
             reasons.append("duplicate_transcript")
@@ -124,6 +127,7 @@ def select_traces(
         "rejected_count": len(rejected),
         "per_bucket": per_bucket,
         "thinking_per_bucket": thinking_per_bucket,
+        "min_trace_chars": min_trace_chars,
         "bucket_counts": dict(sorted(Counter(trace["trace_card"]["primary_bucket"] for trace in selected).items())),
         "thinking_counts": dict(sorted(Counter(str(trace.get("thinking")).lower() for trace in selected).items())),
         "response_format_counts": dict(
@@ -134,7 +138,7 @@ def select_traces(
     return selected, rejected, report
 
 
-def rejection_reasons(trace: dict[str, Any]) -> list[str]:
+def rejection_reasons(trace: dict[str, Any], *, min_trace_chars: int = 0) -> list[str]:
     reasons: list[str] = []
     if not trace.get("trace_id"):
         reasons.append("missing_trace_id")
@@ -142,11 +146,11 @@ def rejection_reasons(trace: dict[str, Any]) -> list[str]:
     if not isinstance(card, dict) or not card.get("primary_bucket"):
         reasons.append("missing_trace_card")
     messages = trace.get("messages")
-    if not isinstance(messages, list) or len(messages) != 4:
-        reasons.append("expected_four_messages")
+    if not isinstance(messages, list) or len(messages) < 4 or len(messages) % 2 != 0:
+        reasons.append("expected_even_multiturn_messages")
         return reasons
-    expected_roles = ["user", "assistant", "user", "assistant"]
-    for index, (row, role) in enumerate(zip(messages, expected_roles), start=1):
+    for index, row in enumerate(messages, start=1):
+        role = "user" if index % 2 == 1 else "assistant"
         if row.get("role") != role:
             reasons.append(f"bad_role_{index}")
         content = str(row.get("content") or "").strip()
@@ -159,6 +163,8 @@ def rejection_reasons(trace: dict[str, Any]) -> list[str]:
         generation = row.get("generation") or {}
         if role == "assistant" and generation.get("truncated"):
             reasons.append(f"truncated_assistant_{index}")
+    if min_trace_chars > 0 and len(render_plain_transcript(trace)) < min_trace_chars:
+        reasons.append("short_trace")
     quality = trace.get("quality") or {}
     for reason in quality.get("reasons") or []:
         if reason not in reasons:
