@@ -357,6 +357,7 @@ def _apply_obr_target_profile(
             if isinstance(group, dict):
                 match = dict(group.get("match") or {})
                 match["allow_empty"] = True
+                match["allow_missing"] = True
                 group["match"] = match
         quant_cfg["weight_schedule"] = schedule_cfg
 
