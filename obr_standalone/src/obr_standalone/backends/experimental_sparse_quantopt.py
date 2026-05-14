@@ -177,10 +177,8 @@ def _find_channel_params_kept_only(quantizer, x, kept_mask) -> None:
 
 
 def _masked_minmax(values, mask, *, dim: int, keepdim: bool):
-    pos_inf = torch.full_like(values, float("inf"))
-    neg_inf = torch.full_like(values, float("-inf"))
-    xmin = values.masked_fill(~mask, pos_inf).amin(dim=dim, keepdim=keepdim)
-    xmax = values.masked_fill(~mask, neg_inf).amax(dim=dim, keepdim=keepdim)
+    xmin = values.masked_fill(~mask, float("inf")).amin(dim=dim, keepdim=keepdim)
+    xmax = values.masked_fill(~mask, float("-inf")).amax(dim=dim, keepdim=keepdim)
     empty = ~mask.any(dim=dim, keepdim=keepdim)
     xmin = torch.where(empty, torch.full_like(xmin, -1), xmin)
     xmax = torch.where(empty, torch.full_like(xmax, 1), xmax)
