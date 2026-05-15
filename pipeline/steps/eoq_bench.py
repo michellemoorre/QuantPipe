@@ -703,6 +703,12 @@ def _result_row(
         "oracle_top1_subset_is_current_frac": _scalar_or_none(
             stats.get("oracle_top1_subset_is_current_frac")
         ),
+        "oracle_current_delta_abs_max": _scalar_or_none(
+            stats.get("oracle_current_delta_abs_max")
+        ),
+        "oracle_invariant_violation_frac": _scalar_or_none(
+            stats.get("oracle_invariant_violation_frac")
+        ),
         "oracle_model_rank_of_oracle_subset_mean": _scalar_or_none(
             stats.get("oracle_model_rank_of_oracle_subset_mean")
         ),
