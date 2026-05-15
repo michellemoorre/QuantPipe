@@ -14,7 +14,7 @@ from obr_standalone.backends.eoq_joint1 import (
     _subset_ste_mask,
     _topk_mask,
 )
-from obr_standalone.backends.eoq_joint1_core import run_eoq_joint1_tensors
+from obr_standalone.backends.eoq_joint1_core import _oracle_subset_diagnostics, run_eoq_joint1_tensors
 from obr_standalone.config import BackendConfig
 from obr_standalone.backends._pcg_hvp_helpers import resolve_preconditioner_inv
 
@@ -214,6 +214,73 @@ def test_tensor_core_runs_with_subset70_parameterization():
     assert result.stats["mask_parameterization"] == "subset70"
     assert result.stats["active_zero_count"] == 0
     assert torch.isfinite(result.weight).all()
+
+
+def test_oracle_subset_diagnostics_reports_alignment_metrics():
+    torch.manual_seed(8)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 4), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=4)
+    logits = torch.randn(2, 2, 70)
+
+    stats = _oracle_subset_diagnostics(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        codes,
+        scales,
+        logits,
+        mask_parameterization="subset70",
+        group_size=4,
+        row_batch_size=1,
+        eps=1e-12,
+        subset_temperature=1.0,
+    )
+
+    assert 0.0 <= stats["oracle_improvable_group_frac"] <= 1.0
+    assert stats["oracle_best_gain_sum"] >= 0.0
+    assert stats["oracle_model_rank_of_oracle_subset_mean"] >= 1.0
+    assert 0.0 <= stats["oracle_model_prob_on_oracle_subset_mean"] <= 1.0
+
+
+def test_tensor_core_runs_with_oracle_diagnostics():
+    torch.manual_seed(9)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=1,
+        eoq_row_batch_size=2,
+        eoq_mask_parameterization="subset70",
+        eoq_init_logit_gap=6.0,
+        eoq_logit_noise=0.0,
+        eoq_trace_interval=1,
+        eoq_trace_hard_eval=True,
+        eoq_finalize_best_trace=True,
+        eoq_oracle_diagnostics=True,
+        eoq_oracle_row_batch_size=1,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=4,
+        compute_exact_baseline=False,
+    )
+
+    assert result.stats["oracle_diagnostics"] is True
+    assert result.stats["oracle_best_gain_sum"] >= 0.0
+    assert result.stats["oracle_best_gain_norm"] is not None
 
 
 def _spd_matrix(size: int) -> torch.Tensor:

@@ -80,6 +80,9 @@ class BackendConfig:
     eoq_finalize_best_trace: bool = False
     eoq_mask_parameterization: str = "coord"
     eoq_subset_temperature: float = 1.0
+    eoq_oracle_diagnostics: bool = False
+    eoq_oracle_row_batch_size: int = 64
+    eoq_oracle_eps: float = 1e-12
     eoq_inactive_target: str = "raw"
     eoq_compute_exact_baseline: bool = False
     kfac_g_mode: str = "identity"

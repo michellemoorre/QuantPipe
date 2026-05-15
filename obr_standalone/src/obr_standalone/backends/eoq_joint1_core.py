@@ -218,6 +218,151 @@ def _subset_margin_stats(
     }
 
 
+def _pearson_from_sums(
+    count: int,
+    sum_x: float,
+    sum_y: float,
+    sum_x2: float,
+    sum_y2: float,
+    sum_xy: float,
+) -> float | None:
+    if count <= 1:
+        return None
+    cov = sum_xy - sum_x * sum_y / float(count)
+    var_x = sum_x2 - sum_x * sum_x / float(count)
+    var_y = sum_y2 - sum_y * sum_y / float(count)
+    if var_x <= 0 or var_y <= 0:
+        return None
+    return float(cov / math.sqrt(var_x * var_y))
+
+
+def _corr_update(
+    accum: dict[str, float | int],
+    x: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    x64 = x.reshape(-1).double()
+    y64 = y.reshape(-1).double()
+    accum["count"] = int(accum["count"]) + int(x64.numel())
+    accum["sum_x"] = float(accum["sum_x"]) + float(x64.sum().item())
+    accum["sum_y"] = float(accum["sum_y"]) + float(y64.sum().item())
+    accum["sum_x2"] = float(accum["sum_x2"]) + float((x64 * x64).sum().item())
+    accum["sum_y2"] = float(accum["sum_y2"]) + float((y64 * y64).sum().item())
+    accum["sum_xy"] = float(accum["sum_xy"]) + float((x64 * y64).sum().item())
+
+
+def _empty_corr_accum() -> dict[str, float | int]:
+    return {
+        "count": 0,
+        "sum_x": 0.0,
+        "sum_y": 0.0,
+        "sum_x2": 0.0,
+        "sum_y2": 0.0,
+        "sum_xy": 0.0,
+    }
+
+
+@torch.no_grad()
+def _oracle_subset_diagnostics(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    logits: torch.Tensor,
+    *,
+    mask_parameterization: str,
+    group_size: int,
+    row_batch_size: int,
+    eps: float,
+    subset_temperature: float,
+) -> dict[str, float | int | None]:
+    block = 8
+    if int(group_size) % block != 0:
+        raise ValueError("EOQ oracle diagnostics require group_size divisible by 8.")
+    rows, columns = W.shape
+    groups = columns // block
+    patterns = _subset_patterns(W.device, W.dtype, block=block)
+    patterns_t = patterns.t().contiguous()
+    h_blocks = torch.stack(
+        [H[start : start + block, start : start + block] for start in range(0, columns, block)],
+        dim=0,
+    ).to(dtype=W.dtype)
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    target = W + delta
+    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
+    candidate_codes = _nearest_nonzero_codes(target / scale_expanded)
+    candidate_codes = torch.where(mask.bool(), codes.to(dtype=W.dtype), candidate_codes)
+    q_full = scale_expanded * candidate_codes
+    current_indices = _subset_indices_from_mask(mask, block=block)
+    batch_size = max(1, int(row_batch_size))
+    oracle_gain_chunks: list[torch.Tensor] = []
+    model_rank_chunks: list[torch.Tensor] = []
+    model_prob_chunks: list[torch.Tensor] = []
+    total_groups = rows * groups
+    improvable = 0
+    top1_current = 0
+    model_top1_matches = 0
+    model_corr = _empty_corr_accum()
+    linear_corr = _empty_corr_accum()
+    for start in range(0, rows, batch_size):
+        end = min(start + batch_size, rows)
+        row_slice = slice(start, end)
+        q_current = quantized[row_slice].reshape(end - start, groups, block)
+        q_candidates = q_full[row_slice].reshape(end - start, groups, block)
+        d = patterns.reshape(1, 1, patterns.shape[0], block) * q_candidates.unsqueeze(2)
+        d = d - q_current.unsqueeze(2)
+        residual_g = residual[row_slice].reshape(end - start, groups, block)
+        linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
+        quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
+        delta_loss = linear + 0.5 * quadratic
+        gain = -delta_loss
+        min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
+        best_gain = torch.clamp(-min_delta, min=0.0)
+        current_idx = current_indices[row_slice]
+        oracle_gain_chunks.append(best_gain.detach().float().cpu())
+        improvable += int((min_delta < -float(eps)).sum().item())
+        top1_current += int((oracle_idx == current_idx).sum().item())
+        if mask_parameterization == "subset70" and logits.ndim == 3:
+            model_scores = logits[row_slice].detach().float()
+        else:
+            coord_logits = logits[row_slice].detach().float().reshape(end - start, groups, block)
+            model_scores = coord_logits.matmul(patterns_t.float())
+        oracle_score = model_scores.gather(-1, oracle_idx.unsqueeze(-1)).squeeze(-1)
+        model_rank = 1 + (model_scores > oracle_score.unsqueeze(-1)).sum(dim=-1)
+        model_prob = torch.softmax(
+            model_scores / max(float(subset_temperature), 1e-6),
+            dim=-1,
+        ).gather(-1, oracle_idx.unsqueeze(-1)).squeeze(-1)
+        model_top1_matches += int((model_scores.argmax(dim=-1) == oracle_idx).sum().item())
+        model_rank_chunks.append(model_rank.detach().float().cpu())
+        model_prob_chunks.append(model_prob.detach().float().cpu())
+        _corr_update(model_corr, model_scores, gain)
+        _corr_update(linear_corr, -linear, gain)
+    best_gain_all = torch.cat(oracle_gain_chunks).float()
+    rank_all = torch.cat(model_rank_chunks).float()
+    prob_all = torch.cat(model_prob_chunks).float()
+    model_corr_value = _pearson_from_sums(**model_corr)
+    linear_corr_value = _pearson_from_sums(**linear_corr)
+    return {
+        "oracle_improvable_group_frac": float(improvable / max(total_groups, 1)),
+        "oracle_best_gain_sum": float(best_gain_all.sum().item()),
+        "oracle_best_gain_mean": float(best_gain_all.mean().item()),
+        "oracle_best_gain_median": float(torch.quantile(best_gain_all, 0.50).item()),
+        "oracle_best_gain_p95": float(torch.quantile(best_gain_all, 0.95).item()),
+        "oracle_best_gain_p99": float(torch.quantile(best_gain_all, 0.99).item()),
+        "oracle_top1_subset_is_current_frac": float(top1_current / max(total_groups, 1)),
+        "oracle_model_rank_of_oracle_subset_mean": float(rank_all.mean().item()),
+        "oracle_model_rank_of_oracle_subset_median": float(torch.quantile(rank_all, 0.50).item()),
+        "oracle_model_prob_on_oracle_subset_mean": float(prob_all.mean().item()),
+        "oracle_model_top1_matches_oracle_frac": float(model_top1_matches / max(total_groups, 1)),
+        "oracle_corr_model_logits_gain": model_corr_value,
+        "oracle_corr_soft_mask_direction_gain": linear_corr_value,
+    }
+
+
 @torch.no_grad()
 def _pcg_delta(
     W: torch.Tensor,
@@ -584,6 +729,9 @@ def run_eoq_joint1_tensors(
     preconditioner_inv = resolve_preconditioner_inv(H, backend_config.pcg_preconditioner)
     scale_refit_sweeps = int(backend_config.eoq_scale_refit_sweeps)
     inactive_target_mode = str(getattr(backend_config, "eoq_inactive_target", "raw"))
+    oracle_diagnostics = bool(getattr(backend_config, "eoq_oracle_diagnostics", False))
+    oracle_row_batch_size = int(getattr(backend_config, "eoq_oracle_row_batch_size", 64))
+    oracle_eps = float(getattr(backend_config, "eoq_oracle_eps", 1e-12))
     mask_parameterization = str(getattr(backend_config, "eoq_mask_parameterization", "coord"))
     mask_parameterization = mask_parameterization.lower()
     if mask_parameterization in {"coordinate", "coordinates"}:
@@ -695,6 +843,7 @@ def run_eoq_joint1_tensors(
     previous_trace_hard_loss = float(initial_pcg_loss)
     best_trace_mask: torch.Tensor | None = None
     best_trace_scales: torch.Tensor | None = None
+    best_trace_logits: torch.Tensor | None = None
     best_trace_step: int | None = None
     best_trace_hard_loss: float | None = None
     for step in range(steps):
@@ -858,6 +1007,8 @@ def run_eoq_joint1_tensors(
                         best_trace_step = int(step)
                         best_trace_mask = current_mask.detach().clone()
                         best_trace_scales = current_scales.detach().clone()
+                        if oracle_diagnostics:
+                            best_trace_logits = logits.detach().clone()
                     previous_trace_hard_loss = hard_loss
                     del current_delta, _trace_q, _trace_codes, _trace_scales
                 mask_trace.append(trace_row)
@@ -868,9 +1019,13 @@ def run_eoq_joint1_tensors(
     finalized_from_best_trace = False
     if steps == 0:
         best_mask = initial_mask.detach().bool().clone()
+        best_scales = initial_scales.detach().clone()
+        best_logits = logits.detach()
         best_step = -1
         final_quantized = _initial_pcg_q.detach().clone()
         final_codes = _initial_pcg_codes.detach().clone()
+        final_scales = initial_scales.detach().clone()
+        final_delta = initial_pcg_delta.detach().clone()
         final_loss = initial_pcg_loss
         final_s = 0.0
     else:
@@ -883,11 +1038,17 @@ def run_eoq_joint1_tensors(
             if finalize_best_trace and best_trace_mask is not None and best_trace_scales is not None:
                 best_mask = best_trace_mask.detach().bool().clone()
                 best_scales = best_trace_scales.detach().clone()
+                best_logits = (
+                    best_trace_logits.detach().clone()
+                    if best_trace_logits is not None
+                    else logits.detach()
+                )
                 best_step = int(best_trace_step)
                 finalized_from_best_trace = True
             else:
                 best_mask = last_mask
                 best_scales = last_scales
+                best_logits = logits.detach()
                 best_step = steps - 1
 
         final_start = time.perf_counter()
@@ -899,7 +1060,7 @@ def run_eoq_joint1_tensors(
             preconditioner_inv=preconditioner_inv,
             row_batch_size=row_batch_size,
         )
-        final_quantized, final_codes, _final_scales, final_loss = _evaluate_mask_with_scales(
+        final_quantized, final_codes, final_scales, final_loss = _evaluate_mask_with_scales(
             W,
             H,
             best_mask,
@@ -909,6 +1070,30 @@ def run_eoq_joint1_tensors(
             scale_refit_sweeps=scale_refit_sweeps,
         )
         final_s = time.perf_counter() - final_start
+
+    oracle_stats: dict[str, float | int | None] = {}
+    if oracle_diagnostics:
+        oracle_start = time.perf_counter()
+        oracle_stats = _oracle_subset_diagnostics(
+            W,
+            H,
+            best_mask,
+            final_delta,
+            final_quantized,
+            final_codes,
+            final_scales,
+            best_logits,
+            mask_parameterization=mask_parameterization,
+            group_size=group_size,
+            row_batch_size=oracle_row_batch_size,
+            eps=oracle_eps,
+            subset_temperature=subset_temperature,
+        )
+        oracle_stats["oracle_best_gain_norm"] = _normalized_loss(
+            float(oracle_stats["oracle_best_gain_sum"]),
+            reference_zero_loss,
+        )
+        oracle_stats["oracle_diagnostics_s"] = time.perf_counter() - oracle_start
 
     active_zero_count = int((final_codes[best_mask] == 0).sum().item())
     final_zero_count = int((final_quantized == 0).sum().item())
@@ -943,6 +1128,7 @@ def run_eoq_joint1_tensors(
         "pcg_preconditioner": str(backend_config.pcg_preconditioner),
         "mask_parameterization": mask_parameterization,
         "subset_temperature": subset_temperature if mask_parameterization == "subset70" else None,
+        "oracle_diagnostics": oracle_diagnostics,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (
             float(mask_trace[-1]["inactive_code_saturation_rate"]) if mask_trace else None
@@ -969,6 +1155,7 @@ def run_eoq_joint1_tensors(
             "total_s": time.perf_counter() - started,
         },
     }
+    stats.update(oracle_stats)
     if debug_sync and torch.cuda.is_available():
         torch.cuda.synchronize()
     return EOQJoint1TensorResult(weight=final_quantized, stats=stats)

@@ -690,6 +690,38 @@ def _result_row(
         "pcg_iters": int(stats.get("pcg_iters") or 0),
         "mask_parameterization": str(stats.get("mask_parameterization") or ""),
         "subset_temperature": _scalar_or_none(stats.get("subset_temperature")),
+        "oracle_diagnostics": bool(stats.get("oracle_diagnostics") or False),
+        "oracle_improvable_group_frac": _scalar_or_none(
+            stats.get("oracle_improvable_group_frac")
+        ),
+        "oracle_best_gain_sum": _scalar_or_none(stats.get("oracle_best_gain_sum")),
+        "oracle_best_gain_norm": _scalar_or_none(stats.get("oracle_best_gain_norm")),
+        "oracle_best_gain_mean": _scalar_or_none(stats.get("oracle_best_gain_mean")),
+        "oracle_best_gain_median": _scalar_or_none(stats.get("oracle_best_gain_median")),
+        "oracle_best_gain_p95": _scalar_or_none(stats.get("oracle_best_gain_p95")),
+        "oracle_best_gain_p99": _scalar_or_none(stats.get("oracle_best_gain_p99")),
+        "oracle_top1_subset_is_current_frac": _scalar_or_none(
+            stats.get("oracle_top1_subset_is_current_frac")
+        ),
+        "oracle_model_rank_of_oracle_subset_mean": _scalar_or_none(
+            stats.get("oracle_model_rank_of_oracle_subset_mean")
+        ),
+        "oracle_model_rank_of_oracle_subset_median": _scalar_or_none(
+            stats.get("oracle_model_rank_of_oracle_subset_median")
+        ),
+        "oracle_model_prob_on_oracle_subset_mean": _scalar_or_none(
+            stats.get("oracle_model_prob_on_oracle_subset_mean")
+        ),
+        "oracle_model_top1_matches_oracle_frac": _scalar_or_none(
+            stats.get("oracle_model_top1_matches_oracle_frac")
+        ),
+        "oracle_corr_model_logits_gain": _scalar_or_none(
+            stats.get("oracle_corr_model_logits_gain")
+        ),
+        "oracle_corr_soft_mask_direction_gain": _scalar_or_none(
+            stats.get("oracle_corr_soft_mask_direction_gain")
+        ),
+        "oracle_diagnostics_s": _scalar_or_none(stats.get("oracle_diagnostics_s")),
         "inactive_target_mode": str(stats.get("inactive_target_mode") or ""),
         "inactive_code_saturation_rate": _scalar_or_none(
             stats.get("inactive_code_saturation_rate")
@@ -852,6 +884,37 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 f"{_fmt(row['last_inactive_y_add_rms'])} | "
                 f"{_fmt(row['last_scale_rel_update_vs_prev'])} | "
                 f"{_fmt(row['last_mask_scale_grad_ratio'])} |"
+            )
+    oracle_rows = [row for row in rows if bool(row.get("oracle_diagnostics"))]
+    if oracle_rows:
+        lines.extend(
+            [
+                "",
+                "## Oracle Subset Diagnostics",
+                "",
+                "| layer | variant | improvable | gain norm | current best | best gain p95 | best gain p99 | model rank | model prob | top1 match | corr logits | corr linear | oracle s |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(
+            oracle_rows,
+            key=lambda item: (int(item["layer_index"]), str(item["variant"])),
+        ):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['variant']} | "
+                f"{_fmt(row['oracle_improvable_group_frac'])} | "
+                f"{_fmt(row['oracle_best_gain_norm'])} | "
+                f"{_fmt(row['oracle_top1_subset_is_current_frac'])} | "
+                f"{_fmt(row['oracle_best_gain_p95'])} | "
+                f"{_fmt(row['oracle_best_gain_p99'])} | "
+                f"{_fmt(row['oracle_model_rank_of_oracle_subset_mean'])} | "
+                f"{_fmt(row['oracle_model_prob_on_oracle_subset_mean'])} | "
+                f"{_fmt(row['oracle_model_top1_matches_oracle_frac'])} | "
+                f"{_fmt(row['oracle_corr_model_logits_gain'])} | "
+                f"{_fmt(row['oracle_corr_soft_mask_direction_gain'])} | "
+                f"{_fmt(row['oracle_diagnostics_s'])} |"
             )
     lines.append("")
     return "\n".join(lines)
