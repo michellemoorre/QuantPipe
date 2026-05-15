@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any
 
 import torch
@@ -111,6 +112,110 @@ def _ste_mask(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     hard = _topk_mask(logits).to(dtype=logits.dtype)
     soft = _hypersimplex_relaxation(logits)
     return hard + soft - soft.detach(), hard.bool()
+
+
+def _subset_patterns(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    keep: int = 4,
+    block: int = 8,
+) -> torch.Tensor:
+    patterns = torch.zeros((math.comb(block, keep), block), device=device, dtype=dtype)
+    for row, indices in enumerate(combinations(range(block), keep)):
+        patterns[row, list(indices)] = 1
+    return patterns
+
+
+def _subset_pattern_lookup(
+    device: torch.device,
+    *,
+    keep: int = 4,
+    block: int = 8,
+) -> torch.Tensor:
+    patterns = _subset_patterns(device, torch.long, keep=keep, block=block)
+    powers = (2 ** torch.arange(block, device=device, dtype=torch.long)).reshape(1, block)
+    codes = (patterns * powers).sum(dim=-1)
+    lookup = torch.full((2**block,), -1, device=device, dtype=torch.long)
+    lookup[codes] = torch.arange(patterns.shape[0], device=device, dtype=torch.long)
+    return lookup
+
+
+def _subset_indices_from_mask(mask: torch.Tensor, *, keep: int = 4, block: int = 8) -> torch.Tensor:
+    rows, columns = mask.shape
+    grouped = mask.reshape(rows, columns // block, block).to(dtype=torch.long)
+    powers = (2 ** torch.arange(block, device=mask.device, dtype=torch.long)).reshape(1, 1, block)
+    codes = (grouped * powers).sum(dim=-1)
+    lookup = _subset_pattern_lookup(mask.device, keep=keep, block=block)
+    indices = lookup[codes]
+    if bool((indices < 0).any().item()):
+        raise ValueError("EOQ subset70 requires exactly 4 active coordinates per 8-wide group.")
+    return indices
+
+
+def _initial_subset_logits(
+    mask: torch.Tensor,
+    *,
+    gap: float,
+    keep: int = 4,
+    block: int = 8,
+) -> torch.Tensor:
+    indices = _subset_indices_from_mask(mask, keep=keep, block=block)
+    subset_count = math.comb(block, keep)
+    logits = torch.full(
+        indices.shape + (subset_count,),
+        -0.5 * float(gap),
+        device=mask.device,
+        dtype=torch.float32,
+    )
+    logits.scatter_(-1, indices.unsqueeze(-1), 0.5 * float(gap))
+    return logits
+
+
+def _subset_hard_mask(logits: torch.Tensor, patterns: torch.Tensor) -> torch.Tensor:
+    indices = torch.argmax(logits, dim=-1)
+    grouped = patterns.to(dtype=torch.bool)[indices]
+    return grouped.reshape(logits.shape[0], logits.shape[1] * patterns.shape[1])
+
+
+def _subset_soft_mask(
+    logits: torch.Tensor,
+    patterns: torch.Tensor,
+    *,
+    temperature: float,
+) -> torch.Tensor:
+    probs = torch.softmax(logits / max(float(temperature), 1e-6), dim=-1)
+    grouped = probs.matmul(patterns.to(dtype=logits.dtype))
+    return grouped.reshape(logits.shape[0], logits.shape[1] * patterns.shape[1])
+
+
+def _subset_ste_mask(
+    logits: torch.Tensor,
+    patterns: torch.Tensor,
+    *,
+    temperature: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    hard_bool = _subset_hard_mask(logits, patterns)
+    hard = hard_bool.to(dtype=logits.dtype)
+    soft = _subset_soft_mask(logits, patterns, temperature=temperature)
+    return hard + soft - soft.detach(), hard_bool
+
+
+@torch.no_grad()
+def _subset_margin_stats(
+    logits: torch.Tensor,
+    *,
+    switchable_threshold: float = 0.1,
+) -> dict[str, float]:
+    top2 = torch.topk(logits.reshape(-1, logits.shape[-1]), 2, dim=-1).values
+    margin = top2[:, 0] - top2[:, 1]
+    return {
+        "mean_top4_margin": float(margin.mean().item()),
+        "p05_top4_margin": float(torch.quantile(margin.float(), 0.05).item()),
+        "p50_top4_margin": float(torch.quantile(margin.float(), 0.50).item()),
+        "p95_top4_margin": float(torch.quantile(margin.float(), 0.95).item()),
+        "switchable_group_frac": float((margin < switchable_threshold).float().mean().item()),
+    }
 
 
 @torch.no_grad()
@@ -479,6 +584,15 @@ def run_eoq_joint1_tensors(
     preconditioner_inv = resolve_preconditioner_inv(H, backend_config.pcg_preconditioner)
     scale_refit_sweeps = int(backend_config.eoq_scale_refit_sweeps)
     inactive_target_mode = str(getattr(backend_config, "eoq_inactive_target", "raw"))
+    mask_parameterization = str(getattr(backend_config, "eoq_mask_parameterization", "coord"))
+    mask_parameterization = mask_parameterization.lower()
+    if mask_parameterization in {"coordinate", "coordinates"}:
+        mask_parameterization = "coord"
+    if mask_parameterization in {"subset", "subset_70", "exact70", "exact_70"}:
+        mask_parameterization = "subset70"
+    if mask_parameterization not in {"coord", "subset70"}:
+        raise ValueError(f"Unsupported EOQ mask parameterization: {mask_parameterization!r}")
+    subset_temperature = float(getattr(backend_config, "eoq_subset_temperature", 1.0))
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
@@ -535,13 +649,23 @@ def run_eoq_joint1_tensors(
         exact_s = time.perf_counter() - exact_start
         del initial_exact_delta
 
-    logits = torch.nn.Parameter(
-        torch.where(
-            initial_mask,
-            torch.full_like(W, 0.5 * float(backend_config.eoq_init_logit_gap)),
-            torch.full_like(W, -0.5 * float(backend_config.eoq_init_logit_gap)),
+    subset_patterns = None
+    if mask_parameterization == "subset70":
+        subset_patterns = _subset_patterns(W.device, W.dtype)
+        logits = torch.nn.Parameter(
+            _initial_subset_logits(
+                initial_mask,
+                gap=float(backend_config.eoq_init_logit_gap),
+            )
         )
-    )
+    else:
+        logits = torch.nn.Parameter(
+            torch.where(
+                initial_mask,
+                torch.full_like(W, 0.5 * float(backend_config.eoq_init_logit_gap)),
+                torch.full_like(W, -0.5 * float(backend_config.eoq_init_logit_gap)),
+            )
+        )
     noise = float(backend_config.eoq_logit_noise)
     if noise > 0:
         with torch.no_grad():
@@ -578,9 +702,19 @@ def run_eoq_joint1_tensors(
         row_idx = _batch_rows(step, rows, row_batch_size, W.device)
         visited_rows[row_idx] = True
         batch_logits = logits[row_idx]
-        relaxed_mask, _hard_mask = _ste_mask(batch_logits)
+        if mask_parameterization == "subset70":
+            relaxed_mask, _hard_mask = _subset_ste_mask(
+                batch_logits,
+                subset_patterns,
+                temperature=subset_temperature,
+            )
+        else:
+            relaxed_mask, _hard_mask = _ste_mask(batch_logits)
         with torch.no_grad():
-            full_hard_mask = _topk_mask(logits).bool()
+            if mask_parameterization == "subset70":
+                full_hard_mask = _subset_hard_mask(logits, subset_patterns).bool()
+            else:
+                full_hard_mask = _topk_mask(logits).bool()
             batch_delta = _pcg_delta(
                 W,
                 H,
@@ -626,10 +760,19 @@ def run_eoq_joint1_tensors(
         with torch.no_grad():
             log_scales.clamp_(min=math.log(1e-8), max=math.log(1e4))
             if trace_interval > 0 and (step == steps - 1 or step % trace_interval == 0):
-                current_mask = _topk_mask(logits).detach().bool()
+                if mask_parameterization == "subset70":
+                    current_mask = _subset_hard_mask(logits, subset_patterns).detach().bool()
+                    soft_mask = _subset_soft_mask(
+                        logits.detach(),
+                        subset_patterns,
+                        temperature=subset_temperature,
+                    )
+                    margin_stats = _subset_margin_stats(logits.detach())
+                else:
+                    current_mask = _topk_mask(logits).detach().bool()
+                    soft_mask = _hypersimplex_relaxation(logits.detach())
+                    margin_stats = _mask_margin_stats(logits.detach(), current_mask)
                 current_scales = log_scales.detach().exp().clone()
-                soft_mask = _hypersimplex_relaxation(logits.detach())
-                margin_stats = _mask_margin_stats(logits.detach(), current_mask)
                 batch_loss = float(loss.detach().item()) * float(row_idx.numel())
                 loss_trace.append(
                     {
@@ -732,7 +875,10 @@ def run_eoq_joint1_tensors(
         final_s = 0.0
     else:
         with torch.no_grad():
-            last_mask = _topk_mask(logits).detach().bool().clone()
+            if mask_parameterization == "subset70":
+                last_mask = _subset_hard_mask(logits, subset_patterns).detach().bool().clone()
+            else:
+                last_mask = _topk_mask(logits).detach().bool().clone()
             last_scales = log_scales.detach().exp().clone()
             if finalize_best_trace and best_trace_mask is not None and best_trace_scales is not None:
                 best_mask = best_trace_mask.detach().bool().clone()
@@ -795,6 +941,8 @@ def run_eoq_joint1_tensors(
         "active_zero_count": active_zero_count,
         "pcg_iters": pcg_iters,
         "pcg_preconditioner": str(backend_config.pcg_preconditioner),
+        "mask_parameterization": mask_parameterization,
+        "subset_temperature": subset_temperature if mask_parameterization == "subset70" else None,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (
             float(mask_trace[-1]["inactive_code_saturation_rate"]) if mask_trace else None

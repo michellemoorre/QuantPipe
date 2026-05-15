@@ -20,6 +20,9 @@ from .eoq_joint1_core import (
     _pcg_delta,
     _quantize_nonzero,
     _scale_refit,
+    _subset_hard_mask,
+    _subset_patterns,
+    _subset_ste_mask,
     _topk_mask,
     run_eoq_joint1_tensors,
 )

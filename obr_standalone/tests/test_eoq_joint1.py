@@ -9,6 +9,9 @@ from obr_standalone.backends.eoq_joint1 import (
     _pcg_delta,
     _quantize_nonzero,
     _scale_refit,
+    _subset_hard_mask,
+    _subset_patterns,
+    _subset_ste_mask,
     _topk_mask,
 )
 from obr_standalone.backends.eoq_joint1_core import run_eoq_joint1_tensors
@@ -47,6 +50,38 @@ def test_nonzero_quantizer_never_emits_active_zero():
     codes = _nearest_nonzero_codes(values)
 
     assert not bool((codes == 0).any())
+
+
+def test_subset70_relaxation_uses_valid_four_of_eight_masks():
+    torch.manual_seed(6)
+    logits = torch.randn(2, 3, 70)
+    patterns = _subset_patterns(logits.device, logits.dtype)
+
+    relaxed, hard = _subset_ste_mask(logits, patterns, temperature=1.0)
+
+    assert patterns.shape == (70, 8)
+    assert relaxed.shape == (2, 24)
+    assert hard.shape == (2, 24)
+    torch.testing.assert_close(
+        relaxed.reshape(2, 3, 8).sum(dim=-1),
+        torch.full((2, 3), 4.0),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert torch.equal(hard.reshape(2, 3, 8).sum(dim=-1), torch.full((2, 3), 4))
+
+
+def test_subset70_hard_mask_keeps_current_subset_with_gap():
+    mask = _topk_mask(torch.arange(32, dtype=torch.float32).reshape(2, 16))
+    config = BackendConfig(name="eoq_joint1", eoq_mask_parameterization="subset70")
+    assert config.eoq_mask_parameterization == "subset70"
+
+    from obr_standalone.backends.eoq_joint1_core import _initial_subset_logits
+
+    logits = _initial_subset_logits(mask, gap=6.0)
+    hard = _subset_hard_mask(logits, _subset_patterns(logits.device, logits.dtype))
+
+    assert torch.equal(hard, mask)
 
 
 def test_scale_refit_does_not_increase_h_loss():
@@ -146,6 +181,39 @@ def test_tensor_core_can_finalize_best_trace():
         abs(result.stats["loss_eoq_pcg_final_norm"] - result.stats["best_trace_hard_loss_norm"])
         <= 1e-8
     )
+
+
+def test_tensor_core_runs_with_subset70_parameterization():
+    torch.manual_seed(7)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=2,
+        eoq_row_batch_size=2,
+        eoq_mask_parameterization="subset70",
+        eoq_init_logit_gap=6.0,
+        eoq_logit_noise=0.0,
+        eoq_trace_interval=1,
+        eoq_trace_hard_eval=True,
+        eoq_finalize_best_trace=True,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=4,
+        compute_exact_baseline=False,
+    )
+
+    assert result.weight.shape == W.shape
+    assert result.stats["mask_parameterization"] == "subset70"
+    assert result.stats["active_zero_count"] == 0
+    assert torch.isfinite(result.weight).all()
 
 
 def _spd_matrix(size: int) -> torch.Tensor:

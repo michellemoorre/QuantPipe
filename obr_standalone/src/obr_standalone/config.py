@@ -78,6 +78,8 @@ class BackendConfig:
     eoq_trace_interval: int = 0
     eoq_trace_hard_eval: bool = False
     eoq_finalize_best_trace: bool = False
+    eoq_mask_parameterization: str = "coord"
+    eoq_subset_temperature: float = 1.0
     eoq_inactive_target: str = "raw"
     eoq_compute_exact_baseline: bool = False
     kfac_g_mode: str = "identity"

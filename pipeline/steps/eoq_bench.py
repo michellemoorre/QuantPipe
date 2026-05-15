@@ -688,6 +688,8 @@ def _result_row(
         "effective_sparsity": _scalar_or_none(stats.get("effective_sparsity")),
         "active_zero_count": int(stats.get("active_zero_count") or 0),
         "pcg_iters": int(stats.get("pcg_iters") or 0),
+        "mask_parameterization": str(stats.get("mask_parameterization") or ""),
+        "subset_temperature": _scalar_or_none(stats.get("subset_temperature")),
         "inactive_target_mode": str(stats.get("inactive_target_mode") or ""),
         "inactive_code_saturation_rate": _scalar_or_none(
             stats.get("inactive_code_saturation_rate")
