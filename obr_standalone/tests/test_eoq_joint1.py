@@ -222,9 +222,9 @@ def test_oracle_subset_diagnostics_reports_alignment_metrics():
     H = _spd_matrix(16)
     mask = _topk_mask(torch.randn(2, 16))
     delta = torch.zeros_like(W)
-    scales = torch.full((2, 4), 0.25)
+    scales = torch.full((2, 2), 0.25)
     target = mask.to(W.dtype) * W
-    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=4)
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
     logits = torch.randn(2, 2, 70)
 
     stats = _oracle_subset_diagnostics(
@@ -237,7 +237,7 @@ def test_oracle_subset_diagnostics_reports_alignment_metrics():
         scales,
         logits,
         mask_parameterization="subset70",
-        group_size=4,
+        group_size=8,
         row_batch_size=1,
         eps=1e-12,
         subset_temperature=1.0,
@@ -274,7 +274,7 @@ def test_tensor_core_runs_with_oracle_diagnostics():
         hessian=H,
         scaler_row=scaler_row,
         backend_config=config,
-        group_size=4,
+        group_size=8,
         compute_exact_baseline=False,
     )
 
