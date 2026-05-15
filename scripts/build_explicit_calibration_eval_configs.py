@@ -37,6 +37,9 @@ def main() -> None:
     parser.add_argument("--obr-key-prefix", default=None)
     parser.add_argument("--hessian-aggregation", default="token")
     parser.add_argument("--prune-score", default="wanda")
+    parser.add_argument("--obr-sparsity-ratio", type=float, default=None)
+    parser.add_argument("--obr-prune-n", type=int, default=None)
+    parser.add_argument("--obr-prune-m", type=int, default=None)
     parser.add_argument("--obr-backend-name", default=None)
     parser.add_argument(
         "--obr-apply-weight-schedule",
@@ -105,6 +108,9 @@ def main() -> None:
                 quant_key_prefix=args.quant_key_prefix or "gptq_qep_q5_to_q4_gs64_after_obr_explicit",
                 hessian_aggregation=args.hessian_aggregation,
                 prune_score=args.prune_score,
+                obr_sparsity_ratio=args.obr_sparsity_ratio,
+                obr_prune_n=args.obr_prune_n,
+                obr_prune_m=args.obr_prune_m,
                 obr_target_profile=args.obr_target_profile,
                 obr_backend_name=args.obr_backend_name,
                 obr_apply_weight_schedule=bool(args.obr_apply_weight_schedule),
@@ -255,6 +261,9 @@ def _build_obr_config(
     quant_key_prefix: str,
     hessian_aggregation: str,
     prune_score: str,
+    obr_sparsity_ratio: float | None,
+    obr_prune_n: int | None,
+    obr_prune_m: int | None,
     obr_target_profile: str,
     obr_backend_name: str | None,
     obr_apply_weight_schedule: bool,
@@ -287,6 +296,12 @@ def _build_obr_config(
     quant_cfg = cfg["quantize"][old_quant_key]
     compression_cfg = dict(obr_cfg.get("compression") or {})
     compression_cfg["prune_score"] = prune_score
+    if obr_sparsity_ratio is not None:
+        compression_cfg["sparsity_ratio"] = float(obr_sparsity_ratio)
+    if obr_prune_n is not None:
+        compression_cfg["prune_n"] = int(obr_prune_n)
+    if obr_prune_m is not None:
+        compression_cfg["prune_m"] = int(obr_prune_m)
     if obr_apply_weight_schedule:
         schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
         if not isinstance(schedule_for_obr, dict):
@@ -324,6 +339,12 @@ def _build_obr_config(
     metadata = dict(cfg.get("metadata") or {})
     metadata.update(_variant_metadata(variant))
     metadata["obr_prune_score"] = prune_score
+    if obr_sparsity_ratio is not None:
+        metadata["obr_sparsity_ratio"] = float(obr_sparsity_ratio)
+    if obr_prune_n is not None:
+        metadata["obr_prune_n"] = int(obr_prune_n)
+    if obr_prune_m is not None:
+        metadata["obr_prune_m"] = int(obr_prune_m)
     metadata["obr_target_profile"] = obr_target_profile
     if obr_backend_name:
         metadata["obr_backend_name"] = obr_backend_name
@@ -562,6 +583,9 @@ def _manifest_entry(
         "hessian_aggregation": metadata.get("gptq_hessian_aggregation")
         or metadata.get("post_obr_gptq_hessian_aggregation"),
         "prune_score": metadata.get("obr_prune_score"),
+        "obr_sparsity_ratio": metadata.get("obr_sparsity_ratio"),
+        "obr_prune_n": metadata.get("obr_prune_n"),
+        "obr_prune_m": metadata.get("obr_prune_m"),
     }
     if "obr" in cfg:
         obr_key = next(iter(cfg["obr"]))

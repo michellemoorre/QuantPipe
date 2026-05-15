@@ -49,6 +49,9 @@ EVAL_PROFILE="${EVAL_PROFILE:-light}"
 CTX_LEN="${CTX_LEN:-5120}"
 HESSIAN_AGGREGATION="${HESSIAN_AGGREGATION:-token}"
 PRUNE_SCORE="${PRUNE_SCORE:-schur}"
+OBR_SPARSITY_RATIO="${OBR_SPARSITY_RATIO:-}"
+OBR_PRUNE_N="${OBR_PRUNE_N:-}"
+OBR_PRUNE_M="${OBR_PRUNE_M:-}"
 OBR_TARGET_PROFILE="${OBR_TARGET_PROFILE:-all_layer_proj_except_embed_ple}"
 OBR_BACKEND_NAME="${OBR_BACKEND_NAME:-}"
 OBR_APPLY_WEIGHT_SCHEDULE="${OBR_APPLY_WEIGHT_SCHEDULE:-0}"
@@ -61,6 +64,7 @@ BASE_CONFIG="${BASE_CONFIG:-configs/gemma4_e4b/it_bf16_obr_qep_q4_attention_qsaf
 RUN_PREFIX="${RUN_PREFIX:-gemma4_e4b_it_bf16_obr_fullproj_gptq_qep_q5_to_q4_gs64_ultimate}"
 OBR_KEY_PREFIX="${OBR_KEY_PREFIX:-obr_fullproj_4x8_ultimate}"
 QUANT_KEY_PREFIX="${QUANT_KEY_PREFIX:-gptq_qep_q5_to_q4_gs64_after_obr_fullproj_ultimate}"
+QUANT_NOTE="${QUANT_NOTE:-OBR+QEP q4 4:8 on all decoder projection modules except PLE-protected modules; post-OBR GPTQ+QEP uses q5->q4 gs64 and skips OBR-targeted layer projections while quantizing embeddings.}"
 
 mkdir -p "${CONFIG_DIR}" "${SUMMARY_DIR}"
 
@@ -74,6 +78,15 @@ if [ -n "${OBR_BACKEND_NAME}" ]; then
 fi
 if [ "${OBR_APPLY_WEIGHT_SCHEDULE}" = "1" ]; then
   GENERATOR_ARGS+=(--obr-apply-weight-schedule)
+fi
+if [ -n "${OBR_SPARSITY_RATIO}" ]; then
+  GENERATOR_ARGS+=(--obr-sparsity-ratio "${OBR_SPARSITY_RATIO}")
+fi
+if [ -n "${OBR_PRUNE_N}" ]; then
+  GENERATOR_ARGS+=(--obr-prune-n "${OBR_PRUNE_N}")
+fi
+if [ -n "${OBR_PRUNE_M}" ]; then
+  GENERATOR_ARGS+=(--obr-prune-m "${OBR_PRUNE_M}")
 fi
 if [ -n "${WEIGHT_SCHEDULE_JSON}" ]; then
   GENERATOR_ARGS+=(--weight-schedule-json "${WEIGHT_SCHEDULE_JSON}")
@@ -119,7 +132,7 @@ done
   --title "Gemma4 Ultimate Full-Projection OBR ${PRUNE_SCORE} + GPTQ ${HESSIAN_AGGREGATION} ${EVAL_PROFILE} Proxy" \
   --calibration-note "Explicit calibration view variant(s) from ${VIEW_DIR}; default target is current best/newest full ultimate mix U_random256_5120." \
   --hessian-note "Post-OBR GPTQ Hessian aggregation is ${HESSIAN_AGGREGATION}; OBR pruning score is ${PRUNE_SCORE}." \
-  --quant-note "OBR+QEP q4 4:8 on all decoder projection modules except PLE-protected modules; post-OBR GPTQ+QEP uses q5->q4 gs64 and skips OBR-targeted layer projections while quantizing embeddings." \
+  --quant-note "${QUANT_NOTE}" \
   --eval-note "distribution_proxy profile ${EVAL_PROFILE}." \
   --markdown-name "obr_full_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md" \
   --csv-name "obr_full_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.csv"
