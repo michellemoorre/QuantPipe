@@ -77,6 +77,8 @@ eoq_bench:
       eoq_init_logit_gap: 2.0
       eoq_logit_noise: 0.001
       eoq_grad_clip: 1.0
+      eoq_trace_interval: 8
+      eoq_trace_hard_eval: true
     variants:
       - name: pcg_baseline
         backend:

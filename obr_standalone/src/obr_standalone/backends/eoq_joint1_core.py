@@ -311,6 +311,31 @@ def _evaluate_mask(
     return quantized, codes, scales, float(_h_loss(W, quantized, H).item())
 
 
+@torch.no_grad()
+def _evaluate_mask_with_scales(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    scale_refit_sweeps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    target = mask.to(dtype=W.dtype) * (W + delta)
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size)
+    scales, quantized = _scale_refit(
+        W,
+        H,
+        mask,
+        codes,
+        scales,
+        group_size,
+        sweeps=scale_refit_sweeps,
+    )
+    return quantized, codes, scales, float(_h_loss(W, quantized, H).item())
+
+
 def _tau_at_step(start: float, end: float, step: int, total_steps: int) -> float:
     if total_steps <= 1:
         return float(end)
@@ -333,6 +358,48 @@ def _normalized_loss(value: float | None, reference: float) -> float | None:
     if value is None:
         return None
     return float(value) / max(float(reference), torch.finfo(torch.float32).eps)
+
+
+def _grad_norm(grad: torch.Tensor | None) -> float:
+    if grad is None:
+        return 0.0
+    return float(torch.linalg.vector_norm(grad.detach()).item())
+
+
+@torch.no_grad()
+def _mask_margin_stats(
+    logits: torch.Tensor,
+    hard_mask: torch.Tensor,
+    *,
+    keep: int = 4,
+    block: int = 8,
+    switchable_threshold: float = 0.1,
+) -> dict[str, float]:
+    grouped = logits.reshape(logits.shape[0], logits.shape[1] // block, block)
+    grouped_hard = hard_mask.reshape_as(grouped).bool()
+    active_min = grouped.masked_fill(~grouped_hard, float("inf")).amin(dim=-1)
+    inactive_max = grouped.masked_fill(grouped_hard, -float("inf")).amax(dim=-1)
+    margin = active_min - inactive_max
+    return {
+        "mean_top4_margin": float(margin.mean().item()),
+        "p05_top4_margin": float(torch.quantile(margin.float(), 0.05).item()),
+        "p50_top4_margin": float(torch.quantile(margin.float(), 0.50).item()),
+        "p95_top4_margin": float(torch.quantile(margin.float(), 0.95).item()),
+        "switchable_group_frac": float((margin < switchable_threshold).float().mean().item()),
+    }
+
+
+@torch.no_grad()
+def _changed_group_frac(mask: torch.Tensor, reference: torch.Tensor, *, block: int = 8) -> float:
+    changed = mask.bool() != reference.bool()
+    grouped = changed.reshape(changed.shape[0], changed.shape[1] // block, block)
+    return float(grouped.any(dim=-1).float().mean().item())
+
+
+@torch.no_grad()
+def _scale_rel_change(scales: torch.Tensor, reference: torch.Tensor) -> float:
+    denom = reference.detach().abs().clamp_min(1e-8)
+    return float(((scales.detach() - reference.detach()).abs() / denom).mean().item())
 
 
 def run_eoq_joint1_tensors(
@@ -435,12 +502,24 @@ def run_eoq_joint1_tensors(
         ]
     )
 
+    reference_zero_loss = float(_h_loss(W, torch.zeros_like(W), H).item())
+
     train_start = time.perf_counter()
     loss_trace: list[dict[str, float]] = []
+    mask_trace: list[dict[str, Any]] = []
     steps = max(0, int(backend_config.eoq_steps))
+    trace_interval = int(getattr(backend_config, "eoq_trace_interval", 0) or 0)
+    if steps > 0 and trace_interval <= 0:
+        trace_interval = max(1, steps // 8)
+    trace_hard_eval = bool(getattr(backend_config, "eoq_trace_hard_eval", False))
+    visited_rows = torch.zeros(rows, device=W.device, dtype=torch.bool)
+    previous_trace_mask = initial_mask.detach().bool().clone()
+    previous_trace_scales = initial_scales.detach().clone()
+    previous_trace_hard_loss = float(initial_pcg_loss)
     for step in range(steps):
         optimizer.zero_grad(set_to_none=True)
         row_idx = _batch_rows(step, rows, row_batch_size, W.device)
+        visited_rows[row_idx] = True
         batch_logits = logits[row_idx]
         relaxed_mask, _hard_mask = _ste_mask(batch_logits)
         with torch.no_grad():
@@ -466,21 +545,103 @@ def run_eoq_joint1_tensors(
         quantized = relaxed_mask * scales * codes
         loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
         loss.backward()
+        mask_grad_norm = _grad_norm(logits.grad)
+        scale_grad_norm = _grad_norm(log_scales.grad)
         grad_clip = float(backend_config.eoq_grad_clip)
         if grad_clip > 0:
             torch.nn.utils.clip_grad_norm_([logits, log_scales], grad_clip)
         optimizer.step()
         with torch.no_grad():
             log_scales.clamp_(min=math.log(1e-8), max=math.log(1e4))
-            if step == steps - 1 or step % max(1, steps // 8) == 0:
-                hard_loss = float(loss.detach().item()) * float(row_idx.numel())
+            if trace_interval > 0 and (step == steps - 1 or step % trace_interval == 0):
+                current_mask = _topk_mask(logits).detach().bool()
+                current_scales = log_scales.detach().exp().clone()
+                soft_mask = _hypersimplex_relaxation(logits.detach())
+                margin_stats = _mask_margin_stats(logits.detach(), current_mask)
+                batch_loss = float(loss.detach().item()) * float(row_idx.numel())
                 loss_trace.append(
                     {
                         "step": float(step),
-                        "batch_loss": hard_loss,
+                        "batch_loss": batch_loss,
                         "tau": float(tau),
                     }
                 )
+                trace_row: dict[str, Any] = {
+                    "step": int(step),
+                    "tau": float(tau),
+                    "visited_rows_frac": float(visited_rows.float().mean().item()),
+                    "soft_batch_loss": batch_loss,
+                    "mask_grad_norm": mask_grad_norm,
+                    "scale_grad_norm": scale_grad_norm,
+                    "mask_scale_grad_ratio": mask_grad_norm / max(scale_grad_norm, 1e-12),
+                    "changed_coord_frac_vs_init": float(
+                        (current_mask != initial_mask).float().mean().item()
+                    ),
+                    "changed_group_frac_vs_init": _changed_group_frac(
+                        current_mask,
+                        initial_mask,
+                    ),
+                    "mask_turnover_group_frac_vs_prev": _changed_group_frac(
+                        current_mask,
+                        previous_trace_mask,
+                    ),
+                    "scale_rel_update_vs_prev": _scale_rel_change(
+                        current_scales,
+                        previous_trace_scales,
+                    ),
+                    "scale_rel_change_vs_init": _scale_rel_change(
+                        current_scales,
+                        initial_scales,
+                    ),
+                    "soft_hard_mask_l1": float(
+                        (soft_mask - current_mask.to(dtype=soft_mask.dtype)).abs().mean().item()
+                    ),
+                    **margin_stats,
+                }
+                if trace_hard_eval:
+                    current_delta = _pcg_delta(
+                        W,
+                        H,
+                        current_mask,
+                        pcg_iters=pcg_iters,
+                        preconditioner_inv=preconditioner_inv,
+                        row_batch_size=row_batch_size,
+                    )
+                    _trace_q, _trace_codes, _trace_scales, hard_loss = _evaluate_mask_with_scales(
+                        W,
+                        H,
+                        current_mask,
+                        current_delta,
+                        current_scales,
+                        group_size,
+                        scale_refit_sweeps=scale_refit_sweeps,
+                    )
+                    trace_row.update(
+                        {
+                            "hard_loss": hard_loss,
+                            "hard_loss_norm": hard_loss
+                            / max(reference_zero_loss, torch.finfo(torch.float32).eps),
+                            "hard_gain_vs_initial_pcg": (
+                                (initial_pcg_loss - hard_loss)
+                                / max(
+                                    initial_pcg_loss,
+                                    torch.finfo(torch.float32).eps,
+                                )
+                            ),
+                            "hard_gain_vs_prev_eval": (
+                                (previous_trace_hard_loss - hard_loss)
+                                / max(
+                                    previous_trace_hard_loss,
+                                    torch.finfo(torch.float32).eps,
+                                )
+                            ),
+                        }
+                    )
+                    previous_trace_hard_loss = hard_loss
+                    del current_delta, _trace_q, _trace_codes, _trace_scales
+                mask_trace.append(trace_row)
+                previous_trace_mask = current_mask.detach().clone()
+                previous_trace_scales = current_scales.detach().clone()
     train_s = time.perf_counter() - train_start
 
     if steps == 0:
@@ -505,26 +666,17 @@ def run_eoq_joint1_tensors(
             preconditioner_inv=preconditioner_inv,
             row_batch_size=row_batch_size,
         )
-        final_target = best_mask.to(dtype=W.dtype) * (W + final_delta)
-        final_quantized, final_codes = _quantize_nonzero(
-            final_target,
-            best_mask,
-            best_scales,
-            group_size,
-        )
-        _final_scales, final_quantized = _scale_refit(
+        final_quantized, final_codes, _final_scales, final_loss = _evaluate_mask_with_scales(
             W,
             H,
             best_mask,
-            final_codes,
+            final_delta,
             best_scales,
             group_size,
-            sweeps=scale_refit_sweeps,
+            scale_refit_sweeps=scale_refit_sweeps,
         )
-        final_loss = float(_h_loss(W, final_quantized, H).item())
         final_s = time.perf_counter() - final_start
 
-    reference_zero_loss = float(_h_loss(W, torch.zeros_like(W), H).item())
     active_zero_count = int((final_codes[best_mask] == 0).sum().item())
     final_zero_count = int((final_quantized == 0).sum().item())
     params = int(final_quantized.numel())
@@ -561,6 +713,7 @@ def run_eoq_joint1_tensors(
         "row_batch_size": row_batch_size,
         "scale_refit_sweeps": scale_refit_sweeps,
         "loss_trace": loss_trace,
+        "mask_trace": mask_trace,
         "prepare": prep_stats,
         "timing": {
             "mask_init_s": mask_s,

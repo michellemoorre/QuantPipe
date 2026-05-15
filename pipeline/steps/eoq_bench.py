@@ -658,6 +658,8 @@ def _result_row(
     method_s: float,
 ) -> dict[str, Any]:
     timing = dict(stats.get("timing") or {})
+    mask_trace = list(stats.get("mask_trace") or [])
+    last_trace = dict(mask_trace[-1]) if mask_trace else {}
     return {
         "layer_index": int(layer_index),
         "module": module,
@@ -696,6 +698,45 @@ def _result_row(
         "train_s": _scalar_or_none(timing.get("train_s")),
         "final_pcg_refit_s": _scalar_or_none(timing.get("final_pcg_refit_s")),
         "total_s": _scalar_or_none(timing.get("total_s")),
+        "trace_points": int(len(mask_trace)),
+        "last_trace_step": _scalar_or_none(last_trace.get("step")),
+        "last_trace_tau": _scalar_or_none(last_trace.get("tau")),
+        "last_visited_rows_frac": _scalar_or_none(last_trace.get("visited_rows_frac")),
+        "last_soft_batch_loss": _scalar_or_none(last_trace.get("soft_batch_loss")),
+        "last_hard_loss_norm": _scalar_or_none(last_trace.get("hard_loss_norm")),
+        "last_hard_gain_vs_initial_pcg": _scalar_or_none(
+            last_trace.get("hard_gain_vs_initial_pcg")
+        ),
+        "last_hard_gain_vs_prev_eval": _scalar_or_none(last_trace.get("hard_gain_vs_prev_eval")),
+        "last_mask_grad_norm": _scalar_or_none(last_trace.get("mask_grad_norm")),
+        "last_scale_grad_norm": _scalar_or_none(last_trace.get("scale_grad_norm")),
+        "last_mask_scale_grad_ratio": _scalar_or_none(
+            last_trace.get("mask_scale_grad_ratio")
+        ),
+        "last_mean_top4_margin": _scalar_or_none(last_trace.get("mean_top4_margin")),
+        "last_p05_top4_margin": _scalar_or_none(last_trace.get("p05_top4_margin")),
+        "last_p50_top4_margin": _scalar_or_none(last_trace.get("p50_top4_margin")),
+        "last_p95_top4_margin": _scalar_or_none(last_trace.get("p95_top4_margin")),
+        "last_switchable_group_frac": _scalar_or_none(
+            last_trace.get("switchable_group_frac")
+        ),
+        "last_changed_coord_frac_vs_init": _scalar_or_none(
+            last_trace.get("changed_coord_frac_vs_init")
+        ),
+        "last_changed_group_frac_vs_init": _scalar_or_none(
+            last_trace.get("changed_group_frac_vs_init")
+        ),
+        "last_mask_turnover_group_frac_vs_prev": _scalar_or_none(
+            last_trace.get("mask_turnover_group_frac_vs_prev")
+        ),
+        "last_scale_rel_update_vs_prev": _scalar_or_none(
+            last_trace.get("scale_rel_update_vs_prev")
+        ),
+        "last_scale_rel_change_vs_init": _scalar_or_none(
+            last_trace.get("scale_rel_change_vs_init")
+        ),
+        "last_soft_hard_mask_l1": _scalar_or_none(last_trace.get("soft_hard_mask_l1")),
+        "mask_trace": mask_trace,
     }
 
 
@@ -764,6 +805,33 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['active_zero_count']} | "
             f"{_fmt(row['total_s'])} |"
         )
+    traced_rows = [row for row in rows if int(row.get("trace_points") or 0) > 0]
+    if traced_rows:
+        lines.extend(
+            [
+                "",
+                "## Final Trace Diagnostics",
+                "",
+                "| layer | variant | step | hard norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | scale update | grad ratio |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(traced_rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['variant']} | "
+                f"{_fmt(row['last_trace_step'])} | "
+                f"{_fmt(row['last_hard_loss_norm'])} | "
+                f"{_fmt(row['last_hard_gain_vs_initial_pcg'])} | "
+                f"{_fmt(row['last_hard_gain_vs_prev_eval'])} | "
+                f"{_fmt(row['last_p05_top4_margin'])} | "
+                f"{_fmt(row['last_p50_top4_margin'])} | "
+                f"{_fmt(row['last_switchable_group_frac'])} | "
+                f"{_fmt(row['last_mask_turnover_group_frac_vs_prev'])} | "
+                f"{_fmt(row['last_scale_rel_update_vs_prev'])} | "
+                f"{_fmt(row['last_mask_scale_grad_ratio'])} |"
+            )
     lines.append("")
     return "\n".join(lines)
 

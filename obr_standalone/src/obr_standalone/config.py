@@ -75,6 +75,8 @@ class BackendConfig:
     eoq_init_logit_gap: float = 2.0
     eoq_logit_noise: float = 0.001
     eoq_grad_clip: float = 1.0
+    eoq_trace_interval: int = 0
+    eoq_trace_hard_eval: bool = False
     eoq_compute_exact_baseline: bool = False
     kfac_g_mode: str = "identity"
     kfac_g_transform: str = "raw"
