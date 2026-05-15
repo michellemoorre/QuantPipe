@@ -22,6 +22,7 @@ GGUF_FILE="${GGUF_FILE:-gemma-4-E4B-it-UD-Q4_K_XL.gguf}"
 GGUF_REVISION="${GGUF_REVISION:-}"
 HF_ID="${HF_ID:-google/gemma-4-E4B-it}"
 RUN_NAME="${RUN_NAME:-gemma4_e4b_it_gguf_hf_lm_eval}"
+LOAD_KEY="${LOAD_KEY:-gemma4_gguf_hf}"
 GGUF_CACHE_ROOT="${GGUF_CACHE_ROOT:-${MISC_ROOT}/gemma4_gguf}"
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT:-${MISC_ROOT}/gemma4_gguf_hf}"
 OUTPUT_DIR="${OUTPUT_DIR:-${LOGS_ROOT}/${RUN_NAME}}"
@@ -73,7 +74,9 @@ if [ ! -f "${CHECKPOINT_PATH}" ]; then
     --gguf "${MODEL_PATH}" \
     --output "${CHECKPOINT_PATH}" \
     --hf-id "${HF_ID}" \
-    --dtype "${CONVERT_DTYPE}"
+    --dtype "${CONVERT_DTYPE}" \
+    --source-repo "${GGUF_REPO}" \
+    --source-revision "${GGUF_REVISION}"
 fi
 
 {
@@ -84,13 +87,13 @@ fi
   echo "pipeline:"
   echo "  - step: load"
   echo "    name: load_model"
-  echo "    use: gemma4_e4b_it_gguf_hf"
+  echo "    use: ${LOAD_KEY}"
   echo "  - step: eval"
   echo "    name: eval_lm"
   echo "    use: lm_eval"
   echo
   echo "load:"
-  echo "  gemma4_e4b_it_gguf_hf:"
+  echo "  ${LOAD_KEY}:"
   echo "    kind: hf_causal_lm"
   echo "    hf_id: ${HF_ID}"
   echo "    dtype: bfloat16"

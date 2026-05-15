@@ -110,6 +110,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional sidecar JSON path for conversion metadata.",
     )
+    parser.add_argument(
+        "--source-repo",
+        default=None,
+        help="Optional source Hugging Face repo recorded in metadata.",
+    )
+    parser.add_argument(
+        "--source-revision",
+        default=None,
+        help="Optional exact source revision recorded in metadata.",
+    )
     return parser.parse_args()
 
 
@@ -232,6 +242,8 @@ def main() -> int:
 
     metadata = {
         "source_gguf": str(gguf_path),
+        "source_repo": args.source_repo,
+        "source_revision": args.source_revision,
         "hf_id": args.hf_id,
         "dtype": args.dtype,
         "tensor_count": len(reader.tensors),
