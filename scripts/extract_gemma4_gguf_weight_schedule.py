@@ -11,6 +11,32 @@ from typing import Any
 
 QUANTIZED_TYPE_RE = re.compile(r"^(?:GGMLQuantizationType\.)?(I?Q)(\d)")
 
+GGUF_NUMERIC_TYPE_BITS = {
+    # GGMLQuantizationType enum values used by gguf-python. Float types
+    # 0/1/28/30 are intentionally absent because they are not schedule bits.
+    "2": 4,   # Q4_0
+    "3": 4,   # Q4_1
+    "6": 5,   # Q5_0
+    "7": 5,   # Q5_1
+    "8": 8,   # Q8_0
+    "9": 8,   # Q8_1
+    "10": 2,  # Q2_K
+    "11": 3,  # Q3_K
+    "12": 4,  # Q4_K
+    "13": 5,  # Q5_K
+    "14": 6,  # Q6_K
+    "15": 8,  # Q8_K
+    "16": 2,  # IQ2_XXS
+    "17": 2,  # IQ2_XS
+    "18": 3,  # IQ3_XXS
+    "19": 1,  # IQ1_S
+    "20": 4,  # IQ4_NL
+    "21": 3,  # IQ3_S
+    "22": 2,  # IQ2_S
+    "23": 4,  # IQ4_XS
+    "29": 1,  # IQ1_M
+}
+
 SCHEDULED_MODULE_SUFFIXES = (
     ".self_attn.k_proj",
     ".self_attn.v_proj",
@@ -163,6 +189,8 @@ def _is_scheduled_module(module_name: str) -> bool:
 
 
 def _parse_quantized_n_bit(tensor_type: str) -> int | None:
+    if tensor_type in GGUF_NUMERIC_TYPE_BITS:
+        return GGUF_NUMERIC_TYPE_BITS[tensor_type]
     match = QUANTIZED_TYPE_RE.match(tensor_type)
     if match is None:
         return None
