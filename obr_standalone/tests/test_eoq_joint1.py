@@ -245,6 +245,12 @@ def test_oracle_subset_diagnostics_reports_alignment_metrics():
 
     assert 0.0 <= stats["oracle_improvable_group_frac"] <= 1.0
     assert stats["oracle_best_gain_sum"] >= 0.0
+    assert stats["oracle_current_delta_abs_max"] <= 1e-6
+    assert stats["oracle_invariant_violation_frac"] == 0.0
+    assert (
+        stats["oracle_improvable_group_frac"]
+        <= 1.0 - stats["oracle_top1_subset_is_current_frac"] + 1e-6
+    )
     assert stats["oracle_model_rank_of_oracle_subset_mean"] >= 1.0
     assert 0.0 <= stats["oracle_model_prob_on_oracle_subset_mean"] <= 1.0
 
