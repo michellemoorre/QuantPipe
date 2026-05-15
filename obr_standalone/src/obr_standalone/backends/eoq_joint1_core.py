@@ -274,7 +274,7 @@ def _oracle_delta_loss_table(
     *,
     patterns: torch.Tensor | None = None,
     h_blocks: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
+) -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
     block = 8
     if int(group_size) % block != 0:
         raise ValueError("EOQ oracle delta table requires group_size divisible by 8.")
@@ -310,7 +310,7 @@ def _oracle_delta_loss_table(
     current_delta = delta_loss.gather(-1, current_indices.unsqueeze(-1)).squeeze(-1)
     current_delta_abs_max = float(current_delta.abs().max().item())
     delta_loss.scatter_(-1, current_indices.unsqueeze(-1), 0.0)
-    return delta_loss, current_indices, current_delta_abs_max
+    return delta_loss, current_indices, current_delta_abs_max, linear
 
 
 @torch.no_grad()
@@ -356,7 +356,7 @@ def _oracle_subset_diagnostics(
     for start in range(0, rows, batch_size):
         end = min(start + batch_size, rows)
         row_slice = slice(start, end)
-        delta_loss, current_idx, batch_current_delta_abs_max = _oracle_delta_loss_table(
+        delta_loss, current_idx, batch_current_delta_abs_max, linear = _oracle_delta_loss_table(
             W[row_slice],
             H,
             mask[row_slice],
@@ -879,12 +879,6 @@ def run_eoq_joint1_tensors(
                 gap=float(backend_config.eoq_init_logit_gap),
             )
         )
-    oracle_h_blocks = None
-    if objective_mode == "oracle_distill":
-        oracle_h_blocks = torch.stack(
-            [H[start : start + 8, start : start + 8] for start in range(0, columns, 8)],
-            dim=0,
-        ).to(device=W.device, dtype=W.dtype)
     else:
         logits = torch.nn.Parameter(
             torch.where(
@@ -893,6 +887,12 @@ def run_eoq_joint1_tensors(
                 torch.full_like(W, -0.5 * float(backend_config.eoq_init_logit_gap)),
             )
         )
+    oracle_h_blocks = None
+    if objective_mode == "oracle_distill":
+        oracle_h_blocks = torch.stack(
+            [H[start : start + 8, start : start + 8] for start in range(0, columns, 8)],
+            dim=0,
+        ).to(device=W.device, dtype=W.dtype)
     noise = float(backend_config.eoq_logit_noise)
     if noise > 0:
         with torch.no_grad():
@@ -967,7 +967,7 @@ def run_eoq_joint1_tensors(
                     batch_hard,
                     scales.detach(),
                 )
-                delta_loss, current_idx, current_delta_abs_max = _oracle_delta_loss_table(
+                delta_loss, current_idx, current_delta_abs_max, _linear = _oracle_delta_loss_table(
                     W[row_idx],
                     H,
                     batch_hard,
