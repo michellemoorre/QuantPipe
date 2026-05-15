@@ -62,15 +62,14 @@ for raw_file in "${FILES[@]}"; do
   schedule_name="${gguf_file%.gguf}_${SCHEDULE_POLICY}_gs${SCHEDULE_GROUP_SIZE}"
   schedule_path="${SCHEDULE_DIR}/${schedule_name}.schedule.json"
 
-  if [ ! -f "${model_path}" ]; then
-    "${HF_CLI}" download \
-      "${GGUF_REPO}" \
-      "${gguf_file}" \
-      --revision "${GGUF_REVISION}" \
-      --local-dir "${MODEL_DIR}"
-  fi
-
-  if [ ! -f "${checkpoint_path}" ]; then
+  if [ ! -f "${checkpoint_path}" ] || [ ! -f "${metadata_path}" ]; then
+    if [ ! -f "${model_path}" ]; then
+      "${HF_CLI}" download \
+        "${GGUF_REPO}" \
+        "${gguf_file}" \
+        --revision "${GGUF_REVISION}" \
+        --local-dir "${MODEL_DIR}"
+    fi
     "${WORKSPACE_VENV}/bin/python" scripts/convert_gemma4_gguf_to_hf_checkpoint.py \
       --gguf "${model_path}" \
       --output "${checkpoint_path}" \
@@ -79,6 +78,9 @@ for raw_file in "${FILES[@]}"; do
       --metadata-json "${metadata_path}" \
       --source-repo "${GGUF_REPO}" \
       --source-revision "${GGUF_REVISION}"
+  else
+    echo "reusing checkpoint: ${checkpoint_path}"
+    echo "reusing metadata:   ${metadata_path}"
   fi
 
   "${WORKSPACE_VENV}/bin/python" scripts/extract_gemma4_gguf_weight_schedule.py \
