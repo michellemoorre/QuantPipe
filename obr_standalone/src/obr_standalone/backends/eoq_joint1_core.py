@@ -483,33 +483,46 @@ def run_eoq_joint1_tensors(
                 )
     train_s = time.perf_counter() - train_start
 
-    with torch.no_grad():
-        best_mask = _topk_mask(logits).detach().bool().clone()
-        best_scales = log_scales.detach().exp().clone()
-        best_step = steps - 1
+    if steps == 0:
+        best_mask = initial_mask.detach().bool().clone()
+        best_step = -1
+        final_quantized = _initial_pcg_q.detach().clone()
+        final_codes = _initial_pcg_codes.detach().clone()
+        final_loss = initial_pcg_loss
+        final_s = 0.0
+    else:
+        with torch.no_grad():
+            best_mask = _topk_mask(logits).detach().bool().clone()
+            best_scales = log_scales.detach().exp().clone()
+            best_step = steps - 1
 
-    final_start = time.perf_counter()
-    final_delta = _pcg_delta(
-        W,
-        H,
-        best_mask,
-        pcg_iters=pcg_iters,
-        preconditioner_inv=preconditioner_inv,
-        row_batch_size=row_batch_size,
-    )
-    final_target = best_mask.to(dtype=W.dtype) * (W + final_delta)
-    final_quantized, final_codes = _quantize_nonzero(final_target, best_mask, best_scales, group_size)
-    _final_scales, final_quantized = _scale_refit(
-        W,
-        H,
-        best_mask,
-        final_codes,
-        best_scales,
-        group_size,
-        sweeps=scale_refit_sweeps,
-    )
-    final_loss = float(_h_loss(W, final_quantized, H).item())
-    final_s = time.perf_counter() - final_start
+        final_start = time.perf_counter()
+        final_delta = _pcg_delta(
+            W,
+            H,
+            best_mask,
+            pcg_iters=pcg_iters,
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=row_batch_size,
+        )
+        final_target = best_mask.to(dtype=W.dtype) * (W + final_delta)
+        final_quantized, final_codes = _quantize_nonzero(
+            final_target,
+            best_mask,
+            best_scales,
+            group_size,
+        )
+        _final_scales, final_quantized = _scale_refit(
+            W,
+            H,
+            best_mask,
+            final_codes,
+            best_scales,
+            group_size,
+            sweeps=scale_refit_sweeps,
+        )
+        final_loss = float(_h_loss(W, final_quantized, H).item())
+        final_s = time.perf_counter() - final_start
 
     reference_zero_loss = float(_h_loss(W, torch.zeros_like(W), H).item())
     active_zero_count = int((final_codes[best_mask] == 0).sum().item())
