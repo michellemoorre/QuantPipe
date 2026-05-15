@@ -263,6 +263,57 @@ def _empty_corr_accum() -> dict[str, float | int]:
 
 
 @torch.no_grad()
+def _oracle_delta_loss_table(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    patterns: torch.Tensor | None = None,
+    h_blocks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    block = 8
+    if int(group_size) % block != 0:
+        raise ValueError("EOQ oracle delta table requires group_size divisible by 8.")
+    rows, columns = W.shape
+    groups = columns // block
+    if patterns is None:
+        patterns = _subset_patterns(W.device, W.dtype, block=block)
+    else:
+        patterns = patterns.to(device=W.device, dtype=W.dtype)
+    if h_blocks is None:
+        h_blocks = torch.stack(
+            [H[start : start + block, start : start + block] for start in range(0, columns, block)],
+            dim=0,
+        ).to(device=W.device, dtype=W.dtype)
+    else:
+        h_blocks = h_blocks.to(device=W.device, dtype=W.dtype)
+
+    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
+    candidate_codes = _nearest_nonzero_codes((W + delta) / scale_expanded)
+    q_candidate = scale_expanded * candidate_codes
+    q_full = torch.where(mask.bool(), quantized.to(dtype=W.dtype), q_candidate)
+
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    q_current = quantized.reshape(rows, groups, block).to(dtype=W.dtype)
+    q_candidates = q_full.reshape(rows, groups, block)
+    d = patterns.reshape(1, 1, patterns.shape[0], block) * q_candidates.unsqueeze(2)
+    d = d - q_current.unsqueeze(2)
+    residual_g = residual.reshape(rows, groups, block)
+    linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
+    quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
+    delta_loss = linear + 0.5 * quadratic
+    current_indices = _subset_indices_from_mask(mask, block=block)
+    current_delta = delta_loss.gather(-1, current_indices.unsqueeze(-1)).squeeze(-1)
+    current_delta_abs_max = float(current_delta.abs().max().item())
+    delta_loss.scatter_(-1, current_indices.unsqueeze(-1), 0.0)
+    return delta_loss, current_indices, current_delta_abs_max
+
+
+@torch.no_grad()
 def _oracle_subset_diagnostics(
     W: torch.Tensor,
     H: torch.Tensor,
@@ -290,13 +341,6 @@ def _oracle_subset_diagnostics(
         [H[start : start + block, start : start + block] for start in range(0, columns, block)],
         dim=0,
     ).to(dtype=W.dtype)
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
-    target = W + delta
-    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
-    candidate_codes = _nearest_nonzero_codes(target / scale_expanded)
-    q_candidate = scale_expanded * candidate_codes
-    q_full = torch.where(mask.bool(), quantized.to(dtype=W.dtype), q_candidate)
-    current_indices = _subset_indices_from_mask(mask, block=block)
     batch_size = max(1, int(row_batch_size))
     oracle_gain_chunks: list[torch.Tensor] = []
     model_rank_chunks: list[torch.Tensor] = []
@@ -312,21 +356,18 @@ def _oracle_subset_diagnostics(
     for start in range(0, rows, batch_size):
         end = min(start + batch_size, rows)
         row_slice = slice(start, end)
-        q_current = quantized[row_slice].reshape(end - start, groups, block)
-        q_candidates = q_full[row_slice].reshape(end - start, groups, block)
-        d = patterns.reshape(1, 1, patterns.shape[0], block) * q_candidates.unsqueeze(2)
-        d = d - q_current.unsqueeze(2)
-        residual_g = residual[row_slice].reshape(end - start, groups, block)
-        linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
-        quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
-        delta_loss = linear + 0.5 * quadratic
-        current_idx = current_indices[row_slice]
-        current_delta = delta_loss.gather(-1, current_idx.unsqueeze(-1)).squeeze(-1)
-        current_delta_abs_max = max(
-            current_delta_abs_max,
-            float(current_delta.abs().max().item()),
+        delta_loss, current_idx, batch_current_delta_abs_max = _oracle_delta_loss_table(
+            W[row_slice],
+            H,
+            mask[row_slice],
+            delta[row_slice],
+            quantized[row_slice],
+            scales[row_slice],
+            group_size,
+            patterns=patterns,
+            h_blocks=h_blocks,
         )
-        delta_loss.scatter_(-1, current_idx.unsqueeze(-1), 0.0)
+        current_delta_abs_max = max(current_delta_abs_max, batch_current_delta_abs_max)
         gain = -delta_loss
         min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
         best_gain = torch.clamp(-min_delta, min=0.0)
@@ -754,6 +795,25 @@ def run_eoq_joint1_tensors(
     if mask_parameterization not in {"coord", "subset70"}:
         raise ValueError(f"Unsupported EOQ mask parameterization: {mask_parameterization!r}")
     subset_temperature = float(getattr(backend_config, "eoq_subset_temperature", 1.0))
+    objective_mode = str(getattr(backend_config, "eoq_objective", "reconstruction")).lower()
+    if objective_mode in {"recon", "reconstruction_loss"}:
+        objective_mode = "reconstruction"
+    if objective_mode in {"oracle", "oracle_ce", "oracle_distillation"}:
+        objective_mode = "oracle_distill"
+    if objective_mode not in {"reconstruction", "oracle_distill"}:
+        raise ValueError(f"Unsupported EOQ objective: {objective_mode!r}")
+    if objective_mode == "oracle_distill" and mask_parameterization != "subset70":
+        raise ValueError("EOQ oracle_distill objective requires subset70 mask parameterization.")
+    oracle_distill_tau_start = float(
+        getattr(backend_config, "eoq_oracle_distill_tau_start", 0.1)
+    )
+    oracle_distill_tau_end = float(getattr(backend_config, "eoq_oracle_distill_tau_end", 0.1))
+    oracle_distill_model_tau = float(
+        getattr(backend_config, "eoq_oracle_distill_model_tau", 1.0)
+    )
+    oracle_distill_scale_loss_weight = float(
+        getattr(backend_config, "eoq_oracle_distill_scale_loss_weight", 0.0)
+    )
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
@@ -819,6 +879,12 @@ def run_eoq_joint1_tensors(
                 gap=float(backend_config.eoq_init_logit_gap),
             )
         )
+    oracle_h_blocks = None
+    if objective_mode == "oracle_distill":
+        oracle_h_blocks = torch.stack(
+            [H[start : start + 8, start : start + 8] for start in range(0, columns, 8)],
+            dim=0,
+        ).to(device=W.device, dtype=W.dtype)
     else:
         logits = torch.nn.Parameter(
             torch.where(
@@ -864,54 +930,135 @@ def run_eoq_joint1_tensors(
         row_idx = _batch_rows(step, rows, row_batch_size, W.device)
         visited_rows[row_idx] = True
         batch_logits = logits[row_idx]
-        if mask_parameterization == "subset70":
-            relaxed_mask, _hard_mask = _subset_ste_mask(
-                batch_logits,
-                subset_patterns,
-                temperature=subset_temperature,
-            )
-        else:
-            relaxed_mask, _hard_mask = _ste_mask(batch_logits)
-        with torch.no_grad():
-            if mask_parameterization == "subset70":
+        training_stats: dict[str, float] = {}
+        if objective_mode == "oracle_distill":
+            with torch.no_grad():
                 full_hard_mask = _subset_hard_mask(logits, subset_patterns).bool()
+                batch_delta = _pcg_delta(
+                    W,
+                    H,
+                    full_hard_mask,
+                    pcg_iters=pcg_iters,
+                    preconditioner_inv=preconditioner_inv,
+                    row_batch_size=row_batch_size,
+                    rows=row_idx,
+                )
+            batch_hard = full_hard_mask[row_idx]
+            scale_groups = log_scales[row_idx].exp().clamp_min(1e-8)
+            scales = _expand_group_values(scale_groups, group_size).clamp_min(1e-8)
+            with torch.no_grad():
+                target = batch_hard.to(dtype=W.dtype) * (W[row_idx] + batch_delta)
+                hard_codes = _nearest_nonzero_codes(target / scales.detach())
+                hard_codes = hard_codes * batch_hard.to(dtype=W.dtype)
+            quantized = scales * hard_codes
+            scale_loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
+            with torch.no_grad():
+                candidate, _candidate_hard, inactive_target = _training_candidate(
+                    W,
+                    H,
+                    full_hard_mask,
+                    batch_delta,
+                    row_idx,
+                    mode=inactive_target_mode,
+                )
+                inactive_stats = _inactive_target_stats(
+                    candidate,
+                    inactive_target,
+                    batch_hard,
+                    scales.detach(),
+                )
+                delta_loss, current_idx, current_delta_abs_max = _oracle_delta_loss_table(
+                    W[row_idx],
+                    H,
+                    batch_hard,
+                    batch_delta,
+                    quantized.detach(),
+                    scale_groups.detach(),
+                    group_size,
+                    patterns=subset_patterns,
+                    h_blocks=oracle_h_blocks,
+                )
+                oracle_tau = _tau_at_step(
+                    oracle_distill_tau_start,
+                    oracle_distill_tau_end,
+                    step,
+                    steps,
+                )
+                p_oracle = torch.softmax(
+                    -delta_loss / max(float(oracle_tau), 1e-12),
+                    dim=-1,
+                )
+                min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
+                oracle_entropy = -(p_oracle * p_oracle.clamp_min(1e-12).log()).sum(dim=-1)
+            log_probs = torch.log_softmax(
+                batch_logits / max(float(oracle_distill_model_tau), 1e-6),
+                dim=-1,
+            )
+            mask_loss = -(p_oracle * log_probs).sum(dim=-1).mean()
+            loss = mask_loss + oracle_distill_scale_loss_weight * scale_loss
+            tau = float(oracle_tau)
+            training_stats = {
+                "oracle_distill_mask_loss": float(mask_loss.detach().item()),
+                "oracle_distill_scale_loss": float(scale_loss.detach().item()),
+                "oracle_distill_tau": float(oracle_tau),
+                "oracle_distill_entropy": float(oracle_entropy.mean().item()),
+                "oracle_distill_current_delta_abs_max": float(current_delta_abs_max),
+                "oracle_distill_improvable_group_frac": float(
+                    (min_delta < -float(oracle_eps)).float().mean().item()
+                ),
+                "oracle_distill_current_is_oracle_frac": float(
+                    (oracle_idx == current_idx).float().mean().item()
+                ),
+            }
+        else:
+            if mask_parameterization == "subset70":
+                relaxed_mask, _hard_mask = _subset_ste_mask(
+                    batch_logits,
+                    subset_patterns,
+                    temperature=subset_temperature,
+                )
             else:
-                full_hard_mask = _topk_mask(logits).bool()
-            batch_delta = _pcg_delta(
-                W,
-                H,
-                full_hard_mask,
-                pcg_iters=pcg_iters,
-                preconditioner_inv=preconditioner_inv,
-                row_batch_size=row_batch_size,
-                rows=row_idx,
+                relaxed_mask, _hard_mask = _ste_mask(batch_logits)
+            with torch.no_grad():
+                if mask_parameterization == "subset70":
+                    full_hard_mask = _subset_hard_mask(logits, subset_patterns).bool()
+                else:
+                    full_hard_mask = _topk_mask(logits).bool()
+                batch_delta = _pcg_delta(
+                    W,
+                    H,
+                    full_hard_mask,
+                    pcg_iters=pcg_iters,
+                    preconditioner_inv=preconditioner_inv,
+                    row_batch_size=row_batch_size,
+                    rows=row_idx,
+                )
+            scales = _expand_group_values(log_scales[row_idx].exp(), group_size).clamp_min(1e-8)
+            with torch.no_grad():
+                candidate, batch_hard, inactive_target = _training_candidate(
+                    W,
+                    H,
+                    full_hard_mask,
+                    batch_delta,
+                    row_idx,
+                    mode=inactive_target_mode,
+                )
+                inactive_stats = _inactive_target_stats(
+                    candidate,
+                    inactive_target,
+                    batch_hard,
+                    scales.detach(),
+                )
+            tau = _tau_at_step(
+                float(backend_config.eoq_tau_start),
+                float(backend_config.eoq_tau_end),
+                step,
+                steps,
             )
-        scales = _expand_group_values(log_scales[row_idx].exp(), group_size).clamp_min(1e-8)
-        with torch.no_grad():
-            candidate, batch_hard, inactive_target = _training_candidate(
-                W,
-                H,
-                full_hard_mask,
-                batch_delta,
-                row_idx,
-                mode=inactive_target_mode,
-            )
-            inactive_stats = _inactive_target_stats(
-                candidate,
-                inactive_target,
-                batch_hard,
-                scales.detach(),
-            )
-        u = candidate / scales
-        tau = _tau_at_step(
-            float(backend_config.eoq_tau_start),
-            float(backend_config.eoq_tau_end),
-            step,
-            steps,
-        )
-        codes = _ste_nonzero_codes(u, tau)
-        quantized = relaxed_mask * scales * codes
-        loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
+            u = candidate / scales
+            codes = _ste_nonzero_codes(u, tau)
+            quantized = relaxed_mask * scales * codes
+            loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
         loss.backward()
         mask_grad_norm = _grad_norm(logits.grad)
         scale_grad_norm = _grad_norm(log_scales.grad)
@@ -952,6 +1099,7 @@ def run_eoq_joint1_tensors(
                     "scale_grad_norm": scale_grad_norm,
                     "mask_scale_grad_ratio": mask_grad_norm / max(scale_grad_norm, 1e-12),
                     **inactive_stats,
+                    **training_stats,
                     "changed_coord_frac_vs_init": float(
                         (current_mask != initial_mask).float().mean().item()
                     ),
@@ -1139,8 +1287,21 @@ def run_eoq_joint1_tensors(
         "active_zero_count": active_zero_count,
         "pcg_iters": pcg_iters,
         "pcg_preconditioner": str(backend_config.pcg_preconditioner),
+        "objective": objective_mode,
         "mask_parameterization": mask_parameterization,
         "subset_temperature": subset_temperature if mask_parameterization == "subset70" else None,
+        "oracle_distill_tau_start": (
+            oracle_distill_tau_start if objective_mode == "oracle_distill" else None
+        ),
+        "oracle_distill_tau_end": (
+            oracle_distill_tau_end if objective_mode == "oracle_distill" else None
+        ),
+        "oracle_distill_model_tau": (
+            oracle_distill_model_tau if objective_mode == "oracle_distill" else None
+        ),
+        "oracle_distill_scale_loss_weight": (
+            oracle_distill_scale_loss_weight if objective_mode == "oracle_distill" else None
+        ),
         "oracle_diagnostics": oracle_diagnostics,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (

@@ -289,6 +289,50 @@ def test_tensor_core_runs_with_oracle_diagnostics():
     assert result.stats["oracle_best_gain_norm"] is not None
 
 
+def test_tensor_core_runs_with_oracle_distill_objective():
+    torch.manual_seed(10)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=2,
+        eoq_row_batch_size=2,
+        eoq_mask_parameterization="subset70",
+        eoq_objective="oracle_distill",
+        eoq_lr_mask=0.02,
+        eoq_lr_scale=0.0,
+        eoq_init_logit_gap=6.0,
+        eoq_logit_noise=0.0,
+        eoq_trace_interval=1,
+        eoq_trace_hard_eval=True,
+        eoq_finalize_best_trace=True,
+        eoq_oracle_distill_tau_start=0.1,
+        eoq_oracle_distill_tau_end=0.1,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=8,
+        compute_exact_baseline=False,
+    )
+
+    last_trace = result.stats["mask_trace"][-1]
+    assert result.stats["objective"] == "oracle_distill"
+    assert result.stats["mask_parameterization"] == "subset70"
+    assert "oracle_distill_mask_loss" in last_trace
+    assert last_trace["oracle_distill_current_delta_abs_max"] <= 1e-6
+    assert (
+        last_trace["oracle_distill_improvable_group_frac"]
+        <= 1.0 - last_trace["oracle_distill_current_is_oracle_frac"] + 1e-6
+    )
+    assert torch.isfinite(result.weight).all()
+
+
 def _spd_matrix(size: int) -> torch.Tensor:
     base = torch.randn(size, size)
     return base @ base.t() + 0.1 * torch.eye(size)

@@ -78,8 +78,13 @@ class BackendConfig:
     eoq_trace_interval: int = 0
     eoq_trace_hard_eval: bool = False
     eoq_finalize_best_trace: bool = False
+    eoq_objective: str = "reconstruction"
     eoq_mask_parameterization: str = "coord"
     eoq_subset_temperature: float = 1.0
+    eoq_oracle_distill_tau_start: float = 0.1
+    eoq_oracle_distill_tau_end: float = 0.1
+    eoq_oracle_distill_model_tau: float = 1.0
+    eoq_oracle_distill_scale_loss_weight: float = 0.0
     eoq_oracle_diagnostics: bool = False
     eoq_oracle_row_batch_size: int = 64
     eoq_oracle_eps: float = 1e-12

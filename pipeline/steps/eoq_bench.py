@@ -688,8 +688,19 @@ def _result_row(
         "effective_sparsity": _scalar_or_none(stats.get("effective_sparsity")),
         "active_zero_count": int(stats.get("active_zero_count") or 0),
         "pcg_iters": int(stats.get("pcg_iters") or 0),
+        "objective": str(stats.get("objective") or ""),
         "mask_parameterization": str(stats.get("mask_parameterization") or ""),
         "subset_temperature": _scalar_or_none(stats.get("subset_temperature")),
+        "oracle_distill_tau_start": _scalar_or_none(
+            stats.get("oracle_distill_tau_start")
+        ),
+        "oracle_distill_tau_end": _scalar_or_none(stats.get("oracle_distill_tau_end")),
+        "oracle_distill_model_tau": _scalar_or_none(
+            stats.get("oracle_distill_model_tau")
+        ),
+        "oracle_distill_scale_loss_weight": _scalar_or_none(
+            stats.get("oracle_distill_scale_loss_weight")
+        ),
         "oracle_diagnostics": bool(stats.get("oracle_diagnostics") or False),
         "oracle_improvable_group_frac": _scalar_or_none(
             stats.get("oracle_improvable_group_frac")
@@ -753,6 +764,21 @@ def _result_row(
         "last_trace_tau": _scalar_or_none(last_trace.get("tau")),
         "last_visited_rows_frac": _scalar_or_none(last_trace.get("visited_rows_frac")),
         "last_soft_batch_loss": _scalar_or_none(last_trace.get("soft_batch_loss")),
+        "last_oracle_distill_mask_loss": _scalar_or_none(
+            last_trace.get("oracle_distill_mask_loss")
+        ),
+        "last_oracle_distill_scale_loss": _scalar_or_none(
+            last_trace.get("oracle_distill_scale_loss")
+        ),
+        "last_oracle_distill_entropy": _scalar_or_none(
+            last_trace.get("oracle_distill_entropy")
+        ),
+        "last_oracle_distill_improvable_group_frac": _scalar_or_none(
+            last_trace.get("oracle_distill_improvable_group_frac")
+        ),
+        "last_oracle_distill_current_is_oracle_frac": _scalar_or_none(
+            last_trace.get("oracle_distill_current_is_oracle_frac")
+        ),
         "last_hard_loss_norm": _scalar_or_none(last_trace.get("hard_loss_norm")),
         "last_hard_gain_vs_initial_pcg": _scalar_or_none(
             last_trace.get("hard_gain_vs_initial_pcg")
