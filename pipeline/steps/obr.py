@@ -147,6 +147,16 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                 selected_modules_for_guard.append(
                     (full_name, resolve_module(layer, relative_name))
                 )
+    if "require_selected_module_count" in config:
+        expected_count = int(config["require_selected_module_count"])
+        selected_count = len(selected_modules_for_guard)
+        if selected_count != expected_count:
+            selected_preview = [name for name, _module in selected_modules_for_guard[:20]]
+            raise ValueError(
+                "step: obr selected module count mismatch: "
+                f"expected {expected_count}, got {selected_count}. "
+                f"First selected modules: {selected_preview}"
+            )
     selection_guard = validate_protected_module_selection(
         model,
         selected_modules_for_guard,

@@ -6,6 +6,7 @@ from importlib import import_module
 
 
 _BACKEND_MODULES = {
+    "eoq_joint1": "obr_standalone.backends.eoq_joint1",
     "exact_quantopt": "obr_standalone.backends.exact_quantopt",
     "experimental_sparse_quantopt": "obr_standalone.backends.experimental_sparse_quantopt",
     "grad_kfac_pcg": "obr_standalone.backends.grad_kfac_pcg",

@@ -65,6 +65,16 @@ class BackendConfig:
     row_batch_size: int = 4096
     pcg_iters: int = 24
     pcg_preconditioner: str = "jacobi"
+    eoq_steps: int = 64
+    eoq_lr_mask: float = 0.03
+    eoq_lr_scale: float = 0.01
+    eoq_tau_start: float = 0.3
+    eoq_tau_end: float = 0.05
+    eoq_row_batch_size: int = 512
+    eoq_scale_refit_sweeps: int = 4
+    eoq_init_logit_gap: float = 2.0
+    eoq_logit_noise: float = 0.001
+    eoq_grad_clip: float = 1.0
     kfac_g_mode: str = "identity"
     kfac_g_transform: str = "raw"
     kfac_g_alpha: float = 1.0
