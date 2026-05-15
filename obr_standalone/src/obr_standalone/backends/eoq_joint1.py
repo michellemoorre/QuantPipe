@@ -100,7 +100,7 @@ def optimal_eoq_joint1(
         prune_m=int(prune_m),
         prune_score_mode=str(prune_score_mode),
         ria_alpha=float(ria_alpha),
-        compute_exact_baseline=True,
+        compute_exact_baseline=bool(getattr(backend_config, "eoq_compute_exact_baseline", False)),
         progress_label=str(getattr(wrapper, "name", "unknown")),
         debug_sync=bool(debug_sync),
     )

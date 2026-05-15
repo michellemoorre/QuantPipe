@@ -454,8 +454,8 @@ def run_eoq_joint1_tensors(
                 rows=row_idx,
             )
         scales = _expand_group_values(log_scales[row_idx].exp(), group_size).clamp_min(1e-8)
-        target = relaxed_mask * (W[row_idx] + batch_delta.detach())
-        u = target / scales
+        candidate = W[row_idx] + batch_delta.detach()
+        u = candidate / scales
         tau = _tau_at_step(
             float(backend_config.eoq_tau_start),
             float(backend_config.eoq_tau_end),
