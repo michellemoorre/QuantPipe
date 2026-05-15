@@ -294,8 +294,8 @@ def _oracle_subset_diagnostics(
     target = W + delta
     scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
     candidate_codes = _nearest_nonzero_codes(target / scale_expanded)
-    candidate_codes = torch.where(mask.bool(), codes.to(dtype=W.dtype), candidate_codes)
-    q_full = scale_expanded * candidate_codes
+    q_candidate = scale_expanded * candidate_codes
+    q_full = torch.where(mask.bool(), quantized.to(dtype=W.dtype), q_candidate)
     current_indices = _subset_indices_from_mask(mask, block=block)
     batch_size = max(1, int(row_batch_size))
     oracle_gain_chunks: list[torch.Tensor] = []
@@ -305,6 +305,8 @@ def _oracle_subset_diagnostics(
     improvable = 0
     top1_current = 0
     model_top1_matches = 0
+    current_delta_abs_max = 0.0
+    invariant_violations = 0
     model_corr = _empty_corr_accum()
     linear_corr = _empty_corr_accum()
     for start in range(0, rows, batch_size):
@@ -318,13 +320,22 @@ def _oracle_subset_diagnostics(
         linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
         quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
         delta_loss = linear + 0.5 * quadratic
+        current_idx = current_indices[row_slice]
+        current_delta = delta_loss.gather(-1, current_idx.unsqueeze(-1)).squeeze(-1)
+        current_delta_abs_max = max(
+            current_delta_abs_max,
+            float(current_delta.abs().max().item()),
+        )
+        delta_loss.scatter_(-1, current_idx.unsqueeze(-1), 0.0)
         gain = -delta_loss
         min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
         best_gain = torch.clamp(-min_delta, min=0.0)
-        current_idx = current_indices[row_slice]
         oracle_gain_chunks.append(best_gain.detach().float().cpu())
         improvable += int((min_delta < -float(eps)).sum().item())
         top1_current += int((oracle_idx == current_idx).sum().item())
+        invariant_violations += int(
+            ((min_delta < -float(eps)) & (oracle_idx == current_idx)).sum().item()
+        )
         if mask_parameterization == "subset70" and logits.ndim == 3:
             model_scores = logits[row_slice].detach().float()
         else:
@@ -354,6 +365,8 @@ def _oracle_subset_diagnostics(
         "oracle_best_gain_p95": float(torch.quantile(best_gain_all, 0.95).item()),
         "oracle_best_gain_p99": float(torch.quantile(best_gain_all, 0.99).item()),
         "oracle_top1_subset_is_current_frac": float(top1_current / max(total_groups, 1)),
+        "oracle_current_delta_abs_max": current_delta_abs_max,
+        "oracle_invariant_violation_frac": float(invariant_violations / max(total_groups, 1)),
         "oracle_model_rank_of_oracle_subset_mean": float(rank_all.mean().item()),
         "oracle_model_rank_of_oracle_subset_median": float(torch.quantile(rank_all, 0.50).item()),
         "oracle_model_prob_on_oracle_subset_mean": float(prob_all.mean().item()),
