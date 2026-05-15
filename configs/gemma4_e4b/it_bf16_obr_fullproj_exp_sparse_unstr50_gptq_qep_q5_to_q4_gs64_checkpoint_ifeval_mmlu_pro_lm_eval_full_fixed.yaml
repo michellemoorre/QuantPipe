@@ -1,0 +1,56 @@
+run:
+  name: gemma4_e4b_it_bf16_obr_fullproj_exp_sparse_unstr50_gptq_qep_q5_to_q4_gs64_checkpoint_ifeval_mmlu_pro_lm_eval_full_fixed
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e4b_it_bf16_obr_fullproj_exp_sparse_unstr50_checkpoint
+  - step: eval
+    name: eval_ifeval
+    use: lm_eval_ifeval
+  - step: eval
+    name: eval_mmlu_pro
+    use: lm_eval_mmlu_pro
+
+load:
+  gemma4_e4b_it_bf16_obr_fullproj_exp_sparse_unstr50_checkpoint:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E4B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/logs/gemma4_e4b_it_bf16_obr_fullproj_exp_sparse_unstr50_gptq_qep_q5_to_q4_gs64_ultimate_wanda_token_calib_u_random256_5120_dist_proxy_light/steps/save_checkpoint/model_state_dict.pt
+      strict: true
+
+eval:
+  lm_eval_ifeval:
+    method: lm_eval
+    tasks:
+      - ifeval
+    batch_size: auto
+    max_batch_size: 16
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: true
+    enable_thinking: false
+    gen_kwargs:
+      until:
+        - "<end_of_turn>"
+        - "<turn|>"
+        - "<eos>"
+      max_gen_toks: 768
+      do_sample: false
+
+  lm_eval_mmlu_pro:
+    method: lm_eval
+    tasks:
+      - leaderboard_mmlu_pro
+    batch_size: auto
+    max_batch_size: 8
+    max_length: 8192
+    add_bos_token: true
+    apply_chat_template: true
+    fewshot_as_multiturn: true
+    enable_thinking: false
