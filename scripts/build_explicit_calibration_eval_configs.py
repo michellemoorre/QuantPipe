@@ -4,10 +4,20 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from pipeline.gemma4_modules import (
+    PLE_PROTECTED_PATTERNS,
+    projection_patterns_for_obr_profile,
+)
 
 
 DEFAULT_GPTQ_BASE = Path(
@@ -45,9 +55,8 @@ def main() -> None:
         "--obr-apply-weight-schedule",
         action="store_true",
         help=(
-            "When building OBR configs, copy the provided weight schedule into "
-            "the OBR compression config so sparse modules use the same per-module "
-            "bit-width/symmetry/group-size settings as the post-OBR quantizer."
+            "Deprecated compatibility flag. OBR configs now carry weight_schedule "
+            "directly when a schedule is available for the target profile."
         ),
     )
     parser.add_argument(
@@ -308,14 +317,6 @@ def _build_obr_config(
         compression_cfg["prune_n"] = int(obr_prune_n)
     if obr_prune_m is not None:
         compression_cfg["prune_m"] = int(obr_prune_m)
-    if obr_apply_weight_schedule:
-        schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
-        if not isinstance(schedule_for_obr, dict):
-            raise ValueError(
-                "--obr-apply-weight-schedule requires either --weight-schedule-json "
-                "or a weight_schedule in the base quantize config"
-            )
-        _apply_obr_weight_schedule(compression_cfg, schedule_for_obr)
     obr_cfg["compression"] = compression_cfg
     if obr_backend_name:
         backend_cfg = dict(obr_cfg.get("backend") or {})
@@ -334,6 +335,16 @@ def _build_obr_config(
             profile=obr_target_profile,
             obr_cfg=obr_cfg,
             quant_cfg=quant_cfg,
+        )
+    schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
+    if isinstance(schedule_for_obr, dict) and (
+        obr_target_profile != "base" or obr_apply_weight_schedule
+    ):
+        obr_cfg["weight_schedule"] = _relax_weight_schedule_matches(schedule_for_obr)
+    elif obr_apply_weight_schedule:
+        raise ValueError(
+            "--obr-apply-weight-schedule requires either --weight-schedule-json "
+            "or a weight_schedule in the base quantize config"
         )
     cfg["quantize"] = {quant_key: quant_cfg}
 
@@ -354,7 +365,7 @@ def _build_obr_config(
     metadata["obr_target_profile"] = obr_target_profile
     if obr_backend_name:
         metadata["obr_backend_name"] = obr_backend_name
-    if obr_apply_weight_schedule:
+    if isinstance(obr_cfg.get("weight_schedule"), dict):
         metadata["obr_applies_weight_schedule"] = True
     metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
     if schedule_tag:
@@ -363,29 +374,16 @@ def _build_obr_config(
     return cfg
 
 
-ALL_LAYER_PROJECTION_PATTERNS = [
-    "model.language_model.layers.*.self_attn.k_proj",
-    "model.language_model.layers.*.self_attn.v_proj",
-    "model.language_model.layers.*.self_attn.q_proj",
-    "model.language_model.layers.*.self_attn.o_proj",
-    "model.language_model.layers.*.mlp.gate_proj",
-    "model.language_model.layers.*.mlp.up_proj",
-    "model.language_model.layers.*.mlp.down_proj",
-]
-
-ALL_LAYER_PROJECTION_PATTERNS_EXCEPT_DOWN = [
-    pattern
-    for pattern in ALL_LAYER_PROJECTION_PATTERNS
-    if not pattern.endswith(".mlp.down_proj")
-]
-
-PLE_PROTECTED_PATTERNS = [
-    "model.language_model.per_layer_model_projection",
-    "model.language_model.per_layer_projection_norm",
-    "model.language_model.layers.*.per_layer_input_gate",
-    "model.language_model.layers.*.per_layer_projection",
-    "model.language_model.layers.*.post_per_layer_input_norm",
-]
+def _relax_weight_schedule_matches(schedule_cfg: dict[str, Any]) -> dict[str, Any]:
+    schedule = copy.deepcopy(schedule_cfg)
+    schedule["variant"] = f"{schedule.get('variant', 'schedule')}_obr_subset"
+    for group in schedule.get("groups") or []:
+        if isinstance(group, dict):
+            match = dict(group.get("match") or {})
+            match["allow_empty"] = True
+            match["allow_missing"] = True
+            group["match"] = match
+    return schedule
 
 
 def _apply_obr_target_profile(
@@ -394,12 +392,7 @@ def _apply_obr_target_profile(
     obr_cfg: dict[str, Any],
     quant_cfg: dict[str, Any],
 ) -> None:
-    if profile == "all_layer_proj_except_embed_ple":
-        obr_projection_patterns = list(ALL_LAYER_PROJECTION_PATTERNS)
-    elif profile == "all_layer_proj_except_down_embed_ple":
-        obr_projection_patterns = list(ALL_LAYER_PROJECTION_PATTERNS_EXCEPT_DOWN)
-    else:
-        raise ValueError(f"Unsupported OBR target profile: {profile!r}")
+    obr_projection_patterns = list(projection_patterns_for_obr_profile(profile))
 
     obr_cfg["include_module_patterns"] = list(obr_projection_patterns)
     obr_cfg["exclude_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
@@ -427,63 +420,6 @@ def _apply_obr_target_profile(
                 match["allow_missing"] = True
                 group["match"] = match
         quant_cfg["weight_schedule"] = schedule_cfg
-
-
-def _apply_obr_weight_schedule(
-    compression_cfg: dict[str, Any],
-    schedule_cfg: dict[str, Any],
-) -> None:
-    default_weights = ((schedule_cfg.get("default") or {}).get("weights") or {})
-    if default_weights:
-        _copy_obr_weight_fields(compression_cfg, default_weights)
-
-    module_specs = dict(compression_cfg.get("module_weight_specs") or {})
-    for group in schedule_cfg.get("groups") or []:
-        if not isinstance(group, dict):
-            continue
-        weights = group.get("weights")
-        if not isinstance(weights, dict):
-            continue
-        spec = _obr_weight_spec_from_weights(weights)
-        match = group.get("match")
-        if not isinstance(match, dict):
-            continue
-        for pattern in match.get("patterns") or []:
-            module_specs[str(pattern)] = dict(spec)
-        layer_prefix = str(match.get("layer_prefix") or "model.language_model.layers")
-        suffixes = [str(suffix) for suffix in match.get("suffixes") or []]
-        for layer_index in _resolve_match_layers(match):
-            for suffix in suffixes:
-                module_specs[f"{layer_prefix}.{layer_index}.{suffix}"] = dict(spec)
-    if module_specs:
-        compression_cfg["module_weight_specs"] = module_specs
-
-
-def _copy_obr_weight_fields(target: dict[str, Any], weights: dict[str, Any]) -> None:
-    spec = _obr_weight_spec_from_weights(weights)
-    target["w_bits"] = spec["n_bit"]
-    target["w_symmetric"] = spec["symmetric"]
-    target["w_groupsize"] = spec["group_size"]
-
-
-def _obr_weight_spec_from_weights(weights: dict[str, Any]) -> dict[str, Any]:
-    granularity = weights.get("granularity") if isinstance(weights.get("granularity"), dict) else {}
-    return {
-        "n_bit": int(weights.get("n_bit", 4)),
-        "symmetric": bool(weights.get("symmetric", False)),
-        "group_size": int(granularity.get("block_size", weights.get("group_size", 64))),
-    }
-
-
-def _resolve_match_layers(match: dict[str, Any]) -> list[int]:
-    layers = [int(layer) for layer in match.get("layers") or []]
-    if "layer_range" in match:
-        raw_range = list(match["layer_range"])
-        if len(raw_range) != 2:
-            raise ValueError("weight_schedule match.layer_range must have [start, end].")
-        start, end = int(raw_range[0]), int(raw_range[1])
-        layers.extend(range(start, end + 1))
-    return sorted(set(layers))
 
 
 def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]:

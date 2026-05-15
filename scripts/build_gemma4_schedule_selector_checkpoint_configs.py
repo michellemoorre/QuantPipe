@@ -5,34 +5,21 @@ import argparse
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-ALL_LAYER_PROJECTION_PATTERNS = [
-    "model.language_model.layers.*.self_attn.k_proj",
-    "model.language_model.layers.*.self_attn.v_proj",
-    "model.language_model.layers.*.self_attn.q_proj",
-    "model.language_model.layers.*.self_attn.o_proj",
-    "model.language_model.layers.*.mlp.gate_proj",
-    "model.language_model.layers.*.mlp.up_proj",
-    "model.language_model.layers.*.mlp.down_proj",
-]
-
-PLE_PROTECTED_PATTERNS = [
-    "model.language_model.per_layer_model_projection",
-    "model.language_model.per_layer_projection_norm",
-    "model.language_model.layers.*.per_layer_input_gate",
-    "model.language_model.layers.*.per_layer_projection",
-    "model.language_model.layers.*.post_per_layer_input_norm",
-]
-
-EMBED_PATTERNS = [
-    "model.language_model.embed_tokens",
-    "model.language_model.embed_tokens_per_layer",
-]
+from pipeline.gemma4_modules import (
+    ALL_LAYER_PROJECTION_PATTERNS,
+    EMBED_PATTERNS,
+    PLE_PROTECTED_PATTERNS,
+)
 
 
 def main() -> None:

@@ -54,7 +54,6 @@ OBR_PRUNE_N="${OBR_PRUNE_N:-}"
 OBR_PRUNE_M="${OBR_PRUNE_M:-}"
 OBR_TARGET_PROFILE="${OBR_TARGET_PROFILE:-all_layer_proj_except_embed_ple}"
 OBR_BACKEND_NAME="${OBR_BACKEND_NAME:-}"
-OBR_APPLY_WEIGHT_SCHEDULE="${OBR_APPLY_WEIGHT_SCHEDULE:-0}"
 WEIGHT_SCHEDULE_JSON="${WEIGHT_SCHEDULE_JSON:-}"
 WEIGHT_SCHEDULE_TAG="${WEIGHT_SCHEDULE_TAG:-}"
 VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/views}"
@@ -75,9 +74,6 @@ for variant in "${VARIANTS[@]}"; do
 done
 if [ -n "${OBR_BACKEND_NAME}" ]; then
   GENERATOR_ARGS+=(--obr-backend-name "${OBR_BACKEND_NAME}")
-fi
-if [ "${OBR_APPLY_WEIGHT_SCHEDULE}" = "1" ]; then
-  GENERATOR_ARGS+=(--obr-apply-weight-schedule)
 fi
 if [ -n "${OBR_SPARSITY_RATIO}" ]; then
   GENERATOR_ARGS+=(--obr-sparsity-ratio "${OBR_SPARSITY_RATIO}")

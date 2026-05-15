@@ -10,6 +10,7 @@ from typing import Any
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
+from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.selectors import (
     is_excluded_module_name,
     is_included_module_name,
@@ -152,6 +153,11 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         config,
         action="obr",
     )
+    standalone_config, schedule_meta = _apply_obr_weight_schedule(
+        standalone_config,
+        config=config,
+        selected_modules=selected_modules_for_guard,
+    )
 
     previous_use_cache = _set_model_use_cache(model, False)
     try:
@@ -181,6 +187,12 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         f"g{standalone_config.compression.w_groupsize}  |  "
         f"{standalone_config.compression.prune_n}:{standalone_config.compression.prune_m}"
     )
+    if schedule_meta is not None:
+        log.info(
+            "obr weight schedule: "
+            f"default W{schedule_meta['default']['weights']['n_bit']}  |  "
+            f"groups={schedule_meta['counts']}"
+        )
 
     for layer_index, layer in enumerate(
         log.progress(layers[:layer_limit], "obr standalone layers", total=layer_limit)
@@ -294,6 +306,8 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         "artifacts_dir": artifacts.step_dir,
         "state_path": None,
     }
+    if schedule_meta is not None:
+        quantization_meta["weight_schedule"] = schedule_meta
     context.replace_runtime_namespace("quantization", quantization_meta)
     context.replace_runtime_namespace(
         "sparsity",
@@ -329,6 +343,8 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         "selection_guard": selection_guard,
         "materialized": True,
     }
+    if schedule_meta is not None:
+        meta["weight_schedule"] = schedule_meta
     context.write_json(artifacts.step_dir / "meta.json", meta)
 
     sparsity = total_zeros / total_params if total_params else 0.0
@@ -361,7 +377,7 @@ def _validate_obr_step_config(config: dict[str, Any]) -> None:
         raise ValueError("step: obr requires pipeline data: {...} for calibration batches.")
     unsupported = sorted(
         key
-        for key in ("extra_weight_module_patterns", "weight_schedule")
+        for key in ("extra_weight_module_patterns",)
         if key in config
     )
     if unsupported:
@@ -464,6 +480,112 @@ def _build_standalone_config(
         ),
     )
     return standalone_cfg
+
+
+def _apply_obr_weight_schedule(
+    standalone_config: Any,
+    *,
+    config: dict[str, Any],
+    selected_modules: list[tuple[str, Any]],
+) -> tuple[Any, dict[str, Any] | None]:
+    schedule_cfg = config.get("weight_schedule")
+    if not schedule_cfg:
+        return standalone_config, None
+    if not isinstance(schedule_cfg, dict):
+        raise ValueError("step: obr weight_schedule must be a mapping.")
+    schedule_cfg = _relax_schedule_matches_for_obr_subset(schedule_cfg)
+
+    compression = standalone_config.compression
+    base_group_config = {
+        "weights_scheme": {
+            "type": "int",
+            "n_bit": int(compression.w_bits),
+            "symmetric": bool(compression.w_symmetric),
+        },
+        "weights_granularity": {
+            "type": "block",
+            "axis": 0,
+            "block_size": int(compression.w_groupsize),
+        },
+    }
+    schedule_config = {
+        "weight_schedule": schedule_cfg,
+        "weights": {
+            "type": "int",
+            "n_bit": int(compression.w_bits),
+            "symmetric": bool(compression.w_symmetric),
+            "granularity": base_group_config["weights_granularity"],
+        },
+    }
+    module_groups, schedule_meta = build_weight_scheduled_module_groups(
+        model=None,
+        config=schedule_config,
+        except_layers=[],
+        base_config=base_group_config,
+        named_modules=selected_modules,
+    )
+    if schedule_meta is None:
+        return standalone_config, None
+
+    module_weight_specs = dict(compression.module_weight_specs or {})
+    for group in module_groups:
+        weights = dict((group.get("schedule") or {}).get("weights") or {})
+        spec = _obr_weight_spec_from_schedule_weights(
+            weights,
+            fallback_bits=int(compression.w_bits),
+            fallback_symmetric=bool(compression.w_symmetric),
+            fallback_group_size=int(compression.w_groupsize),
+        )
+        for module_name in (group.get("schedule") or {}).get("module_names") or []:
+            module_weight_specs[str(module_name)] = dict(spec)
+
+    default_weights = ((schedule_cfg.get("default") or {}).get("weights") or {})
+    default_spec = _obr_weight_spec_from_schedule_weights(
+        default_weights if isinstance(default_weights, dict) else {},
+        fallback_bits=int(compression.w_bits),
+        fallback_symmetric=bool(compression.w_symmetric),
+        fallback_group_size=int(compression.w_groupsize),
+    )
+    updated_compression = replace(
+        compression,
+        w_bits=default_spec["n_bit"],
+        w_symmetric=default_spec["symmetric"],
+        w_groupsize=default_spec["group_size"],
+        module_weight_specs=module_weight_specs,
+    )
+    return replace(standalone_config, compression=updated_compression), schedule_meta
+
+
+def _obr_weight_spec_from_schedule_weights(
+    weights: dict[str, Any],
+    *,
+    fallback_bits: int,
+    fallback_symmetric: bool,
+    fallback_group_size: int,
+) -> dict[str, Any]:
+    granularity = weights.get("granularity") if isinstance(weights.get("granularity"), dict) else {}
+    return {
+        "n_bit": int(weights.get("n_bit", fallback_bits)),
+        "symmetric": bool(weights.get("symmetric", fallback_symmetric)),
+        "group_size": int(
+            granularity.get(
+                "block_size",
+                weights.get("group_size", fallback_group_size),
+            )
+        ),
+    }
+
+
+def _relax_schedule_matches_for_obr_subset(schedule_cfg: dict[str, Any]) -> dict[str, Any]:
+    schedule = copy.deepcopy(schedule_cfg)
+    for group in schedule.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        match = dict(group.get("match") or {})
+        match["allow_empty"] = True
+        match["allow_missing"] = True
+        group["match"] = match
+    return schedule
 
 
 def _replace_section(base: Any, overrides: dict[str, Any], *, section: str) -> Any:
