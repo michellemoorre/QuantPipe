@@ -113,6 +113,41 @@ def test_tensor_core_runs_without_exact_baseline():
     assert torch.isfinite(result.weight).all()
 
 
+def test_tensor_core_can_finalize_best_trace():
+    torch.manual_seed(5)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=3,
+        eoq_row_batch_size=2,
+        eoq_logit_noise=0.0,
+        eoq_trace_interval=1,
+        eoq_trace_hard_eval=True,
+        eoq_finalize_best_trace=True,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=4,
+        compute_exact_baseline=False,
+    )
+
+    assert len(result.stats["mask_trace"]) == 3
+    assert result.stats["finalized_from_best_trace"] is True
+    assert result.stats["best_trace_step"] is not None
+    assert result.stats["best_step"] == result.stats["best_trace_step"]
+    assert (
+        abs(result.stats["loss_eoq_pcg_final_norm"] - result.stats["best_trace_hard_loss_norm"])
+        <= 1e-8
+    )
+
+
 def _spd_matrix(size: int) -> torch.Tensor:
     base = torch.randn(size, size)
     return base @ base.t() + 0.1 * torch.eye(size)

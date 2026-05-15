@@ -564,10 +564,15 @@ def run_eoq_joint1_tensors(
     if steps > 0 and trace_interval <= 0:
         trace_interval = max(1, steps // 8)
     trace_hard_eval = bool(getattr(backend_config, "eoq_trace_hard_eval", False))
+    finalize_best_trace = bool(getattr(backend_config, "eoq_finalize_best_trace", False))
     visited_rows = torch.zeros(rows, device=W.device, dtype=torch.bool)
     previous_trace_mask = initial_mask.detach().bool().clone()
     previous_trace_scales = initial_scales.detach().clone()
     previous_trace_hard_loss = float(initial_pcg_loss)
+    best_trace_mask: torch.Tensor | None = None
+    best_trace_scales: torch.Tensor | None = None
+    best_trace_step: int | None = None
+    best_trace_hard_loss: float | None = None
     for step in range(steps):
         optimizer.zero_grad(set_to_none=True)
         row_idx = _batch_rows(step, rows, row_batch_size, W.device)
@@ -705,6 +710,11 @@ def run_eoq_joint1_tensors(
                             ),
                         }
                     )
+                    if best_trace_hard_loss is None or hard_loss < best_trace_hard_loss:
+                        best_trace_hard_loss = float(hard_loss)
+                        best_trace_step = int(step)
+                        best_trace_mask = current_mask.detach().clone()
+                        best_trace_scales = current_scales.detach().clone()
                     previous_trace_hard_loss = hard_loss
                     del current_delta, _trace_q, _trace_codes, _trace_scales
                 mask_trace.append(trace_row)
@@ -712,6 +722,7 @@ def run_eoq_joint1_tensors(
                 previous_trace_scales = current_scales.detach().clone()
     train_s = time.perf_counter() - train_start
 
+    finalized_from_best_trace = False
     if steps == 0:
         best_mask = initial_mask.detach().bool().clone()
         best_step = -1
@@ -721,9 +732,17 @@ def run_eoq_joint1_tensors(
         final_s = 0.0
     else:
         with torch.no_grad():
-            best_mask = _topk_mask(logits).detach().bool().clone()
-            best_scales = log_scales.detach().exp().clone()
-            best_step = steps - 1
+            last_mask = _topk_mask(logits).detach().bool().clone()
+            last_scales = log_scales.detach().exp().clone()
+            if finalize_best_trace and best_trace_mask is not None and best_trace_scales is not None:
+                best_mask = best_trace_mask.detach().bool().clone()
+                best_scales = best_trace_scales.detach().clone()
+                best_step = int(best_trace_step)
+                finalized_from_best_trace = True
+            else:
+                best_mask = last_mask
+                best_scales = last_scales
+                best_step = steps - 1
 
         final_start = time.perf_counter()
         final_delta = _pcg_delta(
@@ -782,6 +801,11 @@ def run_eoq_joint1_tensors(
         ),
         "inactive_y_add_rms": float(mask_trace[-1]["inactive_y_add_rms"]) if mask_trace else None,
         "eoq_steps": steps,
+        "finalize_best_trace": finalize_best_trace,
+        "finalized_from_best_trace": finalized_from_best_trace,
+        "best_trace_step": best_trace_step,
+        "best_trace_hard_loss": best_trace_hard_loss,
+        "best_trace_hard_loss_norm": _normalized_loss(best_trace_hard_loss, reference_zero_loss),
         "best_step": int(best_step),
         "row_batch_size": row_batch_size,
         "scale_refit_sweeps": scale_refit_sweeps,

@@ -694,6 +694,11 @@ def _result_row(
         ),
         "inactive_y_add_rms": _scalar_or_none(stats.get("inactive_y_add_rms")),
         "eoq_steps": int(stats.get("eoq_steps") or 0),
+        "finalize_best_trace": bool(stats.get("finalize_best_trace") or False),
+        "finalized_from_best_trace": bool(stats.get("finalized_from_best_trace") or False),
+        "best_trace_step": _scalar_or_none(stats.get("best_trace_step")),
+        "best_trace_hard_loss_norm": _scalar_or_none(stats.get("best_trace_hard_loss_norm")),
+        "best_step": int(stats.get("best_step") or 0),
         "row_batch_size": int(stats.get("row_batch_size") or 0),
         "scale_refit_sweeps": int(stats.get("scale_refit_sweeps") or 0),
         "method_s": float(method_s),
@@ -821,8 +826,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Final Trace Diagnostics",
                 "",
-                "| layer | variant | step | hard norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | sat | y rms | scale update | grad ratio |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | final step | trace step | hard norm | best trace step | best trace norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | sat | y rms | scale update | grad ratio |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(traced_rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
@@ -830,8 +835,11 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "| "
                 f"{row['layer_index']} | "
                 f"{row['variant']} | "
+                f"{_fmt(row['best_step'])} | "
                 f"{_fmt(row['last_trace_step'])} | "
                 f"{_fmt(row['last_hard_loss_norm'])} | "
+                f"{_fmt(row['best_trace_step'])} | "
+                f"{_fmt(row['best_trace_hard_loss_norm'])} | "
                 f"{_fmt(row['last_hard_gain_vs_initial_pcg'])} | "
                 f"{_fmt(row['last_hard_gain_vs_prev_eval'])} | "
                 f"{_fmt(row['last_p05_top4_margin'])} | "
