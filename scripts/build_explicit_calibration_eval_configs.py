@@ -52,12 +52,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--obr-target-profile",
-        choices=["base", "all_layer_proj_except_embed_ple"],
+        choices=[
+            "base",
+            "all_layer_proj_except_embed_ple",
+            "all_layer_proj_except_down_embed_ple",
+        ],
         default="base",
         help=(
             "OBR target override. all_layer_proj_except_embed_ple prunes every "
             "decoder projection module and leaves token embeddings plus PLE-style "
-            "modules for the post-OBR quantization/protection path."
+            "modules for the post-OBR quantization/protection path. "
+            "all_layer_proj_except_down_embed_ple is the same, but leaves "
+            "mlp.down_proj to the post-OBR quantizer."
         ),
     )
     parser.add_argument("--weight-schedule-json", type=Path, default=None)
@@ -367,6 +373,12 @@ ALL_LAYER_PROJECTION_PATTERNS = [
     "model.language_model.layers.*.mlp.down_proj",
 ]
 
+ALL_LAYER_PROJECTION_PATTERNS_EXCEPT_DOWN = [
+    pattern
+    for pattern in ALL_LAYER_PROJECTION_PATTERNS
+    if not pattern.endswith(".mlp.down_proj")
+]
+
 PLE_PROTECTED_PATTERNS = [
     "model.language_model.per_layer_model_projection",
     "model.language_model.per_layer_projection_norm",
@@ -382,10 +394,14 @@ def _apply_obr_target_profile(
     obr_cfg: dict[str, Any],
     quant_cfg: dict[str, Any],
 ) -> None:
-    if profile != "all_layer_proj_except_embed_ple":
+    if profile == "all_layer_proj_except_embed_ple":
+        obr_projection_patterns = list(ALL_LAYER_PROJECTION_PATTERNS)
+    elif profile == "all_layer_proj_except_down_embed_ple":
+        obr_projection_patterns = list(ALL_LAYER_PROJECTION_PATTERNS_EXCEPT_DOWN)
+    else:
         raise ValueError(f"Unsupported OBR target profile: {profile!r}")
 
-    obr_cfg["include_module_patterns"] = list(ALL_LAYER_PROJECTION_PATTERNS)
+    obr_cfg["include_module_patterns"] = list(obr_projection_patterns)
     obr_cfg["exclude_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
     obr_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
     obr_cfg["require_protected_module_match"] = True
@@ -394,7 +410,7 @@ def _apply_obr_target_profile(
     obr_cfg["execution"] = obr_execution
 
     quant_cfg["exclude_module_patterns"] = [
-        *ALL_LAYER_PROJECTION_PATTERNS,
+        *obr_projection_patterns,
         *PLE_PROTECTED_PATTERNS,
     ]
     quant_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
