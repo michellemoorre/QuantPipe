@@ -7,6 +7,7 @@ from typing import Any
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.steps.eval import eval_step
 from pipeline.steps.diagnose import diagnose_step
+from pipeline.steps.eoq_bench import eoq_bench_step
 from pipeline.steps.inspect import inspect_step
 from pipeline.steps.load import load_step
 from pipeline.steps.materialize import materialize_step
@@ -46,6 +47,7 @@ STEP_REGISTRY: dict[str, StepFn] = {
     "quantize": quantize_step,
     "optimize": optimize_step,
     "obr": obr_step,
+    "eoq_bench": eoq_bench_step,
     "materialize": materialize_step,
     "eval": eval_step,
 }

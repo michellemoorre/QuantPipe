@@ -11,6 +11,8 @@ from obr_standalone.backends.eoq_joint1 import (
     _scale_refit,
     _topk_mask,
 )
+from obr_standalone.backends.eoq_joint1_core import run_eoq_joint1_tensors
+from obr_standalone.config import BackendConfig
 from obr_standalone.backends._pcg_hvp_helpers import resolve_preconditioner_inv
 
 
@@ -81,6 +83,34 @@ def test_exact_delta_matches_pcg_on_small_system():
     )
 
     torch.testing.assert_close(pcg, exact, rtol=1e-4, atol=1e-4)
+
+
+def test_tensor_core_runs_without_exact_baseline():
+    torch.manual_seed(4)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=2,
+        eoq_row_batch_size=2,
+        eoq_logit_noise=0.0,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=4,
+        compute_exact_baseline=False,
+    )
+
+    assert result.weight.shape == W.shape
+    assert result.stats["loss_initial_exact_nonzero_refit"] is None
+    assert result.stats["active_zero_count"] == 0
+    assert torch.isfinite(result.weight).all()
 
 
 def _spd_matrix(size: int) -> torch.Tensor:
