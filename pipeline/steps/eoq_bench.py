@@ -688,6 +688,11 @@ def _result_row(
         "effective_sparsity": _scalar_or_none(stats.get("effective_sparsity")),
         "active_zero_count": int(stats.get("active_zero_count") or 0),
         "pcg_iters": int(stats.get("pcg_iters") or 0),
+        "inactive_target_mode": str(stats.get("inactive_target_mode") or ""),
+        "inactive_code_saturation_rate": _scalar_or_none(
+            stats.get("inactive_code_saturation_rate")
+        ),
+        "inactive_y_add_rms": _scalar_or_none(stats.get("inactive_y_add_rms")),
         "eoq_steps": int(stats.get("eoq_steps") or 0),
         "row_batch_size": int(stats.get("row_batch_size") or 0),
         "scale_refit_sweeps": int(stats.get("scale_refit_sweeps") or 0),
@@ -713,6 +718,10 @@ def _result_row(
         "last_mask_scale_grad_ratio": _scalar_or_none(
             last_trace.get("mask_scale_grad_ratio")
         ),
+        "last_inactive_code_saturation_rate": _scalar_or_none(
+            last_trace.get("inactive_code_saturation_rate")
+        ),
+        "last_inactive_y_add_rms": _scalar_or_none(last_trace.get("inactive_y_add_rms")),
         "last_mean_top4_margin": _scalar_or_none(last_trace.get("mean_top4_margin")),
         "last_p05_top4_margin": _scalar_or_none(last_trace.get("p05_top4_margin")),
         "last_p50_top4_margin": _scalar_or_none(last_trace.get("p50_top4_margin")),
@@ -812,8 +821,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Final Trace Diagnostics",
                 "",
-                "| layer | variant | step | hard norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | scale update | grad ratio |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | step | hard norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | sat | y rms | scale update | grad ratio |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(traced_rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
@@ -829,6 +838,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 f"{_fmt(row['last_p50_top4_margin'])} | "
                 f"{_fmt(row['last_switchable_group_frac'])} | "
                 f"{_fmt(row['last_mask_turnover_group_frac_vs_prev'])} | "
+                f"{_fmt(row['last_inactive_code_saturation_rate'])} | "
+                f"{_fmt(row['last_inactive_y_add_rms'])} | "
                 f"{_fmt(row['last_scale_rel_update_vs_prev'])} | "
                 f"{_fmt(row['last_mask_scale_grad_ratio'])} |"
             )

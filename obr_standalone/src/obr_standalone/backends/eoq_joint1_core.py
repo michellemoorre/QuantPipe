@@ -402,6 +402,57 @@ def _scale_rel_change(scales: torch.Tensor, reference: torch.Tensor) -> float:
     return float(((scales.detach() - reference.detach()).abs() / denom).mean().item())
 
 
+@torch.no_grad()
+def _training_candidate(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    hard_mask: torch.Tensor,
+    batch_delta: torch.Tensor,
+    rows: torch.Tensor,
+    *,
+    mode: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    hard = hard_mask[rows].bool()
+    y_active = W[rows] + batch_delta
+    normalized_mode = str(mode).lower()
+    if normalized_mode in {"raw", "w", "old"}:
+        return y_active, hard, y_active
+    if normalized_mode not in {"obr_add_diag", "obs_add_diag", "diag_add"}:
+        raise ValueError(f"Unsupported EOQ inactive target mode: {mode!r}")
+
+    hard_f = hard.to(dtype=W.dtype)
+    e_cont = hard_f * batch_delta - (1.0 - hard_f) * W[rows]
+    g_cont = e_cont.matmul(H)
+    h_diag = H.diagonal().clamp_min(1e-8)
+    y_inactive = -g_cont / h_diag
+    candidate = torch.where(hard, y_active, y_inactive)
+    return candidate, hard, y_inactive
+
+
+@torch.no_grad()
+def _inactive_target_stats(
+    candidate: torch.Tensor,
+    inactive_target: torch.Tensor,
+    hard: torch.Tensor,
+    scales: torch.Tensor,
+) -> dict[str, float]:
+    inactive = ~hard.bool()
+    if not bool(inactive.any().item()):
+        return {
+            "inactive_code_saturation_rate": 0.0,
+            "inactive_y_add_rms": 0.0,
+        }
+    inactive_u = (candidate / scales)[inactive]
+    inactive_codes = _nearest_nonzero_codes(inactive_u)
+    inactive_values = inactive_target[inactive]
+    return {
+        "inactive_code_saturation_rate": float(
+            (inactive_codes.abs() == 7).float().mean().item()
+        ),
+        "inactive_y_add_rms": float(inactive_values.pow(2).mean().sqrt().item()),
+    }
+
+
 def run_eoq_joint1_tensors(
     *,
     weight: torch.Tensor,
@@ -427,6 +478,7 @@ def run_eoq_joint1_tensors(
     pcg_iters = int(backend_config.pcg_iters)
     preconditioner_inv = resolve_preconditioner_inv(H, backend_config.pcg_preconditioner)
     scale_refit_sweeps = int(backend_config.eoq_scale_refit_sweeps)
+    inactive_target_mode = str(getattr(backend_config, "eoq_inactive_target", "raw"))
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
@@ -523,17 +575,32 @@ def run_eoq_joint1_tensors(
         batch_logits = logits[row_idx]
         relaxed_mask, _hard_mask = _ste_mask(batch_logits)
         with torch.no_grad():
+            full_hard_mask = _topk_mask(logits).bool()
             batch_delta = _pcg_delta(
                 W,
                 H,
-                _topk_mask(logits).bool(),
+                full_hard_mask,
                 pcg_iters=pcg_iters,
                 preconditioner_inv=preconditioner_inv,
                 row_batch_size=row_batch_size,
                 rows=row_idx,
             )
         scales = _expand_group_values(log_scales[row_idx].exp(), group_size).clamp_min(1e-8)
-        candidate = W[row_idx] + batch_delta.detach()
+        with torch.no_grad():
+            candidate, batch_hard, inactive_target = _training_candidate(
+                W,
+                H,
+                full_hard_mask,
+                batch_delta,
+                row_idx,
+                mode=inactive_target_mode,
+            )
+            inactive_stats = _inactive_target_stats(
+                candidate,
+                inactive_target,
+                batch_hard,
+                scales.detach(),
+            )
         u = candidate / scales
         tau = _tau_at_step(
             float(backend_config.eoq_tau_start),
@@ -574,6 +641,7 @@ def run_eoq_joint1_tensors(
                     "mask_grad_norm": mask_grad_norm,
                     "scale_grad_norm": scale_grad_norm,
                     "mask_scale_grad_ratio": mask_grad_norm / max(scale_grad_norm, 1e-12),
+                    **inactive_stats,
                     "changed_coord_frac_vs_init": float(
                         (current_mask != initial_mask).float().mean().item()
                     ),
@@ -708,6 +776,11 @@ def run_eoq_joint1_tensors(
         "active_zero_count": active_zero_count,
         "pcg_iters": pcg_iters,
         "pcg_preconditioner": str(backend_config.pcg_preconditioner),
+        "inactive_target_mode": inactive_target_mode,
+        "inactive_code_saturation_rate": (
+            float(mask_trace[-1]["inactive_code_saturation_rate"]) if mask_trace else None
+        ),
+        "inactive_y_add_rms": float(mask_trace[-1]["inactive_y_add_rms"]) if mask_trace else None,
         "eoq_steps": steps,
         "best_step": int(best_step),
         "row_batch_size": row_batch_size,
