@@ -487,6 +487,7 @@ def _collect_and_bench_group(
         bundles.append({**bundle_meta, "path": str(bundle_path)})
 
         variant_rows = []
+        exact_reference = None
         for variant in variants:
             variant_backend = replace(standalone_config.backend, **variant["backend"])
             variant_start = time.perf_counter()
@@ -518,9 +519,22 @@ def _collect_and_bench_group(
                 stats=result.stats,
                 method_s=time.perf_counter() - variant_start,
             )
+            if result.stats.get("loss_initial_exact_nonzero_refit") is not None:
+                exact_reference = {
+                    "variant": str(variant["name"]),
+                    "loss": float(result.stats["loss_initial_exact_nonzero_refit"]),
+                    "loss_norm": float(result.stats["loss_initial_exact_nonzero_refit_norm"]),
+                }
             rows.append(row)
             variant_rows.append(row)
             del result
+        if exact_reference is None:
+            raise RuntimeError(
+                f"EOQ bench variants for {full_name} did not compute an exact reference. "
+                "Set compute_exact_baseline: true for one variant."
+            )
+        for row in variant_rows:
+            _attach_exact_reference(row, exact_reference)
         module_results.append(
             {
                 "module": full_name,
@@ -685,6 +699,22 @@ def _result_row(
     }
 
 
+def _attach_exact_reference(row: dict[str, Any], exact_reference: dict[str, Any]) -> None:
+    exact_loss = float(exact_reference["loss"])
+    exact_loss_norm = float(exact_reference["loss_norm"])
+    final_loss = float(row["loss_final"])
+    final_loss_norm = float(row["loss_final_norm"])
+    row["exact_reference_variant"] = str(exact_reference["variant"])
+    row["loss_exact_reference"] = exact_loss
+    row["loss_exact_reference_norm"] = exact_loss_norm
+    row["loss_gap_vs_exact"] = final_loss - exact_loss
+    row["loss_gap_vs_exact_norm"] = final_loss_norm - exact_loss_norm
+    row["relative_gap_vs_exact"] = (final_loss - exact_loss) / max(
+        exact_loss,
+        1e-12,
+    )
+
+
 def _scalar_or_none(value: Any) -> float | None:
     if value is None:
         return None
@@ -716,8 +746,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
     lines = [
         "# EOQ H-loss Bench",
         "",
-        "| layer | module | variant | final norm | gain vs pcg | mask changed | active zeros | total s |",
-        "|---:|---|---|---:|---:|---:|---:|---:|",
+        "| layer | module | variant | exact norm | final norm | gap vs exact | gain vs pcg | mask changed | active zeros | total s |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in sorted(rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
         module = str(row["relative_name"])
@@ -726,7 +756,9 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['layer_index']} | "
             f"{module} | "
             f"{row['variant']} | "
+            f"{_fmt(row['loss_exact_reference_norm'])} | "
             f"{_fmt(row['loss_final_norm'])} | "
+            f"{_fmt_pct(row['relative_gap_vs_exact'])} | "
             f"{_fmt(row['relative_gain_vs_initial_pcg'])} | "
             f"{_fmt(row['fraction_mask_changed'])} | "
             f"{row['active_zero_count']} | "
@@ -740,3 +772,9 @@ def _fmt(value: Any) -> str:
     if value is None:
         return ""
     return f"{float(value):.6g}"
+
+
+def _fmt_pct(value: Any) -> str:
+    if value is None:
+        return ""
+    return f"{100.0 * float(value):.4g}%"
