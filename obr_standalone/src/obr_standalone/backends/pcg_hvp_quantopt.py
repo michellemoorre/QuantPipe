@@ -504,7 +504,18 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
                 gptq_quant_mode,
             )
 
+    q_scale = getattr(wrapper.quantizer, "scale", None)
+    if isinstance(q_scale, torch.Tensor) and q_scale.shape == q.shape:
+        final_scale = q_scale.to(device=q.device, dtype=q.dtype)[:, inv_perm]
+    else:
+        final_scale = None
     q = q[:, inv_perm]
+    final_mask = W_mask_bool[:, inv_perm]
+    wrapper._obr_structural_mask = final_mask.detach().clone()
+    if final_scale is not None and bool(getattr(wrapper.quantizer, "sym", False)):
+        safe_scale = final_scale.clamp_min(torch.finfo(final_scale.dtype).eps)
+        wrapper._obr_quant_scale = final_scale.detach().clone()
+        wrapper._obr_quant_code = torch.round(q / safe_scale).detach().clone()
     wrapper.layer.weight.data = q.reshape(wrapper.layer.weight.shape).to(
         wrapper.layer.weight.data.dtype
     )

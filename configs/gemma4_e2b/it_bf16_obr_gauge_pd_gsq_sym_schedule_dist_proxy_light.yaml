@@ -1,0 +1,163 @@
+run:
+  name: gemma4_e2b_it_bf16_obr_gauge_pd_gsq_sym_schedule_dist_proxy_light
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: obr
+    name: obr_gauge_pd_gsq_sym_schedule
+    use: obr_gauge_pd_gsq_sym_schedule
+  - step: materialize
+    name: save_checkpoint
+    use: save_model_state
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+obr:
+  obr_gauge_pd_gsq_sym_schedule:
+    mode: schedule_aware_gauge_pd_gsq
+    include_module_patterns:
+      - "model.language_model.layers.*.self_attn.k_proj"
+      - "model.language_model.layers.*.self_attn.v_proj"
+      - "model.language_model.layers.*.self_attn.q_proj"
+      - "model.language_model.layers.*.self_attn.o_proj"
+      - "model.language_model.layers.*.mlp.gate_proj"
+      - "model.language_model.layers.*.mlp.up_proj"
+      - "model.language_model.layers.*.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    embedding_prepass:
+      enabled: true
+      use_obr_weight_schedule: false
+      include_module_patterns:
+        - "model.language_model.embed_tokens"
+        - "model.language_model.embed_tokens_per_layer"
+      weights:
+        type: int
+        n_bit: 4
+        symmetric: false
+        granularity:
+          type: block
+          axis: 0
+          block_size: 64
+      imatrix:
+        enabled: false
+      k_quant:
+        weight_mode: llama
+        n_steps: 16
+        scale_quantization: true
+        superblock_size: 256
+        row_chunk_size: 128
+    ffn_gauge_pd:
+      enabled: true
+      compare_samples: 1
+      permutation:
+        name: direct_schur_greedy
+        kind: schur_group_beam_search
+        init: identity
+        block_size: 8
+        trials: 5000
+        seed: 225
+        beam_size: 1
+        score_mode: schur_block_gram
+      d_transform:
+        kind: learned_quant_proxy
+        down_proxy: block64
+        block_size: 64
+        steps: 45
+        lr: 0.015
+        clip: 1.5
+        group_size: 64
+        up_weight: 0.1
+        reg: 0.05
+        init:
+          kind: column_norm
+          beta: 0.75
+          clip: 1.5
+          normalize: g64
+          group_size: 64
+    gsq_polish:
+      enabled: true
+      objective: layer_output_mse
+      shift_radius: 1
+      steps: 24
+      scale_steps: 8
+      tau_start: 1.0
+      tau_end: 0.3
+      lr_logits: 0.03
+      lr_scale: 0.005
+      train_samples: 8
+      heldout_samples: 4
+      active_nonzero: true
+      accept_if_heldout_improves: true
+      init_logit_gap: 4.0
+      max_grad_norm: 1.0
+      seed: 1234
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 141
+      seq_len: 5120
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.5
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 256
+      profile_stdout: true
+    backend:
+      name: pcg_hvp
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+    execution:
+      groups: [0, 1, 2, 3]
+      cache_device: cpu
+      profile_stdout: true
+
+materialize:
+  save_model_state:
+    save_model_state: true
+
+eval:
+  dist_proxy_light:
+    method: distribution_proxy
+    profile: light
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda

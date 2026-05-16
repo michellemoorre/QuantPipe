@@ -178,6 +178,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         mode=mode,
     )
     ffn_gauge_cfg = _resolve_ffn_gauge_config(config, mode=mode)
+    gsq_cfg = _resolve_gsq_config(config, mode=mode)
 
     previous_use_cache = _set_model_use_cache(model, False)
     try:
@@ -287,6 +288,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     sync_device=sync_device,
                     cleanup_memory=cleanup_memory,
                     profile_stdout=bool(execution["profile_stdout"]),
+                    gsq_config=gsq_cfg,
                 )
                 layer_result["groups"].append(group_result["meta"])
                 total_collect_s += float(group_result["collect_s"])
@@ -312,6 +314,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     "backend": standalone_config.backend.name,
                     "weights": module_weight_spec(standalone_config, full_name),
                 }
+                module_meta[full_name].update(_numeric_nm_stats(weight, prune_n=4, prune_m=8))
 
         layer_results.append(layer_result)
         layer_samples = _propagate_layer_samples(
@@ -358,6 +361,14 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             "enabled": True,
             "layers": len(ffn_gauge_results),
         }
+    if gsq_cfg is not None:
+        quantization_meta["gsq_polish"] = {
+            "enabled": True,
+            "objective": str(gsq_cfg.get("objective")),
+            "shift_radius": int(gsq_cfg.get("shift_radius", 1)),
+            "steps": int(gsq_cfg.get("steps", 0)),
+            "scale_steps": int(gsq_cfg.get("scale_steps", 0)),
+        }
     context.replace_runtime_namespace("quantization", quantization_meta)
     context.replace_runtime_namespace(
         "sparsity",
@@ -401,6 +412,11 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         meta["ffn_gauge_pd"] = {
             "enabled": True,
             "layers": ffn_gauge_results,
+        }
+    if gsq_cfg is not None:
+        meta["gsq_polish"] = {
+            "enabled": True,
+            "config": dict(gsq_cfg),
         }
     context.write_json(artifacts.step_dir / "meta.json", meta)
 
@@ -542,7 +558,10 @@ def _run_embedding_prepass_if_requested(
         },
         "weights_granularity": weights_cfg["granularity"],
     }
-    schedule_cfg = raw.get("weight_schedule") or config.get("weight_schedule")
+    use_obr_weight_schedule = bool(raw.get("use_obr_weight_schedule", True))
+    schedule_cfg = raw.get("weight_schedule")
+    if schedule_cfg is None and use_obr_weight_schedule:
+        schedule_cfg = config.get("weight_schedule")
     module_groups = []
     embedding_schedule_meta = None
     if isinstance(schedule_cfg, dict):
@@ -704,6 +723,42 @@ def _resolve_ffn_gauge_config(config: dict[str, Any], *, mode: str) -> dict[str,
     permutation.setdefault("d_transform", d_transform)
     resolved["permutation"] = permutation
     resolved["compare_samples"] = int(resolved.get("compare_samples", 1))
+    return resolved
+
+
+def _resolve_gsq_config(config: dict[str, Any], *, mode: str) -> dict[str, Any] | None:
+    raw = config.get("gsq_polish")
+    default_enabled = mode in {"schedule_aware_gauge_pd_gsq", "gauge_pd_gsq"}
+    if raw is None:
+        if not default_enabled:
+            return None
+        raw = {}
+    if raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("step: obr gsq_polish must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+    resolved = dict(raw)
+    resolved.setdefault("objective", "layer_output_mse")
+    if str(resolved["objective"]) != "layer_output_mse":
+        raise ValueError("step: obr gsq_polish currently supports only objective=layer_output_mse.")
+    resolved.setdefault("shift_radius", 1)
+    resolved.setdefault("steps", 24)
+    resolved.setdefault("scale_steps", 8)
+    resolved.setdefault("tau_start", 1.0)
+    resolved.setdefault("tau_end", 0.3)
+    resolved.setdefault("lr_logits", 0.03)
+    resolved.setdefault("lr_scale", 0.005)
+    resolved.setdefault("train_samples", 8)
+    resolved.setdefault("heldout_samples", 4)
+    resolved.setdefault("active_nonzero", True)
+    resolved.setdefault("accept_if_heldout_improves", True)
+    resolved.setdefault("init_logit_gap", 4.0)
+    resolved.setdefault("max_grad_norm", 1.0)
+    resolved.setdefault("seed", 1234)
     return resolved
 
 
@@ -1136,6 +1191,455 @@ def _selected_layer_groups(
     return groups
 
 
+def _run_gsq_polish_group(
+    *,
+    layer: Any,
+    reference_layer: Any,
+    layer_prefix: str,
+    layer_index: int,
+    group_index: int,
+    relative_names: list[str],
+    wrappers: dict[str, Any],
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    resolve_module: Any,
+    forward_layer_sample: Any,
+    sync_device: Any,
+    cleanup_memory: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    import torch
+    import torch.nn.functional as F
+    from torch.nn.utils import parametrize
+
+    train_count = max(1, int(config.get("train_samples", 8)))
+    heldout_count = max(1, int(config.get("heldout_samples", 4)))
+    train_samples = list(samples[:train_count])
+    heldout_samples = list(samples[train_count : train_count + heldout_count])
+    if not heldout_samples:
+        heldout_samples = list(samples[: min(len(samples), heldout_count)])
+    if not train_samples or not heldout_samples:
+        raise ValueError("step: obr gsq_polish requires at least one calibration sample.")
+
+    reference_layer.eval()
+    layer.eval()
+    ref_train = _gsq_reference_outputs(
+        reference_layer,
+        train_samples,
+        decoder_parent=decoder_parent,
+        layer_index=layer_index,
+        device=device,
+        forward_layer_sample=forward_layer_sample,
+    )
+    ref_heldout = _gsq_reference_outputs(
+        reference_layer,
+        heldout_samples,
+        decoder_parent=decoder_parent,
+        layer_index=layer_index,
+        device=device,
+        forward_layer_sample=forward_layer_sample,
+    )
+
+    parametrized: list[tuple[str, Any, Any]] = []
+    baseline_weights: dict[str, torch.Tensor] = {}
+    original_weights: dict[str, torch.Tensor] = {}
+    module_stats: dict[str, dict[str, Any]] = {}
+    shift_radius = int(config.get("shift_radius", 1))
+    active_nonzero = bool(config.get("active_nonzero", True))
+    init_logit_gap = float(config.get("init_logit_gap", 4.0))
+
+    torch.manual_seed(int(config.get("seed", 1234)) + 1009 * int(layer_index) + int(group_index))
+    started = time.perf_counter()
+    try:
+        for relative_name in relative_names:
+            wrapper = wrappers[relative_name]
+            full_name = f"{layer_prefix}.{relative_name}"
+            spec = dict(getattr(wrapper, "weight_spec", {}) or {})
+            if not bool(spec.get("symmetric", False)):
+                raise ValueError(
+                    "GSQ sparse code-shift polish requires symmetric scalar weights; "
+                    f"{full_name} has spec {spec}."
+                )
+            module = resolve_module(layer, relative_name)
+            weight = module.weight.detach()
+            original_weights[full_name] = weight.detach().clone()
+            mask = getattr(wrapper, "_obr_structural_mask", None)
+            if not isinstance(mask, torch.Tensor):
+                mask = weight != 0
+            quant_scale = getattr(wrapper, "_obr_quant_scale", None)
+            quant_code = getattr(wrapper, "_obr_quant_code", None)
+            gsq_param = _make_sparse_gsq_parametrization(
+                weight=weight,
+                mask=mask.to(device=weight.device, dtype=torch.bool),
+                quant_scale=quant_scale,
+                quant_code=quant_code,
+                bits=int(spec.get("n_bit", 4)),
+                group_size=int(spec.get("group_size", 64)),
+                shift_radius=shift_radius,
+                active_nonzero=active_nonzero,
+                init_logit_gap=init_logit_gap,
+            )
+            baseline_weights[full_name] = gsq_param.hard_weight().detach().clone()
+            parametrize.register_parametrization(module, "weight", gsq_param, unsafe=True)
+            module.parametrizations.weight.original.requires_grad_(False)
+            parametrized.append((full_name, module, gsq_param))
+
+        _set_gsq_sampling(parametrized, False)
+        baseline_loss = _gsq_layer_mse(
+            layer,
+            heldout_samples,
+            ref_heldout,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
+            device=device,
+            forward_layer_sample=forward_layer_sample,
+            grad=False,
+        )
+
+        steps = max(0, int(config.get("steps", 24)))
+        scale_steps = max(0, int(config.get("scale_steps", 8)))
+        tau_start = float(config.get("tau_start", 1.0))
+        tau_end = float(config.get("tau_end", 0.3))
+        max_grad_norm = float(config.get("max_grad_norm", 1.0))
+        train_trace = []
+        if steps > 0:
+            params = []
+            for _name, _module, gsq_param in parametrized:
+                params.extend([gsq_param.shift_logits, gsq_param.log_scales])
+            optimizer = torch.optim.Adam(
+                [
+                    {"params": [p.shift_logits for _n, _m, p in parametrized], "lr": float(config.get("lr_logits", 0.03))},
+                    {"params": [p.log_scales for _n, _m, p in parametrized], "lr": float(config.get("lr_scale", 0.005))},
+                ]
+            )
+            _set_gsq_sampling(parametrized, True)
+            for step in range(steps):
+                tau = _linear_anneal(tau_start, tau_end, step, max(steps - 1, 1))
+                _set_gsq_tau(parametrized, tau)
+                optimizer.zero_grad(set_to_none=True)
+                loss = _gsq_layer_mse(
+                    layer,
+                    train_samples,
+                    ref_train,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                    forward_layer_sample=forward_layer_sample,
+                    grad=True,
+                )
+                loss.backward()
+                if max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+                optimizer.step()
+                if step in {0, steps - 1}:
+                    train_trace.append({"step": int(step), "loss": float(loss.detach().item()), "tau": float(tau)})
+
+        if scale_steps > 0:
+            for _name, _module, gsq_param in parametrized:
+                gsq_param.shift_logits.requires_grad_(False)
+            optimizer = torch.optim.Adam(
+                [p.log_scales for _n, _m, p in parametrized],
+                lr=float(config.get("lr_scale", 0.005)),
+            )
+            _set_gsq_sampling(parametrized, False)
+            _set_gsq_tau(parametrized, tau_end)
+            for step in range(scale_steps):
+                optimizer.zero_grad(set_to_none=True)
+                loss = _gsq_layer_mse(
+                    layer,
+                    train_samples,
+                    ref_train,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                    forward_layer_sample=forward_layer_sample,
+                    grad=True,
+                )
+                loss.backward()
+                if max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p.log_scales for _n, _m, p in parametrized],
+                        max_grad_norm,
+                    )
+                optimizer.step()
+            train_trace.append({"step": int(steps + scale_steps - 1), "loss": float(loss.detach().item()), "tau": float(tau_end)})
+
+        _set_gsq_sampling(parametrized, False)
+        final_loss = _gsq_layer_mse(
+            layer,
+            heldout_samples,
+            ref_heldout,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
+            device=device,
+            forward_layer_sample=forward_layer_sample,
+            grad=False,
+        )
+        accept_tolerance = float(config.get("accept_tolerance", 0.0))
+        accept = (
+            not bool(config.get("accept_if_heldout_improves", True))
+            or final_loss <= baseline_loss * (1.0 + accept_tolerance)
+        )
+
+        hard_weights = {
+            full_name: gsq_param.hard_weight().detach().clone()
+            for full_name, _module, gsq_param in parametrized
+        }
+        for full_name, module, gsq_param in parametrized:
+            target = hard_weights[full_name] if accept else baseline_weights[full_name]
+            stats = gsq_param.stats(hard_weights[full_name])
+            parametrize.remove_parametrizations(module, "weight", leave_parametrized=False)
+            with torch.no_grad():
+                module.weight.copy_(target.to(device=module.weight.device, dtype=module.weight.dtype))
+            stats.update(_numeric_nm_stats(module.weight.detach(), prune_n=4, prune_m=8))
+            stats["accepted"] = bool(accept)
+            module_stats[full_name] = stats
+        sync_device(torch.device(device))
+        return {
+            "enabled": True,
+            "layer_index": int(layer_index),
+            "group_index": int(group_index),
+            "modules": module_stats,
+            "train_samples": int(len(train_samples)),
+            "heldout_samples": int(len(heldout_samples)),
+            "heldout_loss_baseline": float(baseline_loss),
+            "heldout_loss_final": float(final_loss),
+            "accepted": bool(accept),
+            "train_trace": train_trace,
+            "seconds": time.perf_counter() - started,
+        }
+    except Exception:
+        for full_name, module, _gsq_param in parametrized:
+            if hasattr(module, "parametrizations") and hasattr(module.parametrizations, "weight"):
+                parametrize.remove_parametrizations(module, "weight", leave_parametrized=False)
+            with torch.no_grad():
+                module.weight.copy_(original_weights[full_name].to(device=module.weight.device, dtype=module.weight.dtype))
+        raise
+    finally:
+        cleanup_memory()
+
+
+def _make_sparse_gsq_parametrization(
+    *,
+    weight: Any,
+    mask: Any,
+    quant_scale: Any,
+    quant_code: Any,
+    bits: int,
+    group_size: int,
+    shift_radius: int,
+    active_nonzero: bool,
+    init_logit_gap: float,
+) -> Any:
+    import torch
+    import torch.nn.functional as F
+
+    rows, cols = weight.shape
+    if cols % group_size != 0:
+        raise ValueError(f"GSQ group_size={group_size} does not divide weight columns={cols}.")
+    maxq = (2 ** (bits - 1)) - 1
+    qmin = -(maxq + 1)
+    qmax = maxq
+    groups = cols // group_size
+    dtype = torch.float32
+    device = weight.device
+    weight_f = weight.detach().to(device=device, dtype=dtype)
+    mask_b = mask.detach().to(device=device, dtype=torch.bool)
+    active_flat = torch.nonzero(mask_b.reshape(-1), as_tuple=False).reshape(-1)
+    if active_flat.numel() == 0:
+        raise ValueError("GSQ received an empty structural mask.")
+
+    if isinstance(quant_scale, torch.Tensor) and tuple(quant_scale.shape) == tuple(weight.shape):
+        full_scale = quant_scale.detach().to(device=device, dtype=dtype).abs().clamp_min(1e-8)
+        group_scales = full_scale.reshape(rows, groups, group_size)[:, :, :1].clone()
+    else:
+        grouped_abs = (weight_f.abs() * mask_b.to(dtype)).reshape(rows, groups, group_size)
+        group_scales = (grouped_abs.amax(dim=-1, keepdim=True) / max(float(maxq), 1.0)).clamp_min(1e-8)
+    full_scale = group_scales.repeat_interleave(group_size, dim=2).reshape(rows, cols)
+
+    if isinstance(quant_code, torch.Tensor) and tuple(quant_code.shape) == tuple(weight.shape):
+        q0 = quant_code.detach().to(device=device, dtype=dtype).round()
+    else:
+        q0 = torch.round(weight_f / full_scale)
+    q0 = q0.clamp(qmin, qmax)
+    q0_active = q0.reshape(-1)[active_flat].clone()
+    sign_active = torch.where(weight_f.reshape(-1)[active_flat] < 0, -1.0, 1.0)
+    if active_nonzero:
+        q0_active = torch.where(q0_active == 0, sign_active, q0_active)
+
+    class SparseGSQParametrization(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rows = int(rows)
+            self.cols = int(cols)
+            self.groups = int(groups)
+            self.group_size = int(group_size)
+            self.qmin = float(qmin)
+            self.qmax = float(qmax)
+            self.active_nonzero = bool(active_nonzero)
+            shifts = torch.arange(-shift_radius, shift_radius + 1, device=device, dtype=dtype)
+            self.register_buffer("shift_values", shifts)
+            self.register_buffer("active_flat", active_flat)
+            self.register_buffer("q0_active", q0_active)
+            self.register_buffer("sign_active", sign_active)
+            self.register_buffer("mask", mask_b)
+            self.register_buffer("initial_group_scales", group_scales)
+            self.log_scales = torch.nn.Parameter(group_scales.log().clone())
+            logits = torch.zeros((active_flat.numel(), shifts.numel()), device=device, dtype=dtype)
+            zero_idx = int(shift_radius)
+            logits[:, zero_idx] = float(init_logit_gap)
+            self.shift_logits = torch.nn.Parameter(logits)
+            self.tau = 1.0
+            self.sample_gumbel = False
+
+        def _active_codes(self):
+            if self.sample_gumbel:
+                probs = F.gumbel_softmax(self.shift_logits, tau=float(self.tau), hard=True, dim=-1)
+                shift = (probs * self.shift_values).sum(dim=-1)
+            else:
+                shift = self.shift_values[self.shift_logits.argmax(dim=-1)]
+            codes = (self.q0_active + shift).clamp(self.qmin, self.qmax)
+            if self.active_nonzero:
+                codes = torch.where(codes == 0, self.sign_active, codes)
+                codes = codes.clamp(self.qmin, self.qmax)
+            return codes
+
+        def _code_matrix(self):
+            codes = torch.zeros((self.rows * self.cols,), device=self.active_flat.device, dtype=self.log_scales.dtype)
+            codes.scatter_(0, self.active_flat, self._active_codes().to(codes.dtype))
+            return codes.reshape(self.rows, self.cols)
+
+        def forward(self, original):
+            scales = self.log_scales.exp().repeat_interleave(self.group_size, dim=2).reshape(self.rows, self.cols)
+            out = scales * self._code_matrix()
+            return out.to(dtype=original.dtype)
+
+        @torch.no_grad()
+        def hard_weight(self):
+            self.sample_gumbel = False
+            scales = self.log_scales.exp().repeat_interleave(self.group_size, dim=2).reshape(self.rows, self.cols)
+            return scales * self._code_matrix()
+
+        @torch.no_grad()
+        def stats(self, hard_weight):
+            hard_codes = self._active_codes()
+            code_changed = (hard_codes != self.q0_active).float().mean().item()
+            scale_rel = (
+                (self.log_scales.exp() - self.initial_group_scales).abs()
+                / self.initial_group_scales.clamp_min(1e-8)
+            ).mean().item()
+            active_values = hard_weight.reshape(-1)[self.active_flat]
+            return {
+                "active_entries": int(self.active_flat.numel()),
+                "active_zero_count": int((active_values == 0).sum().item()),
+                "code_changed_frac": float(code_changed),
+                "scale_rel_change": float(scale_rel),
+            }
+
+    return SparseGSQParametrization()
+
+
+def _set_gsq_tau(parametrized: list[tuple[str, Any, Any]], tau: float) -> None:
+    for _name, _module, gsq_param in parametrized:
+        gsq_param.tau = float(tau)
+
+
+def _set_gsq_sampling(parametrized: list[tuple[str, Any, Any]], enabled: bool) -> None:
+    for _name, _module, gsq_param in parametrized:
+        gsq_param.sample_gumbel = bool(enabled)
+
+
+def _linear_anneal(start: float, end: float, step: int, denom: int) -> float:
+    ratio = float(step) / float(max(denom, 1))
+    return float(start) + (float(end) - float(start)) * ratio
+
+
+def _gsq_reference_outputs(
+    layer: Any,
+    samples: list[Any],
+    *,
+    decoder_parent: Any,
+    layer_index: int,
+    device: str,
+    forward_layer_sample: Any,
+) -> list[Any]:
+    import torch
+
+    outputs = []
+    with torch.no_grad():
+        for sample in samples:
+            output = forward_layer_sample(
+                layer,
+                sample,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+            )
+            outputs.append(_layer_output_tensor(output).detach().cpu())
+    return outputs
+
+
+def _gsq_layer_mse(
+    layer: Any,
+    samples: list[Any],
+    refs: list[Any],
+    *,
+    decoder_parent: Any,
+    layer_index: int,
+    device: str,
+    forward_layer_sample: Any,
+    grad: bool,
+) -> Any:
+    import torch
+    import torch.nn.functional as F
+
+    context = torch.enable_grad() if grad else torch.no_grad()
+    with context:
+        total = None
+        for sample, ref in zip(samples, refs):
+            output = forward_layer_sample(
+                layer,
+                sample,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+            )
+            out = _layer_output_tensor(output).float()
+            target = ref.to(device=out.device, dtype=torch.float32)
+            loss = F.mse_loss(out, target)
+            total = loss if total is None else total + loss
+        if total is None:
+            total = torch.zeros((), device=device)
+        total = total / float(max(len(samples), 1))
+    return total if grad else float(total.detach().item())
+
+
+def _layer_output_tensor(output: Any) -> Any:
+    if isinstance(output, tuple):
+        if not output:
+            raise ValueError("Layer output tuple is empty.")
+        output = output[0]
+    return output
+
+
+def _numeric_nm_stats(weight: Any, *, prune_n: int, prune_m: int) -> dict[str, Any]:
+    rows, cols = weight.shape
+    zeros = int((weight == 0).sum().item())
+    params = int(weight.numel())
+    stats: dict[str, Any] = {
+        "numeric_zeros": zeros,
+        "numeric_params": params,
+        "numeric_sparsity": zeros / params if params else 0.0,
+    }
+    if cols % prune_m == 0:
+        zero_counts = (weight.detach() == 0).reshape(rows, cols // prune_m, prune_m).sum(dim=-1)
+        stats["nm_valid"] = bool((zero_counts == prune_n).all().item())
+        stats["nm_min_zeros"] = int(zero_counts.min().item())
+        stats["nm_max_zeros"] = int(zero_counts.max().item())
+    return stats
+
+
 def _run_standalone_group(
     *,
     layer: Any,
@@ -1158,6 +1662,7 @@ def _run_standalone_group(
     sync_device: Any,
     cleanup_memory: Any,
     profile_stdout: bool,
+    gsq_config: dict[str, Any] | None,
 ) -> dict[str, Any]:
     import torch
 
@@ -1263,6 +1768,31 @@ def _run_standalone_group(
                 "nsamples": int(wrapper.nsamples),
             }
         )
+    gsq_meta = None
+    if gsq_config is not None:
+        if reference_layer is None:
+            raise ValueError("step: obr gsq_polish requires qep/reference_layer to be enabled.")
+        gsq_meta = _run_gsq_polish_group(
+            layer=layer,
+            reference_layer=reference_layer,
+            layer_prefix=layer_prefix,
+            layer_index=layer_index,
+            group_index=group_index,
+            relative_names=relative_names,
+            wrappers=wrappers,
+            samples=samples,
+            decoder_parent=decoder_parent,
+            device=device,
+            resolve_module=resolve_module,
+            forward_layer_sample=forward_layer_sample,
+            sync_device=sync_device,
+            cleanup_memory=cleanup_memory,
+            config=gsq_config,
+        )
+        for module_result in module_results:
+            module_name = str(module_result["module"])
+            module_result["gsq_polish"] = dict(gsq_meta.get("modules", {}).get(module_name, {}))
+    for wrapper in wrappers.values():
         wrapper.free()
     solve_s = time.perf_counter() - solve_start
     cleanup_memory()
@@ -1285,6 +1815,7 @@ def _run_standalone_group(
             "collect_s": collect_s,
             "solve_s": solve_s,
             "module_results": module_results,
+            "gsq_polish": gsq_meta,
         },
     }
 
