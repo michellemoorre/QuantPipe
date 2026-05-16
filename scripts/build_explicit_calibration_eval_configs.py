@@ -60,6 +60,14 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--obr-no-weight-schedule",
+        action="store_true",
+        help=(
+            "Do not attach the schedule override to the OBR step. The schedule is "
+            "still applied to post-OBR quantization and relaxed for excluded modules."
+        ),
+    )
+    parser.add_argument(
         "--obr-target-profile",
         choices=[
             "base",
@@ -129,6 +137,7 @@ def main() -> None:
                 obr_target_profile=args.obr_target_profile,
                 obr_backend_name=args.obr_backend_name,
                 obr_apply_weight_schedule=bool(args.obr_apply_weight_schedule),
+                obr_no_weight_schedule=bool(args.obr_no_weight_schedule),
                 schedule_override=schedule_override,
                 schedule_tag=schedule_tag,
             )
@@ -282,6 +291,7 @@ def _build_obr_config(
     obr_target_profile: str,
     obr_backend_name: str | None,
     obr_apply_weight_schedule: bool,
+    obr_no_weight_schedule: bool,
     schedule_override: dict[str, Any] | None,
     schedule_tag: str | None,
 ) -> dict[str, Any]:
@@ -337,11 +347,13 @@ def _build_obr_config(
             quant_cfg=quant_cfg,
         )
     schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
-    if isinstance(schedule_for_obr, dict) and (
-        obr_target_profile != "base" or obr_apply_weight_schedule
+    if (
+        not obr_no_weight_schedule
+        and isinstance(schedule_for_obr, dict)
+        and (obr_target_profile != "base" or obr_apply_weight_schedule)
     ):
         obr_cfg["weight_schedule"] = _relax_weight_schedule_matches(schedule_for_obr)
-    elif obr_apply_weight_schedule:
+    elif obr_apply_weight_schedule and not obr_no_weight_schedule:
         raise ValueError(
             "--obr-apply-weight-schedule requires either --weight-schedule-json "
             "or a weight_schedule in the base quantize config"
@@ -367,6 +379,8 @@ def _build_obr_config(
         metadata["obr_backend_name"] = obr_backend_name
     if isinstance(obr_cfg.get("weight_schedule"), dict):
         metadata["obr_applies_weight_schedule"] = True
+    if obr_no_weight_schedule:
+        metadata["obr_weight_schedule_disabled"] = True
     metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
     if schedule_tag:
         metadata["weight_schedule_tag"] = schedule_tag

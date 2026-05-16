@@ -54,6 +54,7 @@ OBR_PRUNE_N="${OBR_PRUNE_N:-}"
 OBR_PRUNE_M="${OBR_PRUNE_M:-}"
 OBR_TARGET_PROFILE="${OBR_TARGET_PROFILE:-all_layer_proj_except_embed_ple}"
 OBR_BACKEND_NAME="${OBR_BACKEND_NAME:-}"
+OBR_NO_WEIGHT_SCHEDULE="${OBR_NO_WEIGHT_SCHEDULE:-}"
 WEIGHT_SCHEDULE_JSON="${WEIGHT_SCHEDULE_JSON:-}"
 WEIGHT_SCHEDULE_TAG="${WEIGHT_SCHEDULE_TAG:-}"
 VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/views}"
@@ -89,6 +90,9 @@ if [ -n "${WEIGHT_SCHEDULE_JSON}" ]; then
 fi
 if [ -n "${WEIGHT_SCHEDULE_TAG}" ]; then
   GENERATOR_ARGS+=(--weight-schedule-tag "${WEIGHT_SCHEDULE_TAG}")
+fi
+if [ -n "${OBR_NO_WEIGHT_SCHEDULE}" ]; then
+  GENERATOR_ARGS+=(--obr-no-weight-schedule)
 fi
 
 mapfile -t CONFIGS < <(
