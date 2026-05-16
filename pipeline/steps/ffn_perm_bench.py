@@ -305,6 +305,14 @@ def _bench_layer_permutations(
                 perm=perm,
                 torch_module=torch_module,
             )
+            projection.update(
+                dict(
+                    permutation_context.get("swap_stats_by_name", {}).get(
+                        str(perm_cfg["name"]),
+                        {},
+                    )
+                )
+            )
             _apply_ffn_permutation(
                 layer,
                 perm,
@@ -411,6 +419,15 @@ def _bench_layer_permutations(
                         ),
                         "wanda_projection_exact_group_frac": _scalar_or_none(
                             projection.get("exact_group_frac")
+                        ),
+                        "wanda_projection_swap_trials": int(
+                            projection.get("swap_trials") or 0
+                        ),
+                        "wanda_projection_swap_accepted": int(
+                            projection.get("swap_accepted") or 0
+                        ),
+                        "wanda_projection_swap_accept_rate": _scalar_or_none(
+                            projection.get("swap_accept_rate")
                         ),
                     }
                 )
@@ -723,6 +740,45 @@ def _build_permutation(
                 torch_module=torch_module,
             )
         return order.to(device=down.weight.device)
+    if kind in {
+        "wanda_unstructured_swap_hillclimb",
+        "wanda_unstructured_swaps",
+        "wanda_unstruct_swap_hillclimb",
+        "wanda_unstruct_swaps",
+    }:
+        keep_mask = context.get("down_wanda_keep_mask")
+        keep_rate = context.get("down_wanda_keep_rate")
+        if keep_mask is None or keep_rate is None:
+            raise RuntimeError(
+                f"Permutation kind {kind!r} requires down_proj Wanda unstructured context."
+            )
+        base = torch_module.argsort(keep_rate.to(device=down.weight.device), descending=True)
+        init = str(cfg.get("init", "balanced")).lower()
+        if init == "identity":
+            base = torch_module.arange(size, dtype=torch_module.long, device=down.weight.device)
+        elif init == "random":
+            generator = torch_module.Generator(device="cpu")
+            generator.manual_seed(int(cfg.get("seed", 0)))
+            base = torch_module.randperm(size, generator=generator).to(device=down.weight.device)
+        elif init == "desc":
+            pass
+        elif init == "balanced":
+            base = _balanced_order(
+                base,
+                block_size=int(cfg.get("block_size", 8)),
+                torch_module=torch_module,
+            )
+        else:
+            raise ValueError(f"Unsupported Wanda swap init: {init!r}")
+        perm, stats = _wanda_projection_swap_hillclimb(
+            keep_mask,
+            base_perm=base,
+            trials=int(cfg.get("trials", 20000)),
+            seed=int(cfg.get("seed", 0)),
+            torch_module=torch_module,
+        )
+        context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
+        return perm.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
 
 
@@ -868,6 +924,87 @@ def _wanda_projection_metrics(keep_mask: Any, *, perm: Any, torch_module: Any) -
         "abs_dev_p95": float(torch_module.quantile(abs_dev.reshape(-1), 0.95).item()),
         "exact_group_frac": float((counts == 4).float().mean().item()),
     }
+
+
+def _wanda_projection_swap_hillclimb(
+    keep_mask: Any,
+    *,
+    base_perm: Any,
+    trials: int,
+    seed: int,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    columns = int(keep_mask.shape[1])
+    block_count = columns // 8
+    usable = block_count * 8
+    if usable <= 0 or trials <= 0:
+        return base_perm, {
+            "swap_trials": int(max(trials, 0)),
+            "swap_accepted": 0,
+            "swap_accept_rate": 0.0,
+        }
+
+    keep_cpu = keep_mask.detach().to(device="cpu", dtype=torch_module.int16)
+    perm_cpu = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
+    projected = keep_cpu[:, perm_cpu[:usable]].reshape(int(keep_cpu.shape[0]), block_count, 8)
+    counts = projected.sum(dim=-1).contiguous()
+    initial_abs_dev = (counts.float() - 4.0).abs().mean().item()
+    initial_exact = (counts == 4).float().mean().item()
+
+    generator = torch_module.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    pairs = torch_module.randint(0, usable, (int(trials), 2), generator=generator)
+    accepted = 0
+    score_gain = 0.0
+    for left, right in pairs.tolist():
+        if left == right:
+            continue
+        left_block = int(left) // 8
+        right_block = int(right) // 8
+        if left_block == right_block:
+            continue
+
+        left_col = int(perm_cpu[left].item())
+        right_col = int(perm_cpu[right].item())
+        left_keep = keep_cpu[:, left_col]
+        right_keep = keep_cpu[:, right_col]
+        left_counts = counts[:, left_block]
+        right_counts = counts[:, right_block]
+
+        old_score = (
+            (left_counts.float() - 4.0).abs().sum()
+            + (right_counts.float() - 4.0).abs().sum()
+        )
+        new_left_counts = left_counts - left_keep + right_keep
+        new_right_counts = right_counts - right_keep + left_keep
+        new_score = (
+            (new_left_counts.float() - 4.0).abs().sum()
+            + (new_right_counts.float() - 4.0).abs().sum()
+        )
+        delta = float((old_score - new_score).item())
+        if delta <= 0.0:
+            continue
+
+        counts[:, left_block] = new_left_counts
+        counts[:, right_block] = new_right_counts
+        perm_cpu[left] = right_col
+        perm_cpu[right] = left_col
+        accepted += 1
+        score_gain += delta
+
+    final_abs_dev = (counts.float() - 4.0).abs().mean().item()
+    final_exact = (counts == 4).float().mean().item()
+    stats = {
+        "swap_trials": int(trials),
+        "swap_accepted": int(accepted),
+        "swap_accept_rate": float(accepted / max(int(trials), 1)),
+        "swap_score_gain_sum": float(score_gain),
+        "swap_initial_abs_dev_mean": float(initial_abs_dev),
+        "swap_final_abs_dev_mean": float(final_abs_dev),
+        "swap_initial_exact_group_frac": float(initial_exact),
+        "swap_final_exact_group_frac": float(final_exact),
+    }
+    return perm_cpu.to(device=base_perm.device), stats
 
 
 def _balanced_order(order: Any, *, block_size: int, torch_module: Any) -> Any:
@@ -1077,8 +1214,8 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
         "",
         "## Variant Output Proxy",
         "",
-        "| layer | permutation | Wanda proj dev | Wanda exact | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| layer | permutation | Wanda proj dev | Wanda exact | swaps | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for variant in sorted(variants, key=lambda item: (int(item["layer_index"]), str(item["permutation"]))):
         inv = dict(variant.get("invariance") or {})
@@ -1090,6 +1227,7 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
             f"{variant['permutation']} | "
             f"{_fmt(projection.get('abs_dev_mean'))} | "
             f"{_fmt(projection.get('exact_group_frac'))} | "
+            f"{projection.get('swap_accepted', '')} | "
             f"{_fmt(inv.get('max_abs'))} | "
             f"{_fmt(inv.get('relative_mse'))} | "
             f"{_fmt(comp.get('kl_mean'))} | "

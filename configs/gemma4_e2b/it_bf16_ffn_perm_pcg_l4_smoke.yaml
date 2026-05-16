@@ -61,6 +61,12 @@ ffn_perm_bench:
       - name: wanda_unstruct_balanced
         kind: wanda_unstructured_balanced
         block_size: 8
+      - name: wanda_unstruct_swaps20k
+        kind: wanda_unstructured_swap_hillclimb
+        init: balanced
+        block_size: 8
+        trials: 20000
+        seed: 123
       - name: down_norm_desc
         kind: down_col_norm_desc
       - name: down_norm_balanced
