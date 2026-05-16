@@ -1,0 +1,217 @@
+run:
+  name: gemma4_e2b_it_bf16_eoq_layer_hloss_downproj_quality_local_kl_sweep_l4
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: eoq_bench
+    name: eoq_hloss_downproj_l4_quality_local_kl_sweep
+    use: downproj_l4
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+eoq_bench:
+  downproj_l4:
+    include_module_patterns:
+      - "model.language_model.layers.4.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    require_selected_module_count: 1
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 141
+      seq_len: 5120
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 5
+      profile_stdout: true
+    backend:
+      name: eoq_joint1
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+      eoq_steps: 256
+      eoq_lr_mask: 0.0
+      eoq_lr_scale: 0.01
+      eoq_tau_start: 0.3
+      eoq_tau_end: 0.05
+      eoq_row_batch_size: 512
+      eoq_scale_refit_sweeps: 8
+      eoq_init_logit_gap: 2.0
+      eoq_logit_noise: 0.0
+      eoq_grad_clip: 1.0
+      eoq_trace_interval: 32
+      eoq_trace_hard_eval: true
+      eoq_finalize_best_trace: true
+      eoq_mask_parameterization: coord
+      eoq_inactive_target: raw
+      eoq_discrete_support_target_mode: postquant_block8
+    variants:
+      - name: A_pcg_exact_ref
+        engine: eoq_joint1
+        backend:
+          eoq_steps: 0
+          eoq_lr_mask: 0.0
+          eoq_lr_scale: 0.0
+          eoq_trace_interval: 0
+          eoq_trace_hard_eval: false
+          eoq_finalize_best_trace: false
+          eoq_logit_noise: 0.0
+        compute_exact_baseline: true
+      - name: B_scale_only_s256
+        engine: eoq_joint1
+        backend: {}
+        compute_exact_baseline: false
+      - name: C_local_kl_gap2_lr03
+        engine: eoq_quality
+        backend: {}
+        quality:
+          objective: local_kl
+          steps: 160
+          lr_mask: 0.03
+          lr_scale: 0.0
+          train_scales: false
+          use_adaround: false
+          train_pcg_iters: 32
+          final_pcg_iters: 128
+          row_batch_size: 128
+          scale_refit_sweeps: 10
+          init_logit_gap: 2.0
+          logit_noise: 0.01
+          tau_mask_start: 1.0
+          tau_mask_end: 0.05
+          tau_code_start: 0.3
+          tau_code_end: 0.05
+          trace_interval: 20
+          top_c: 8
+          grad_clip: 1.0
+          local_kl_temperature: 1.0
+          local_kl_batch_tokens: 256
+        compute_exact_baseline: false
+      - name: D_local_kl_gap1_lr03
+        engine: eoq_quality
+        backend: {}
+        quality:
+          objective: local_kl
+          steps: 160
+          lr_mask: 0.03
+          lr_scale: 0.0
+          train_scales: false
+          use_adaround: false
+          train_pcg_iters: 32
+          final_pcg_iters: 128
+          row_batch_size: 128
+          scale_refit_sweeps: 10
+          init_logit_gap: 1.0
+          logit_noise: 0.01
+          tau_mask_start: 1.0
+          tau_mask_end: 0.05
+          tau_code_start: 0.3
+          tau_code_end: 0.05
+          trace_interval: 20
+          top_c: 8
+          grad_clip: 1.0
+          local_kl_temperature: 1.0
+          local_kl_batch_tokens: 256
+        compute_exact_baseline: false
+      - name: E_local_kl_gap1_lr10
+        engine: eoq_quality
+        backend: {}
+        quality:
+          objective: local_kl
+          steps: 160
+          lr_mask: 0.10
+          lr_scale: 0.0
+          train_scales: false
+          use_adaround: false
+          train_pcg_iters: 32
+          final_pcg_iters: 128
+          row_batch_size: 128
+          scale_refit_sweeps: 10
+          init_logit_gap: 1.0
+          logit_noise: 0.01
+          tau_mask_start: 1.0
+          tau_mask_end: 0.05
+          tau_code_start: 0.3
+          tau_code_end: 0.05
+          trace_interval: 20
+          top_c: 8
+          grad_clip: 1.0
+          local_kl_temperature: 1.0
+          local_kl_batch_tokens: 256
+        compute_exact_baseline: false
+      - name: F_local_kl_gap05_lr10
+        engine: eoq_quality
+        backend: {}
+        quality:
+          objective: local_kl
+          steps: 160
+          lr_mask: 0.10
+          lr_scale: 0.0
+          train_scales: false
+          use_adaround: false
+          train_pcg_iters: 32
+          final_pcg_iters: 128
+          row_batch_size: 128
+          scale_refit_sweeps: 10
+          init_logit_gap: 0.5
+          logit_noise: 0.01
+          tau_mask_start: 1.0
+          tau_mask_end: 0.05
+          tau_code_start: 0.3
+          tau_code_end: 0.05
+          trace_interval: 20
+          top_c: 8
+          grad_clip: 1.0
+          local_kl_temperature: 1.0
+          local_kl_batch_tokens: 256
+        compute_exact_baseline: false
+    input_dump:
+      enabled: false
+      max_tokens_per_module: 0
+      dtype: float16
+    local_output_proxy:
+      enabled: true
+      max_tokens_per_module: 4096
+      dtype: float16
+      batch_tokens: 256
+      temperature: 1.0
+    execution:
+      groups: [3]
+      cache_device: cpu
+      profile_stdout: true

@@ -46,6 +46,7 @@ QUALITY_BACKEND_NAME = "eoq_quality"
 @dataclass(frozen=True)
 class EOQQualityConfig:
     steps: int = 160
+    objective: str = "h_loss"
     lr_mask: float = 0.03
     lr_scale: float = 0.01
     lr_gamma: float = 0.003
@@ -66,6 +67,10 @@ class EOQQualityConfig:
     trace_interval: int = 20
     top_c: int = 5
     grad_clip: float = 1.0
+    local_kl_temperature: float = 1.0
+    local_kl_batch_tokens: int = 256
+    mixed_h_loss_weight: float = 1.0
+    mixed_local_kl_weight: float = 1.0
     discrete_polish_mode: str = "none"
     discrete_polish_rounds: int = 0
     discrete_polish_budget_frac: float = 0.001
@@ -90,12 +95,16 @@ def run_eoq_quality_tensors(
     compute_exact_baseline: bool = True,
     progress_label: str = "unknown",
     debug_sync: bool = False,
+    local_output_inputs: torch.Tensor | None = None,
 ) -> EOQJoint1TensorResult:
     if int(bits) != 4:
         raise ValueError(f"EOQ quality oracle currently supports only W4, got W{bits}")
     if int(prune_n) != 4 or int(prune_m) != 8:
         raise ValueError("EOQ quality oracle currently supports only 4:8 masks")
     cfg = _resolve_quality_config(quality_config)
+    objective = str(cfg.objective).lower()
+    if objective not in {"h_loss", "local_kl", "mixed"}:
+        raise ValueError(f"Unsupported EOQ quality objective: {cfg.objective!r}")
     started = time.perf_counter()
     W, H, _qep_cross, prep_stats = prepare_weight_and_hessian(
         weight,
@@ -106,6 +115,9 @@ def run_eoq_quality_tensors(
     rows, columns = W.shape
     reference_zero_loss = float(_h_loss(W, torch.zeros_like(W), H).item())
     preconditioner_inv = resolve_preconditioner_inv(H, cfg.pcg_preconditioner)
+    local_inputs = _prepare_local_output_inputs(local_output_inputs, W) if objective != "h_loss" else None
+    if objective != "h_loss" and local_inputs is None:
+        raise ValueError(f"EOQ quality objective={objective!r} requires local_output_inputs.")
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
@@ -191,7 +203,7 @@ def run_eoq_quality_tensors(
         optimizer.zero_grad(set_to_none=True)
         tau_m = _linear_schedule(cfg.tau_mask_start, cfg.tau_mask_end, step, cfg.steps)
         tau_q = _linear_schedule(cfg.tau_code_start, cfg.tau_code_end, step, cfg.steps)
-        train_loss = _quality_backward_full_layer(
+        train_loss = _quality_backward_objective(
             W,
             H,
             logits,
@@ -199,12 +211,19 @@ def run_eoq_quality_tensors(
             gamma,
             patterns,
             group_size,
+            objective=objective,
+            local_inputs=local_inputs,
+            reference_zero_loss=reference_zero_loss,
             tau_mask=tau_m,
             tau_code=tau_q,
             bits=bits,
             pcg_iters=int(cfg.train_pcg_iters),
             preconditioner_inv=preconditioner_inv,
             row_batch_size=int(cfg.row_batch_size),
+            local_kl_temperature=cfg.local_kl_temperature,
+            local_kl_batch_tokens=cfg.local_kl_batch_tokens,
+            mixed_h_loss_weight=cfg.mixed_h_loss_weight,
+            mixed_local_kl_weight=cfg.mixed_local_kl_weight,
         )
         mask_grad_norm = _grad_norm(logits.grad)
         scale_grad_norm = _grad_norm(getattr(log_scales, "grad", None))
@@ -244,16 +263,25 @@ def run_eoq_quality_tensors(
                 preconditioner_inv=preconditioner_inv,
                 row_batch_size=max(1, cfg.row_batch_size or rows),
                 scale_refit_sweeps=cfg.scale_refit_sweeps,
+                objective=objective,
+                local_inputs=local_inputs,
+                reference_zero_loss=reference_zero_loss,
+                local_kl_temperature=cfg.local_kl_temperature,
+                local_kl_batch_tokens=cfg.local_kl_batch_tokens,
+                mixed_h_loss_weight=cfg.mixed_h_loss_weight,
+                mixed_local_kl_weight=cfg.mixed_local_kl_weight,
             )
             checkpoint.update(
                 {
                     "hard_loss": eval_row["loss"],
                     "hard_loss_norm": _normalized_loss(eval_row["loss"], reference_zero_loss),
+                    "hard_objective_loss": eval_row["objective_loss"],
+                    "hard_local_kl": eval_row["local_kl_loss"],
                     "pcg_residual": eval_row["pcg_residual"],
                 }
             )
             checkpoints.append(checkpoint)
-            checkpoints = sorted(checkpoints, key=lambda item: float(item["hard_loss"]))[
+            checkpoints = sorted(checkpoints, key=lambda item: float(item["hard_objective_loss"]))[
                 : max(1, cfg.top_c)
             ]
             loss_trace.append(
@@ -264,6 +292,12 @@ def run_eoq_quality_tensors(
                     "tau_code": tau_q,
                     "hard_loss": float(eval_row["loss"]),
                     "hard_loss_norm": _normalized_loss(eval_row["loss"], reference_zero_loss),
+                    "hard_objective_loss": float(eval_row["objective_loss"]),
+                    "hard_local_kl": (
+                        None
+                        if eval_row["local_kl_loss"] is None
+                        else float(eval_row["local_kl_loss"])
+                    ),
                 }
             )
             del eval_row
@@ -300,10 +334,17 @@ def run_eoq_quality_tensors(
             preconditioner_inv=preconditioner_inv,
             row_batch_size=max(1, cfg.row_batch_size or rows),
             scale_refit_sweeps=cfg.scale_refit_sweeps,
+            objective=objective,
+            local_inputs=local_inputs,
+            reference_zero_loss=reference_zero_loss,
+            local_kl_temperature=cfg.local_kl_temperature,
+            local_kl_batch_tokens=cfg.local_kl_batch_tokens,
+            mixed_h_loss_weight=cfg.mixed_h_loss_weight,
+            mixed_local_kl_weight=cfg.mixed_local_kl_weight,
         )
         row["rank"] = rank
         finalist_rows.append(row)
-    best_row = min(finalist_rows, key=lambda item: float(item["loss"]))
+    best_row = min(finalist_rows, key=lambda item: float(item["objective_loss"]))
     final_s = time.perf_counter() - final_start
     best_checkpoint = checkpoints[int(best_row["rank"])]
 
@@ -384,6 +425,16 @@ def run_eoq_quality_tensors(
         "pcg_iters": int(cfg.final_pcg_iters),
         "pcg_preconditioner": cfg.pcg_preconditioner,
         "objective": "quality_oracle",
+        "quality_objective": objective,
+        "quality_objective_loss_final": float(best_row["objective_loss"]),
+        "quality_local_kl_final": (
+            None if best_row["local_kl_loss"] is None else float(best_row["local_kl_loss"])
+        ),
+        "quality_local_kl_tokens": 0 if local_inputs is None else int(local_inputs.shape[0]),
+        "quality_local_kl_temperature": float(cfg.local_kl_temperature),
+        "quality_local_kl_batch_tokens": int(cfg.local_kl_batch_tokens),
+        "quality_mixed_h_loss_weight": float(cfg.mixed_h_loss_weight),
+        "quality_mixed_local_kl_weight": float(cfg.mixed_local_kl_weight),
         "mask_parameterization": "subset70",
         "subset_temperature": None,
         "eoq_steps": int(cfg.steps),
@@ -435,6 +486,7 @@ def run_eoq_quality_tensors(
 def _resolve_quality_config(raw: dict[str, Any] | None) -> EOQQualityConfig:
     raw = dict(raw or {})
     aliases = {
+        "quality_objective": "objective",
         "quality_steps": "steps",
         "quality_lr_mask": "lr_mask",
         "quality_lr_scale": "lr_scale",
@@ -456,6 +508,10 @@ def _resolve_quality_config(raw: dict[str, Any] | None) -> EOQQualityConfig:
         "quality_trace_interval": "trace_interval",
         "quality_top_c": "top_c",
         "quality_grad_clip": "grad_clip",
+        "quality_local_kl_temperature": "local_kl_temperature",
+        "quality_local_kl_batch_tokens": "local_kl_batch_tokens",
+        "quality_mixed_h_loss_weight": "mixed_h_loss_weight",
+        "quality_mixed_local_kl_weight": "mixed_local_kl_weight",
         "quality_discrete_polish_mode": "discrete_polish_mode",
         "quality_discrete_polish_rounds": "discrete_polish_rounds",
         "quality_discrete_polish_budget_frac": "discrete_polish_budget_frac",
@@ -480,6 +536,171 @@ def _subset70_ste_mask(
     soft = torch.matmul(probs, patterns).reshape(logits.shape[0], logits.shape[1] * 8)
     hard = _subset_hard_mask(logits, patterns).to(dtype=soft.dtype)
     return hard + soft - soft.detach(), hard.bool()
+
+
+def _prepare_local_output_inputs(
+    inputs: torch.Tensor | None,
+    reference: torch.Tensor,
+) -> torch.Tensor | None:
+    if inputs is None:
+        return None
+    if inputs.ndim != 2:
+        raise ValueError(f"local_output_inputs must be 2D, got shape={tuple(inputs.shape)}")
+    if int(inputs.shape[1]) != int(reference.shape[1]):
+        raise ValueError(
+            "local_output_inputs feature dimension does not match weight columns: "
+            f"{inputs.shape[1]} vs {reference.shape[1]}"
+        )
+    return inputs.detach().to(device=reference.device, dtype=reference.dtype).contiguous()
+
+
+def _quality_backward_objective(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    logits: torch.nn.Parameter,
+    log_scales: torch.Tensor,
+    gamma: torch.nn.Parameter | None,
+    patterns: torch.Tensor,
+    group_size: int,
+    *,
+    objective: str,
+    local_inputs: torch.Tensor | None,
+    reference_zero_loss: float,
+    tau_mask: float,
+    tau_code: float,
+    bits: int,
+    pcg_iters: int,
+    preconditioner_inv: torch.Tensor | None,
+    row_batch_size: int,
+    local_kl_temperature: float,
+    local_kl_batch_tokens: int,
+    mixed_h_loss_weight: float,
+    mixed_local_kl_weight: float,
+) -> float:
+    if objective == "h_loss":
+        return _quality_backward_full_layer(
+            W,
+            H,
+            logits,
+            log_scales,
+            gamma,
+            patterns,
+            group_size,
+            tau_mask=tau_mask,
+            tau_code=tau_code,
+            bits=bits,
+            pcg_iters=pcg_iters,
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=row_batch_size,
+        )
+
+    quantized = _quality_quantized_full_layer(
+        W,
+        H,
+        logits,
+        log_scales,
+        gamma,
+        patterns,
+        group_size,
+        tau_mask=tau_mask,
+        tau_code=tau_code,
+        bits=bits,
+        pcg_iters=pcg_iters,
+        preconditioner_inv=preconditioner_inv,
+        row_batch_size=row_batch_size,
+    )
+    local_kl = _local_output_kl_loss(
+        local_inputs,
+        reference_weight=W,
+        candidate_weight=quantized,
+        temperature=local_kl_temperature,
+        batch_tokens=local_kl_batch_tokens,
+    )
+    if objective == "local_kl":
+        loss = local_kl
+    else:
+        h_loss_norm = _objective_loss(W, quantized, H) / max(float(reference_zero_loss), 1e-12)
+        loss = float(mixed_h_loss_weight) * h_loss_norm + float(mixed_local_kl_weight) * local_kl
+    loss.backward()
+    return float(loss.detach().item())
+
+
+def _quality_quantized_full_layer(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    logits: torch.Tensor,
+    log_scales: torch.Tensor,
+    gamma: torch.Tensor | None,
+    patterns: torch.Tensor,
+    group_size: int,
+    *,
+    tau_mask: float,
+    tau_code: float,
+    bits: int,
+    pcg_iters: int,
+    preconditioner_inv: torch.Tensor | None,
+    row_batch_size: int,
+) -> torch.Tensor:
+    rows = W.shape[0]
+    batch_size = int(row_batch_size or rows)
+    chunks = []
+    for start in range(0, rows, max(1, batch_size)):
+        end = min(start + max(1, batch_size), rows)
+        row_slice = slice(start, end)
+        mask, _hard_mask = _subset70_ste_mask(logits[row_slice], patterns, tau_mask)
+        delta = _diff_pcg_delta_batch(
+            W[row_slice],
+            H,
+            mask,
+            pcg_iters=pcg_iters,
+            preconditioner_inv=preconditioner_inv,
+        )
+        scales = _expand_group_values(log_scales[row_slice].exp(), group_size).clamp_min(1e-8)
+        target = mask * (W[row_slice] + delta)
+        u = target / scales
+        if gamma is not None:
+            u = u + torch.tanh(gamma[row_slice])
+        codes = _ste_nonzero_codes(u, tau_code, bits=bits)
+        chunks.append(mask * scales * codes)
+    return torch.cat(chunks, dim=0)
+
+
+def _local_output_kl_loss(
+    inputs: torch.Tensor | None,
+    *,
+    reference_weight: torch.Tensor,
+    candidate_weight: torch.Tensor,
+    temperature: float,
+    batch_tokens: int,
+) -> torch.Tensor:
+    if inputs is None:
+        raise ValueError("local_output_inputs are required for local KL objective.")
+    temperature = max(float(temperature), 1e-6)
+    batch_tokens = max(1, int(batch_tokens))
+    total = candidate_weight.new_zeros(())
+    token_count = 0
+    for start in range(0, int(inputs.shape[0]), batch_tokens):
+        end = min(start + batch_tokens, int(inputs.shape[0]))
+        x = inputs[start:end]
+        with torch.no_grad():
+            reference_logits = x.matmul(reference_weight.t())
+            reference_probs = torch.nn.functional.softmax(
+                reference_logits / temperature,
+                dim=-1,
+            )
+        candidate_logits = x.matmul(candidate_weight.t())
+        candidate_log_probs = torch.nn.functional.log_softmax(
+            candidate_logits / temperature,
+            dim=-1,
+        )
+        batch_kl = torch.nn.functional.kl_div(
+            candidate_log_probs,
+            reference_probs,
+            reduction="batchmean",
+        )
+        total = total + batch_kl * float(end - start)
+        token_count += int(end - start)
+    return total / float(max(token_count, 1))
 
 
 def _quality_backward_full_layer(
@@ -639,6 +860,13 @@ def _finalize_quality_checkpoint(
     preconditioner_inv: torch.Tensor | None,
     row_batch_size: int,
     scale_refit_sweeps: int,
+    objective: str,
+    local_inputs: torch.Tensor | None,
+    reference_zero_loss: float,
+    local_kl_temperature: float,
+    local_kl_batch_tokens: int,
+    mixed_h_loss_weight: float,
+    mixed_local_kl_weight: float,
 ) -> dict[str, Any]:
     mask = checkpoint["mask"].bool()
     scales = checkpoint["scales"].clone()
@@ -662,6 +890,26 @@ def _finalize_quality_checkpoint(
         bits=bits,
         scale_refit_sweeps=scale_refit_sweeps,
     )
+    local_kl_loss = None
+    if objective != "h_loss":
+        local_kl_loss = float(
+            _local_output_kl_loss(
+                local_inputs,
+                reference_weight=W,
+                candidate_weight=quantized,
+                temperature=local_kl_temperature,
+                batch_tokens=local_kl_batch_tokens,
+            ).item()
+        )
+    if objective == "h_loss":
+        objective_loss = float(loss)
+    elif objective == "local_kl":
+        objective_loss = float(local_kl_loss)
+    else:
+        objective_loss = (
+            float(mixed_h_loss_weight) * _normalized_loss(float(loss), reference_zero_loss)
+            + float(mixed_local_kl_weight) * float(local_kl_loss)
+        )
     return {
         "mask": mask,
         "delta": delta,
@@ -669,6 +917,8 @@ def _finalize_quality_checkpoint(
         "codes": codes,
         "scales": scales,
         "loss": loss,
+        "objective_loss": float(objective_loss),
+        "local_kl_loss": local_kl_loss,
         "pcg_residual": _pcg_residual_ratio(W, H, mask, delta),
         "step": int(checkpoint["step"]),
     }
@@ -751,6 +1001,8 @@ def _quality_trace(
                 "tau_code": float(checkpoint["tau_code"]),
                 "soft_batch_loss": float(checkpoint["train_loss"]),
                 "hard_loss": hard_loss,
+                "hard_objective_loss": float(checkpoint.get("hard_objective_loss", hard_loss)),
+                "hard_local_kl": checkpoint.get("hard_local_kl"),
                 "hard_loss_norm": _normalized_loss(hard_loss, reference_zero_loss),
                 "hard_gain_vs_initial_pcg": (float(initial_loss) - hard_loss)
                 / max(float(initial_loss), 1e-12),
@@ -775,6 +1027,8 @@ def _finalist_stats(rows: list[dict[str, Any]], reference_zero_loss: float) -> l
             "step": int(row["step"]),
             "loss": float(row["loss"]),
             "loss_norm": _normalized_loss(float(row["loss"]), reference_zero_loss),
+            "objective_loss": float(row.get("objective_loss", row["loss"])),
+            "local_kl_loss": row.get("local_kl_loss"),
             "pcg_residual": float(row["pcg_residual"]),
         }
         for row in rows

@@ -858,6 +858,54 @@ def test_quality_oracle_can_train_mask_logits_only():
     assert torch.isfinite(result.weight).all()
 
 
+def test_quality_oracle_can_optimize_local_kl_objective():
+    torch.manual_seed(31)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    X = torch.randn(11, 16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=4,
+        pcg_preconditioner="jacobi",
+        row_batch_size=2,
+    )
+
+    result = run_eoq_quality_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        quality_config={
+            "steps": 2,
+            "objective": "local_kl",
+            "train_scales": False,
+            "use_adaround": False,
+            "train_pcg_iters": 2,
+            "final_pcg_iters": 4,
+            "row_batch_size": 2,
+            "scale_refit_sweeps": 1,
+            "trace_interval": 1,
+            "top_c": 2,
+            "local_kl_batch_tokens": 5,
+            "local_kl_temperature": 1.0,
+            "init_logit_gap": 1.0,
+            "logit_noise": 0.0,
+        },
+        group_size=8,
+        compute_exact_baseline=False,
+        local_output_inputs=X,
+    )
+
+    assert result.weight.shape == W.shape
+    assert result.stats["quality_objective"] == "local_kl"
+    assert result.stats["quality_local_kl_tokens"] == X.shape[0]
+    assert result.stats["quality_local_kl_final"] >= 0.0
+    assert result.stats["quality_objective_loss_final"] >= 0.0
+    assert result.stats["active_zero_count"] == 0
+    assert torch.isfinite(result.weight).all()
+
+
 def _spd_matrix(size: int) -> torch.Tensor:
     base = torch.randn(size, size)
     return base @ base.t() + 0.1 * torch.eye(size)

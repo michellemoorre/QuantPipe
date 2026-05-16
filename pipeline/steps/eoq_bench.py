@@ -542,7 +542,10 @@ def _collect_and_bench_group(
                 "debug_sync": bool(kwargs["debug_sync"]),
             }
             if engine == "eoq_quality":
-                runner_kwargs["quality_config"] = dict(variant.get("quality") or {})
+                quality_config = dict(variant.get("quality") or {})
+                runner_kwargs["quality_config"] = quality_config
+                if str(quality_config.get("objective") or "h_loss").lower() != "h_loss":
+                    runner_kwargs["local_output_inputs"] = input_activations
             result = runner(**runner_kwargs)
             sync_device(torch_module.device(device))
             stats = dict(result.stats)
@@ -828,6 +831,12 @@ def _result_row(
         "local_output_mse_mean": _scalar_or_none(stats.get("local_output_mse_mean")),
         "local_output_rel_mse": _scalar_or_none(stats.get("local_output_rel_mse")),
         "local_output_proxy_s": _scalar_or_none(stats.get("local_output_proxy_s")),
+        "quality_objective": str(stats.get("quality_objective") or ""),
+        "quality_objective_loss_final": _scalar_or_none(
+            stats.get("quality_objective_loss_final")
+        ),
+        "quality_local_kl_final": _scalar_or_none(stats.get("quality_local_kl_final")),
+        "quality_train_scales": bool(stats.get("quality_train_scales") or False),
         "quality_use_adaround": bool(stats.get("quality_use_adaround") or False),
         "quality_top_c": int(stats.get("quality_top_c") or 0),
         "quality_selected_rank": int(stats.get("quality_selected_rank") or 0),
@@ -1192,8 +1201,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Quality Oracle Diagnostics",
                 "",
-                "| layer | variant | adaround | top C | selected | code change | abs code 1 | abs code max | init abs code 1 | init abs code max | PCG residual |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | objective | train scales | adaround | top C | selected | objective loss | hard local KL | code change | abs code 1 | abs code max | init abs code 1 | init abs code max | PCG residual |",
+                "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(
@@ -1204,9 +1213,13 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "| "
                 f"{row['layer_index']} | "
                 f"{row['variant']} | "
+                f"{row['quality_objective']} | "
+                f"{int(bool(row['quality_train_scales']))} | "
                 f"{int(bool(row['quality_use_adaround']))} | "
                 f"{row['quality_top_c']} | "
                 f"{row['quality_selected_rank']} | "
+                f"{_fmt(row['quality_objective_loss_final'])} | "
+                f"{_fmt(row['quality_local_kl_final'])} | "
                 f"{_fmt(row['quality_code_change_rate_same_active'])} | "
                 f"{_fmt(row['quality_fraction_abs_code_eq_1'])} | "
                 f"{_fmt(row['quality_fraction_abs_code_eq_max'])} | "
