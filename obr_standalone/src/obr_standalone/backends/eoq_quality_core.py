@@ -49,6 +49,7 @@ class EOQQualityConfig:
     lr_mask: float = 0.03
     lr_scale: float = 0.01
     lr_gamma: float = 0.003
+    train_scales: bool = True
     use_adaround: bool = True
     train_pcg_iters: int = 32
     final_pcg_iters: int = 128
@@ -165,11 +166,15 @@ def run_eoq_quality_tensors(
     if cfg.logit_noise > 0:
         with torch.no_grad():
             logits.add_(cfg.logit_noise * torch.randn_like(logits))
-    log_scales = torch.nn.Parameter(initial_scales.clamp_min(1e-8).log())
-    params: list[dict[str, Any]] = [
-        {"params": [logits], "lr": cfg.lr_mask},
-        {"params": [log_scales], "lr": cfg.lr_scale},
-    ]
+    log_scales_tensor = initial_scales.clamp_min(1e-8).log()
+    log_scales = (
+        torch.nn.Parameter(log_scales_tensor)
+        if cfg.train_scales
+        else log_scales_tensor.detach()
+    )
+    params: list[dict[str, Any]] = [{"params": [logits], "lr": cfg.lr_mask}]
+    if cfg.train_scales:
+        params.append({"params": [log_scales], "lr": cfg.lr_scale})
     gamma = None
     if cfg.use_adaround:
         gamma = torch.nn.Parameter(torch.zeros_like(W))
@@ -202,7 +207,7 @@ def run_eoq_quality_tensors(
             row_batch_size=int(cfg.row_batch_size),
         )
         mask_grad_norm = _grad_norm(logits.grad)
-        scale_grad_norm = _grad_norm(log_scales.grad)
+        scale_grad_norm = _grad_norm(getattr(log_scales, "grad", None))
         gamma_grad_norm = _grad_norm(gamma.grad if gamma is not None else None)
         if cfg.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(
@@ -391,6 +396,7 @@ def run_eoq_quality_tensors(
             reference_zero_loss=reference_zero_loss,
         ),
         "quality_use_adaround": bool(cfg.use_adaround),
+        "quality_train_scales": bool(cfg.train_scales),
         "quality_top_c": int(cfg.top_c),
         "quality_selected_rank": int(best_row["rank"]),
         "quality_finalists": _finalist_stats(finalist_rows, reference_zero_loss),
@@ -433,6 +439,7 @@ def _resolve_quality_config(raw: dict[str, Any] | None) -> EOQQualityConfig:
         "quality_lr_mask": "lr_mask",
         "quality_lr_scale": "lr_scale",
         "quality_lr_gamma": "lr_gamma",
+        "quality_train_scales": "train_scales",
         "quality_use_adaround": "use_adaround",
         "quality_train_pcg_iters": "train_pcg_iters",
         "quality_final_pcg_iters": "final_pcg_iters",
@@ -479,7 +486,7 @@ def _quality_backward_full_layer(
     W: torch.Tensor,
     H: torch.Tensor,
     logits: torch.nn.Parameter,
-    log_scales: torch.nn.Parameter,
+    log_scales: torch.Tensor,
     gamma: torch.nn.Parameter | None,
     patterns: torch.Tensor,
     group_size: int,

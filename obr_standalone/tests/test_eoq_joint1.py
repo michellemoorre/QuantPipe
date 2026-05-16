@@ -810,9 +810,51 @@ def test_quality_oracle_runs_with_subset70_and_adaround():
     assert result.stats["objective"] == "quality_oracle"
     assert result.stats["mask_parameterization"] == "subset70"
     assert result.stats["quality_use_adaround"] is True
+    assert result.stats["quality_train_scales"] is True
     assert result.stats["quality_top_c"] == 2
     assert result.stats["active_zero_count"] == 0
     assert result.stats["quality_pcg_residual_final"] >= 0.0
+    assert torch.isfinite(result.weight).all()
+
+
+def test_quality_oracle_can_train_mask_logits_only():
+    torch.manual_seed(29)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=4,
+        pcg_preconditioner="jacobi",
+        row_batch_size=2,
+    )
+
+    result = run_eoq_quality_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        quality_config={
+            "steps": 2,
+            "train_scales": False,
+            "use_adaround": False,
+            "train_pcg_iters": 2,
+            "final_pcg_iters": 4,
+            "row_batch_size": 2,
+            "scale_refit_sweeps": 1,
+            "trace_interval": 1,
+            "top_c": 1,
+            "init_logit_gap": 1.0,
+            "logit_noise": 0.0,
+        },
+        group_size=8,
+        compute_exact_baseline=False,
+    )
+
+    assert result.weight.shape == W.shape
+    assert result.stats["quality_use_adaround"] is False
+    assert result.stats["quality_train_scales"] is False
+    assert result.stats["active_zero_count"] == 0
     assert torch.isfinite(result.weight).all()
 
 
