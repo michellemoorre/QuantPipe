@@ -265,6 +265,20 @@ def _bench_layer_permutations(
     reference_layer = copy.deepcopy(layer).to(device)
     reference_layer.eval()
     _freeze(reference_layer)
+    permutation_context = _build_permutation_context(
+        layer=layer,
+        layer_index=layer_index,
+        samples=samples,
+        decoder_parent=decoder_parent,
+        device=device,
+        permutations=permutations,
+        standalone_config=standalone_config,
+        wrapper_cls=wrapper_cls,
+        resolve_module=resolve_module,
+        forward_layer_sample=forward_layer_sample,
+        sync_device=sync_device,
+        torch_module=torch_module,
+    )
 
     rows: list[dict[str, Any]] = []
     variant_results: list[dict[str, Any]] = []
@@ -283,6 +297,12 @@ def _bench_layer_permutations(
                 layer,
                 perm_cfg,
                 resolve_module=resolve_module,
+                torch_module=torch_module,
+                context=permutation_context,
+            )
+            projection = _wanda_projection_metrics(
+                permutation_context.get("down_wanda_keep_mask"),
+                perm=perm,
                 torch_module=torch_module,
             )
             _apply_ffn_permutation(
@@ -383,6 +403,15 @@ def _bench_layer_permutations(
                         "compressed_output_max_abs": _scalar_or_none(
                             compressed_vs_dense["max_abs"]
                         ),
+                        "wanda_projection_abs_dev_mean": _scalar_or_none(
+                            projection.get("abs_dev_mean")
+                        ),
+                        "wanda_projection_abs_dev_p95": _scalar_or_none(
+                            projection.get("abs_dev_p95")
+                        ),
+                        "wanda_projection_exact_group_frac": _scalar_or_none(
+                            projection.get("exact_group_frac")
+                        ),
                     }
                 )
             rows.extend(variant_rows)
@@ -394,6 +423,7 @@ def _bench_layer_permutations(
                     "groups": list(selected_groups),
                     "perm_checksum": int(perm.detach().long().sum().item()),
                     "perm_first16": [int(x) for x in perm.detach().cpu()[:16].tolist()],
+                    "wanda_projection": projection,
                     "invariance": invariance,
                     "compressed_vs_dense": compressed_vs_dense,
                     "collect_s": variant_collect_s,
@@ -646,6 +676,7 @@ def _build_permutation(
     *,
     resolve_module: Any,
     torch_module: Any,
+    context: dict[str, Any],
 ) -> Any:
     kind = str(cfg["kind"]).lower()
     down = resolve_module(layer, "mlp.down_proj")
@@ -673,6 +704,25 @@ def _build_permutation(
         if kind.endswith("_balanced"):
             order = _balanced_order(order, block_size=int(cfg.get("block_size", 8)), torch_module=torch_module)
         return order.to(device=down.weight.device)
+    if kind in {
+        "wanda_unstructured_desc",
+        "wanda_unstructured_balanced",
+        "wanda_unstruct_desc",
+        "wanda_unstruct_balanced",
+    }:
+        score = context.get("down_wanda_keep_rate")
+        if score is None:
+            raise RuntimeError(
+                f"Permutation kind {kind!r} requires down_proj Wanda unstructured context."
+            )
+        order = torch_module.argsort(score.to(device=down.weight.device), descending=True)
+        if kind.endswith("_balanced"):
+            order = _balanced_order(
+                order,
+                block_size=int(cfg.get("block_size", 8)),
+                torch_module=torch_module,
+            )
+        return order.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
 
 
@@ -683,6 +733,141 @@ def _permutation_score(kind: str, *, up: Any, gate: Any, down: Any, torch_module
     up_score = up.weight.detach().float().pow(2).sum(dim=1)
     gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
     return down_score + 0.5 * (up_score + gate_score)
+
+
+def _build_permutation_context(
+    *,
+    layer: Any,
+    layer_index: int,
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    permutations: list[dict[str, Any]],
+    standalone_config: Any,
+    wrapper_cls: Any,
+    resolve_module: Any,
+    forward_layer_sample: Any,
+    sync_device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    kinds = {str(item.get("kind") or "").lower() for item in permutations}
+    needs_wanda = any(kind.startswith("wanda_unstruct") for kind in kinds)
+    if not needs_wanda:
+        return {}
+
+    scaler_row = _collect_down_scaler_row(
+        layer=layer,
+        layer_index=layer_index,
+        samples=samples,
+        decoder_parent=decoder_parent,
+        device=device,
+        wrapper_cls=wrapper_cls,
+        resolve_module=resolve_module,
+        forward_layer_sample=forward_layer_sample,
+        sync_device=sync_device,
+        torch_module=torch_module,
+    )
+    down = resolve_module(layer, "mlp.down_proj")
+    sparsity_ratio = getattr(standalone_config.compression, "sparsity_ratio", None)
+    if sparsity_ratio is None:
+        sparsity_ratio = 0.5
+    keep_mask, keep_rate = _wanda_unstructured_keep_mask(
+        down.weight.detach(),
+        scaler_row,
+        sparsity_ratio=float(sparsity_ratio),
+        torch_module=torch_module,
+    )
+    return {
+        "down_wanda_scaler_row": scaler_row.detach(),
+        "down_wanda_keep_mask": keep_mask.detach(),
+        "down_wanda_keep_rate": keep_rate.detach(),
+        "down_wanda_sparsity_ratio": float(sparsity_ratio),
+    }
+
+
+def _collect_down_scaler_row(
+    *,
+    layer: Any,
+    layer_index: int,
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    wrapper_cls: Any,
+    resolve_module: Any,
+    forward_layer_sample: Any,
+    sync_device: Any,
+    torch_module: Any,
+) -> Any:
+    down = resolve_module(layer, "mlp.down_proj")
+    wrapper = wrapper_cls(down)
+
+    def _add_batch(_module: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        if not inputs:
+            return
+        wrapper.add_batch(
+            inputs[0].detach(),
+            output.detach() if hasattr(output, "detach") else output,
+        )
+
+    handle = down.register_forward_hook(_add_batch)
+    try:
+        with torch_module.no_grad():
+            for sample in log.progress(
+                samples,
+                f"ffn perm collect Wanda scaler L{layer_index} down_proj",
+                total=len(samples),
+            ):
+                forward_layer_sample(
+                    layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+        sync_device(torch_module.device(device))
+        return wrapper.scaler_row.detach().clone()
+    finally:
+        handle.remove()
+        wrapper.free()
+
+
+def _wanda_unstructured_keep_mask(
+    weight: Any,
+    scaler_row: Any,
+    *,
+    sparsity_ratio: float,
+    torch_module: Any,
+) -> tuple[Any, Any]:
+    W = weight.detach().float()
+    activation = torch_module.sqrt(scaler_row.detach().float().reshape(1, -1).clamp_min(0.0))
+    metric = W.abs() * activation
+    columns = int(metric.shape[1])
+    prune_count = int(columns * float(sparsity_ratio))
+    retain_count = max(1, min(columns, columns - prune_count))
+    retained = torch_module.topk(metric, retain_count, dim=1, largest=True).indices
+    keep_mask = torch_module.zeros_like(metric, dtype=torch_module.bool)
+    keep_mask.scatter_(1, retained, True)
+    keep_rate = keep_mask.float().mean(dim=0)
+    return keep_mask, keep_rate
+
+
+def _wanda_projection_metrics(keep_mask: Any, *, perm: Any, torch_module: Any) -> dict[str, Any]:
+    if keep_mask is None:
+        return {}
+    columns = int(keep_mask.shape[1])
+    block_count = columns // 8
+    usable = block_count * 8
+    if usable <= 0:
+        return {}
+    perm_cpu = perm.detach().to(device=keep_mask.device)
+    projected = keep_mask[:, perm_cpu[:usable]].reshape(int(keep_mask.shape[0]), block_count, 8)
+    counts = projected.float().sum(dim=-1)
+    abs_dev = (counts - 4.0).abs()
+    return {
+        "abs_dev_mean": float(abs_dev.mean().item()),
+        "abs_dev_p95": float(torch_module.quantile(abs_dev.reshape(-1), 0.95).item()),
+        "exact_group_frac": float((counts == 4).float().mean().item()),
+    }
 
 
 def _balanced_order(order: Any, *, block_size: int, torch_module: Any) -> Any:
@@ -892,16 +1077,19 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
         "",
         "## Variant Output Proxy",
         "",
-        "| layer | permutation | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| layer | permutation | Wanda proj dev | Wanda exact | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for variant in sorted(variants, key=lambda item: (int(item["layer_index"]), str(item["permutation"]))):
         inv = dict(variant.get("invariance") or {})
         comp = dict(variant.get("compressed_vs_dense") or {})
+        projection = dict(variant.get("wanda_projection") or {})
         lines.append(
             "| "
             f"{variant['layer_index']} | "
             f"{variant['permutation']} | "
+            f"{_fmt(projection.get('abs_dev_mean'))} | "
+            f"{_fmt(projection.get('exact_group_frac'))} | "
             f"{_fmt(inv.get('max_abs'))} | "
             f"{_fmt(inv.get('relative_mse'))} | "
             f"{_fmt(comp.get('kl_mean'))} | "

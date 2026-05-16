@@ -56,6 +56,11 @@ ffn_perm_bench:
       - name: random_s0
         kind: random
         seed: 0
+      - name: wanda_unstruct_desc
+        kind: wanda_unstructured_desc
+      - name: wanda_unstruct_balanced
+        kind: wanda_unstructured_balanced
+        block_size: 8
       - name: down_norm_desc
         kind: down_col_norm_desc
       - name: down_norm_balanced
