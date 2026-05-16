@@ -65,34 +65,36 @@ ffn_perm_bench:
         kind: schur_group_softsort_search
         init: identity
         block_size: 8
-        steps: 64
+        steps: 128
         seed: 525
-        lr: 0.05
+        lr: 0.002
         tau_start: 1.0
-        tau_end: 0.25
+        tau_end: 0.1
+        score_span: 128.0
         window_blocks: 8
         windows_per_step: 2
         window_sampler: bad_group
         bad_group_topk: 128
         bad_group_power: 1.0
         softmin_tau: 0.0
-        sinkhorn_iters: 0
+        sinkhorn_iters: 5
       - name: direct_schur_down_balanced_softsort_s64
         kind: schur_group_softsort_search
         init: down_norm_balanced
         block_size: 8
-        steps: 64
+        steps: 128
         seed: 526
-        lr: 0.05
+        lr: 0.002
         tau_start: 1.0
-        tau_end: 0.25
+        tau_end: 0.1
+        score_span: 128.0
         window_blocks: 8
         windows_per_step: 2
         window_sampler: bad_group
         bad_group_topk: 128
         bad_group_power: 1.0
         softmin_tau: 0.0
-        sinkhorn_iters: 0
+        sinkhorn_iters: 5
     compare:
       invariance_samples: 1
       compressed_samples: 4
