@@ -421,6 +421,18 @@ def _bench_layer_permutations(
                         "wanda_projection_exact_group_frac": _scalar_or_none(
                             projection.get("exact_group_frac")
                         ),
+                        "wanda_projection_edit_frac": _scalar_or_none(
+                            projection.get("edit_frac")
+                        ),
+                        "wanda_projection_abs_dev_p99": _scalar_or_none(
+                            projection.get("abs_dev_p99")
+                        ),
+                        "wanda_projection_underfull_group_frac": _scalar_or_none(
+                            projection.get("underfull_group_frac")
+                        ),
+                        "wanda_projection_overfull_group_frac": _scalar_or_none(
+                            projection.get("overfull_group_frac")
+                        ),
                         "wanda_projection_swap_trials": int(
                             projection.get("swap_trials") or 0
                         ),
@@ -765,6 +777,11 @@ def _build_permutation(
         "wanda_unstructured_schur_beam",
         "wanda_unstruct_schur_beam_search",
         "wanda_unstruct_schur_beam",
+        "wanda_unstructured_projection_beam_search",
+        "wanda_unstructured_projection_beam",
+        "wanda_unstruct_projection_beam_search",
+        "wanda_unstruct_projection_beam",
+        "wanda_unstruct_proj_beam",
     }:
         keep_mask = context.get("down_wanda_keep_mask")
         keep_rate = context.get("down_wanda_keep_rate")
@@ -809,6 +826,16 @@ def _build_permutation(
                 prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
                 prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
                 damp=float(cfg.get("score_damp", 1.0e-4)),
+                torch_module=torch_module,
+            )
+        elif "beam" in kind:
+            perm, stats = _wanda_projection_beam_swap_search(
+                keep_mask,
+                base_perm=base,
+                trials=int(cfg.get("trials", 100000)),
+                seed=int(cfg.get("seed", 0)),
+                beam_size=int(cfg.get("beam_size", 4)),
+                expand_all=bool(cfg.get("expand_all", False)),
                 torch_module=torch_module,
             )
         else:
@@ -978,10 +1005,23 @@ def _wanda_projection_metrics(keep_mask: Any, *, perm: Any, torch_module: Any) -
     projected = keep_mask[:, perm_cpu[:usable]].reshape(int(keep_mask.shape[0]), block_count, 8)
     counts = projected.float().sum(dim=-1)
     abs_dev = (counts - 4.0).abs()
+    row_abs_dev = abs_dev.mean(dim=1)
+    row_exact = (counts == 4).float().mean(dim=1)
     return {
         "abs_dev_mean": float(abs_dev.mean().item()),
+        "abs_dev_p50": float(torch_module.quantile(abs_dev.reshape(-1), 0.50).item()),
+        "abs_dev_p90": float(torch_module.quantile(abs_dev.reshape(-1), 0.90).item()),
         "abs_dev_p95": float(torch_module.quantile(abs_dev.reshape(-1), 0.95).item()),
+        "abs_dev_p99": float(torch_module.quantile(abs_dev.reshape(-1), 0.99).item()),
+        "abs_dev_max": float(abs_dev.max().item()),
+        "edit_frac": float((abs_dev / 8.0).mean().item()),
         "exact_group_frac": float((counts == 4).float().mean().item()),
+        "underfull_group_frac": float((counts < 4).float().mean().item()),
+        "overfull_group_frac": float((counts > 4).float().mean().item()),
+        "row_abs_dev_mean_p50": float(torch_module.quantile(row_abs_dev, 0.50).item()),
+        "row_abs_dev_mean_p95": float(torch_module.quantile(row_abs_dev, 0.95).item()),
+        "row_exact_group_frac_p50": float(torch_module.quantile(row_exact, 0.50).item()),
+        "row_exact_group_frac_p05": float(torch_module.quantile(row_exact, 0.05).item()),
     }
 
 
@@ -1057,6 +1097,7 @@ def _wanda_projection_swap_hillclimb(
         "swap_trials": int(trials),
         "swap_accepted": int(accepted),
         "swap_accept_rate": float(accepted / max(int(trials), 1)),
+        "swap_score_mode": "projection_abs_dev_greedy",
         "swap_score_gain_sum": float(score_gain),
         "swap_initial_abs_dev_mean": float(initial_abs_dev),
         "swap_final_abs_dev_mean": float(final_abs_dev),
@@ -1064,6 +1105,138 @@ def _wanda_projection_swap_hillclimb(
         "swap_final_exact_group_frac": float(final_exact),
     }
     return perm_cpu.to(device=base_perm.device), stats
+
+
+def _wanda_projection_beam_swap_search(
+    keep_mask: Any,
+    *,
+    base_perm: Any,
+    trials: int,
+    seed: int,
+    beam_size: int,
+    expand_all: bool,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    columns = int(keep_mask.shape[1])
+    block_size = 8
+    block_count = columns // block_size
+    usable = block_count * block_size
+    beam_size = max(1, int(beam_size))
+    trials = int(max(trials, 0))
+    if usable <= 0 or trials <= 0:
+        return base_perm, {
+            "swap_trials": trials,
+            "swap_accepted": 0,
+            "swap_accept_rate": 0.0,
+            "swap_score_mode": "projection_abs_dev_beam",
+            "swap_beam_size": beam_size,
+        }
+
+    keep_cpu = keep_mask.detach().to(device="cpu", dtype=torch_module.int16)
+    perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
+    counts0 = keep_cpu[:, perm0[:usable]].reshape(int(keep_cpu.shape[0]), block_count, block_size)
+    counts0 = counts0.sum(dim=-1).contiguous()
+    initial_score = float((counts0.float() - 4.0).abs().sum().item())
+    initial_abs_dev = float((counts0.float() - 4.0).abs().mean().item())
+    initial_exact = float((counts0 == 4).float().mean().item())
+
+    states: list[dict[str, Any]] = [
+        {
+            "score": initial_score,
+            "perm": perm0,
+            "counts": counts0,
+        }
+    ]
+    generator = torch_module.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    pairs = torch_module.randint(0, usable, (trials, 2), generator=generator)
+    accepted = 0
+    evaluated = 0
+    skipped_same_block = 0
+
+    for trial, pair in enumerate(pairs.tolist()):
+        left, right = int(pair[0]), int(pair[1])
+        if left == right:
+            continue
+        left_block = left // block_size
+        right_block = right // block_size
+        if left_block == right_block:
+            skipped_same_block += 1
+            continue
+
+        parent_indices = range(len(states)) if expand_all else [trial % len(states)]
+        new_states: list[dict[str, Any]] = []
+        for parent_index in parent_indices:
+            parent = states[int(parent_index)]
+            perm_cpu = parent["perm"]
+            counts = parent["counts"]
+            left_col = int(perm_cpu[left].item())
+            right_col = int(perm_cpu[right].item())
+            left_keep = keep_cpu[:, left_col]
+            right_keep = keep_cpu[:, right_col]
+            left_counts = counts[:, left_block]
+            right_counts = counts[:, right_block]
+
+            old_score = (
+                (left_counts.float() - 4.0).abs().sum()
+                + (right_counts.float() - 4.0).abs().sum()
+            )
+            new_left_counts = left_counts - left_keep + right_keep
+            new_right_counts = right_counts - right_keep + left_keep
+            new_score = (
+                (new_left_counts.float() - 4.0).abs().sum()
+                + (new_right_counts.float() - 4.0).abs().sum()
+            )
+            delta = float((old_score - new_score).item())
+            evaluated += 1
+            if delta <= 0.0:
+                continue
+
+            child_perm = perm_cpu.clone()
+            child_counts = counts.clone()
+            child_perm[left] = right_col
+            child_perm[right] = left_col
+            child_counts[:, left_block] = new_left_counts
+            child_counts[:, right_block] = new_right_counts
+            new_states.append(
+                {
+                    "score": float(parent["score"] - delta),
+                    "perm": child_perm,
+                    "counts": child_counts,
+                }
+            )
+            accepted += 1
+
+        if not new_states:
+            continue
+        states.extend(new_states)
+        states.sort(key=lambda item: float(item["score"]))
+        if len(states) > beam_size:
+            states = states[:beam_size]
+
+    best = min(states, key=lambda item: float(item["score"]))
+    final_counts = best["counts"]
+    final_abs_dev = float((final_counts.float() - 4.0).abs().mean().item())
+    final_exact = float((final_counts == 4).float().mean().item())
+    final_score = float(best["score"])
+    stats = {
+        "swap_trials": int(trials),
+        "swap_evaluated": int(evaluated),
+        "swap_accepted": int(accepted),
+        "swap_accept_rate": float(accepted / max(evaluated, 1)),
+        "swap_skipped_same_block": int(skipped_same_block),
+        "swap_score_mode": "projection_abs_dev_beam",
+        "swap_beam_size": int(beam_size),
+        "swap_expand_all": bool(expand_all),
+        "swap_initial_score": float(initial_score),
+        "swap_final_score": float(final_score),
+        "swap_score_gain_sum": float(initial_score - final_score),
+        "swap_initial_abs_dev_mean": float(initial_abs_dev),
+        "swap_final_abs_dev_mean": float(final_abs_dev),
+        "swap_initial_exact_group_frac": float(initial_exact),
+        "swap_final_exact_group_frac": float(final_exact),
+    }
+    return best["perm"].to(device=base_perm.device), stats
 
 
 def _wanda_schur_beam_swap_search(
@@ -1529,8 +1702,8 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
         "",
         "## Variant Output Proxy",
         "",
-        "| layer | permutation | Wanda proj dev | Wanda exact | swaps | score mode | score gain | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
-        "|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| layer | permutation | Wanda dev | edit frac | exact | p99 dev | swaps | score mode | score gain | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
+        "|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for variant in sorted(variants, key=lambda item: (int(item["layer_index"]), str(item["permutation"]))):
         inv = dict(variant.get("invariance") or {})
@@ -1541,7 +1714,9 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
             f"{variant['layer_index']} | "
             f"{variant['permutation']} | "
             f"{_fmt(projection.get('abs_dev_mean'))} | "
+            f"{_fmt(projection.get('edit_frac'))} | "
             f"{_fmt(projection.get('exact_group_frac'))} | "
+            f"{_fmt(projection.get('abs_dev_p99'))} | "
             f"{projection.get('swap_accepted', '')} | "
             f"{projection.get('swap_score_mode', '')} | "
             f"{_fmt(projection.get('swap_score_gain_sum'))} | "

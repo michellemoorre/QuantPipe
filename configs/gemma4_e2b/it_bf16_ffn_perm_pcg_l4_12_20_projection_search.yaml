@@ -1,0 +1,87 @@
+run:
+  name: gemma4_e2b_it_bf16_ffn_perm_pcg_l4_12_20_projection_search
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: ffn_perm_bench
+    name: ffn_perm_pcg_l4_12_20_projection
+    use: ffn_layers_projection_pcg
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+ffn_perm_bench:
+  ffn_layers_projection_pcg:
+    layers: [4, 12, 20]
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 32
+      seq_len: 2048
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 21
+      profile_stdout: true
+    backend:
+      name: pcg_hvp
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+    permutations:
+      - name: identity
+        kind: identity
+      - name: wanda_unstruct_balanced
+        kind: wanda_unstructured_balanced
+        block_size: 8
+      - name: wanda_unstruct_swaps20k
+        kind: wanda_unstructured_swap_hillclimb
+        init: balanced
+        block_size: 8
+        trials: 20000
+        seed: 123
+      - name: wanda_unstruct_swaps100k
+        kind: wanda_unstructured_swap_hillclimb
+        init: balanced
+        block_size: 8
+        trials: 100000
+        seed: 124
+      - name: wanda_unstruct_proj_beam100k
+        kind: wanda_unstructured_projection_beam_search
+        init: balanced
+        block_size: 8
+        trials: 100000
+        seed: 125
+        beam_size: 4
+        expand_all: false
+      - name: down_norm_desc
+        kind: down_col_norm_desc
+    compare:
+      invariance_samples: 2
+      compressed_samples: 4
+    execution:
+      groups: [2, 3]
+      cache_device: cpu
+      profile_stdout: true
