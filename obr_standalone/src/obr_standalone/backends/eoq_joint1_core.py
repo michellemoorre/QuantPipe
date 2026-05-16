@@ -1222,6 +1222,14 @@ def _discrete_stationarity_diagnostics(
             eps=eps,
         )
     )
+    stats["active_code_best_gain_norm"] = _normalized_loss(
+        float(stats["active_code_best_gain_sum"]),
+        reference_zero_loss,
+    )
+    stats["active_code_adjacent_gain_norm"] = _normalized_loss(
+        float(stats["active_code_adjacent_gain_sum"]),
+        reference_zero_loss,
+    )
     block_delta, _block_codes = _fixed_mask_block_code_candidates(
         W,
         H,
