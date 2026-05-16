@@ -70,6 +70,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
     from obr_standalone.obr import OBRWrapper
     from pipeline.quantization.gptq import (
         _capture_decoder_inputs,
+        _extract_layer_hidden_state,
         _forward_layer_sample,
         _propagate_layer_samples,
         _resolve_decoder_layers,
@@ -168,6 +169,15 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         config=config,
         selected_modules=selected_modules_for_guard,
     )
+    mode = str(config.get("mode") or "default").lower()
+    embedding_prepass_meta = _run_embedding_prepass_if_requested(
+        model=model,
+        config=config,
+        standalone_config=standalone_config,
+        schedule_meta=schedule_meta,
+        mode=mode,
+    )
+    ffn_gauge_cfg = _resolve_ffn_gauge_config(config, mode=mode)
 
     previous_use_cache = _set_model_use_cache(model, False)
     try:
@@ -184,6 +194,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
 
     module_meta: dict[str, dict[str, Any]] = {}
     layer_results: list[dict[str, Any]] = []
+    ffn_gauge_results: list[dict[str, Any]] = []
     total_params = 0
     total_zeros = 0
     total_collect_s = 0.0
@@ -221,6 +232,26 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             )
             continue
 
+        gauge_meta = None
+        if ffn_gauge_cfg is not None:
+            gauge_meta = _apply_ffn_gauge_pd(
+                layer=layer,
+                layer_index=layer_index,
+                layer_prefix=layer_prefix,
+                samples=layer_samples,
+                decoder_parent=decoder_parent,
+                device=str(device),
+                standalone_config=standalone_config,
+                wrapper_cls=OBRWrapper,
+                resolve_module=resolve_module,
+                forward_layer_sample=_forward_layer_sample,
+                extract_layer_hidden_state=_extract_layer_hidden_state,
+                sync_device=sync_device,
+                cleanup_memory=cleanup_memory,
+                config=ffn_gauge_cfg,
+            )
+            ffn_gauge_results.append(gauge_meta)
+
         reference_layer = copy.deepcopy(layer).to(device) if use_qep else None
         if reference_layer is not None:
             reference_layer.eval()
@@ -231,6 +262,8 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             "layer_index": layer_index,
             "groups": [],
         }
+        if gauge_meta is not None:
+            layer_result["ffn_gauge_pd"] = gauge_meta
         try:
             for group_index, relative_names in selected_groups:
                 group_result = _run_standalone_group(
@@ -318,6 +351,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
     }
     if schedule_meta is not None:
         quantization_meta["weight_schedule"] = schedule_meta
+    if embedding_prepass_meta is not None:
+        quantization_meta["embedding_prepass"] = embedding_prepass_meta
+    if ffn_gauge_results:
+        quantization_meta["ffn_gauge_pd"] = {
+            "enabled": True,
+            "layers": len(ffn_gauge_results),
+        }
     context.replace_runtime_namespace("quantization", quantization_meta)
     context.replace_runtime_namespace(
         "sparsity",
@@ -355,6 +395,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
     }
     if schedule_meta is not None:
         meta["weight_schedule"] = schedule_meta
+    if embedding_prepass_meta is not None:
+        meta["embedding_prepass"] = embedding_prepass_meta
+    if ffn_gauge_results:
+        meta["ffn_gauge_pd"] = {
+            "enabled": True,
+            "layers": ffn_gauge_results,
+        }
     context.write_json(artifacts.step_dir / "meta.json", meta)
 
     sparsity = total_zeros / total_params if total_params else 0.0
@@ -408,6 +455,376 @@ def _validate_runtime_state(context: RunContext) -> None:
         raise RuntimeError(
             "OBR standalone step is self-contained and must not run after a separate sparsify step."
         )
+
+
+def _run_embedding_prepass_if_requested(
+    *,
+    model: Any,
+    config: dict[str, Any],
+    standalone_config: Any,
+    schedule_meta: dict[str, Any] | None,
+    mode: str,
+) -> dict[str, Any] | None:
+    raw = config.get("embedding_prepass")
+    default_enabled = mode in {"schedule_aware_gauge_pd", "gauge_pd"}
+    if raw is None:
+        if not default_enabled:
+            return None
+        raw = {}
+    if raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("step: obr embedding_prepass must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+
+    imatrix_cfg = raw.get("imatrix") or {}
+    if bool(imatrix_cfg.get("enabled", False)):
+        raise ValueError("step: obr embedding_prepass supports only llama-k no-imatrix mode.")
+
+    import torch
+
+    from pipeline.gemma4_modules import EMBED_PATTERNS
+    from pipeline.quantization.llama_k import quantize_weight_llama_k
+
+    include = {
+        str(pattern)
+        for pattern in (raw.get("include_module_patterns") or raw.get("modules") or EMBED_PATTERNS)
+    }
+    exclude = {str(pattern) for pattern in (raw.get("exclude_module_patterns") or [])}
+    selected = []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        if not is_included_module_name(name, include):
+            continue
+        if is_excluded_module_name(name, exclude):
+            continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            weight = weight.data
+        if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+            selected.append((name, module))
+
+    if not selected:
+        if bool(raw.get("require_match", True)):
+            raise ValueError(
+                "step: obr embedding_prepass matched no 2D weight modules for "
+                f"patterns: {sorted(include)}"
+            )
+        return {
+            "enabled": True,
+            "method": "llama_k",
+            "quantized_modules": 0,
+            "modules": [],
+        }
+
+    compression = standalone_config.compression
+    weights_cfg = copy.deepcopy(raw.get("weights") or {})
+    weights_cfg.setdefault("type", "int")
+    weights_cfg.setdefault("n_bit", int(compression.w_bits))
+    weights_cfg.setdefault("symmetric", bool(compression.w_symmetric))
+    weights_cfg.setdefault(
+        "granularity",
+        {
+            "type": "block",
+            "axis": 0,
+            "block_size": int(compression.w_groupsize),
+        },
+    )
+    base_config = {
+        "weights_scheme": {
+            "type": weights_cfg["type"],
+            "n_bit": int(weights_cfg["n_bit"]),
+            "symmetric": bool(weights_cfg["symmetric"]),
+        },
+        "weights_granularity": weights_cfg["granularity"],
+    }
+    schedule_cfg = raw.get("weight_schedule") or config.get("weight_schedule")
+    module_groups = []
+    embedding_schedule_meta = None
+    if isinstance(schedule_cfg, dict):
+        schedule_config = {
+            "weight_schedule": _relax_schedule_matches_for_obr_subset(schedule_cfg),
+            "weights": weights_cfg,
+        }
+        module_groups, embedding_schedule_meta = build_weight_scheduled_module_groups(
+            model=None,
+            config=schedule_config,
+            except_layers=[],
+            base_config=base_config,
+            named_modules=selected,
+        )
+    if not module_groups:
+        module_groups = [
+            {
+                "name": "w" + str(int(weights_cfg["n_bit"])),
+                "modules": [module for _name, module in selected],
+                "config": dict(base_config),
+                "schedule": {
+                    "weights": {
+                        "type": weights_cfg["type"],
+                        "n_bit": int(weights_cfg["n_bit"]),
+                        "symmetric": bool(weights_cfg["symmetric"]),
+                        "granularity": weights_cfg["granularity"],
+                    },
+                    "module_names": [name for name, _module in selected],
+                },
+            }
+        ]
+
+    k_cfg = dict(raw.get("k_quant") or config.get("k_quant") or {})
+    n_steps = int(k_cfg.get("n_steps", 16))
+    scale_quantization = bool(k_cfg.get("scale_quantization", True))
+    superblock_size = int(k_cfg.get("superblock_size", 256) or 256) if scale_quantization else None
+    row_chunk_size = int(k_cfg.get("row_chunk_size", 128))
+    weight_mode = str(k_cfg.get("weight_mode", "llama"))
+
+    name_by_module = {id(module): name for name, module in selected}
+    records = []
+    total_params = 0
+    for group in module_groups:
+        group_config = group["config"]
+        weights_scheme = dict(group_config["weights_scheme"])
+        granularity = group_config["weights_granularity"]
+        n_bit = int(weights_scheme["n_bit"])
+        symmetric = bool(weights_scheme.get("symmetric", False))
+        block_size = _weight_granularity_block_size(granularity, fallback=int(compression.w_groupsize))
+        module_names = list((group.get("schedule") or {}).get("module_names") or [])
+        for index, module in enumerate(group["modules"]):
+            name = module_names[index] if index < len(module_names) else name_by_module.get(id(module), "")
+            weight = getattr(module, "weight", None)
+            if isinstance(weight, torch.nn.Parameter):
+                weight_tensor = weight.data
+            else:
+                weight_tensor = weight
+            if not isinstance(weight_tensor, torch.Tensor) or weight_tensor.ndim != 2:
+                continue
+            quantized = quantize_weight_llama_k(
+                weight_tensor.detach(),
+                n_bit=n_bit,
+                block_size=block_size,
+                symmetric=symmetric,
+                importance=None,
+                n_steps=n_steps,
+                scale_quantization=scale_quantization,
+                superblock_size=superblock_size,
+                row_chunk_size=row_chunk_size,
+                weight_mode=weight_mode,
+            )
+            with torch.no_grad():
+                weight_tensor.copy_(quantized.to(device=weight_tensor.device, dtype=weight_tensor.dtype))
+            total_params += int(weight_tensor.numel())
+            records.append(
+                {
+                    "name": name,
+                    "shape": [int(dim) for dim in weight_tensor.shape],
+                    "n_bit": n_bit,
+                    "symmetric": symmetric,
+                    "block_size": block_size,
+                }
+            )
+
+    meta: dict[str, Any] = {
+        "enabled": True,
+        "method": "llama_k",
+        "imatrix": {"enabled": False},
+        "k_quant": {
+            "weight_mode": weight_mode,
+            "n_steps": n_steps,
+            "scale_quantization": scale_quantization,
+            "superblock_size": superblock_size,
+            "row_chunk_size": row_chunk_size,
+        },
+        "quantized_modules": len(records),
+        "quantized_parameters": total_params,
+        "modules": records,
+    }
+    if embedding_schedule_meta is not None:
+        meta["weight_schedule"] = embedding_schedule_meta
+    elif schedule_meta is not None:
+        meta["source_weight_schedule"] = "obr_schedule_available"
+    return meta
+
+
+def _weight_granularity_block_size(granularity: Any, *, fallback: int) -> int:
+    if isinstance(granularity, dict):
+        return int(granularity.get("block_size", granularity.get("group_size", fallback)))
+    return int(fallback)
+
+
+def _resolve_ffn_gauge_config(config: dict[str, Any], *, mode: str) -> dict[str, Any] | None:
+    raw = config.get("ffn_gauge_pd", config.get("ffn_gauge"))
+    default_enabled = mode in {"schedule_aware_gauge_pd", "gauge_pd"}
+    if raw is None:
+        if not default_enabled:
+            return None
+        raw = {}
+    if raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("step: obr ffn_gauge_pd must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+    resolved = dict(raw)
+    permutation = dict(resolved.get("permutation") or {})
+    permutation.setdefault("name", "direct_schur_greedy")
+    permutation.setdefault("kind", "schur_group_beam_search")
+    permutation.setdefault("init", "identity")
+    permutation.setdefault("block_size", 8)
+    permutation.setdefault("trials", 5000)
+    permutation.setdefault("seed", 225)
+    permutation.setdefault("beam_size", 1)
+    permutation.setdefault("score_mode", "schur_block_gram")
+    d_transform = dict(
+        resolved.get("d_transform")
+        or {
+            "kind": "learned_quant_proxy",
+            "down_proxy": "block64",
+            "block_size": 64,
+            "steps": 45,
+            "lr": 0.015,
+            "clip": 1.5,
+            "group_size": 64,
+            "up_weight": 0.1,
+            "reg": 0.05,
+            "init": {
+                "kind": "column_norm",
+                "beta": 0.75,
+                "clip": 1.5,
+                "normalize": "g64",
+                "group_size": 64,
+            },
+        }
+    )
+    permutation.setdefault("d_transform", d_transform)
+    resolved["permutation"] = permutation
+    resolved["compare_samples"] = int(resolved.get("compare_samples", 1))
+    return resolved
+
+
+def _apply_ffn_gauge_pd(
+    *,
+    layer: Any,
+    layer_index: int,
+    layer_prefix: str,
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    standalone_config: Any,
+    wrapper_cls: Any,
+    resolve_module: Any,
+    forward_layer_sample: Any,
+    extract_layer_hidden_state: Any,
+    sync_device: Any,
+    cleanup_memory: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    import torch
+
+    from pipeline.steps.ffn_perm_bench import (
+        _apply_ffn_hidden_scale,
+        _apply_ffn_permutation,
+        _build_d_transform_scale,
+        _build_permutation,
+        _build_permutation_context,
+        _compare_layers,
+    )
+
+    permutation_cfg = dict(config["permutation"])
+    permutation_cfg["name"] = str(permutation_cfg.get("name") or f"ffn_gauge_pd_l{layer_index}")
+    compare_samples = int(config.get("compare_samples", 0))
+    reference_layer = None
+    if compare_samples > 0:
+        reference_layer = copy.deepcopy(layer).to(device)
+        reference_layer.eval()
+        for param in reference_layer.parameters():
+            param.requires_grad_(False)
+
+    started = time.perf_counter()
+    try:
+        permutation_context = _build_permutation_context(
+            layer=layer,
+            layer_index=layer_index,
+            samples=samples,
+            decoder_parent=decoder_parent,
+            device=device,
+            permutations=[permutation_cfg],
+            standalone_config=standalone_config,
+            wrapper_cls=wrapper_cls,
+            resolve_module=resolve_module,
+            forward_layer_sample=forward_layer_sample,
+            sync_device=sync_device,
+            torch_module=torch,
+        )
+        perm = _build_permutation(
+            layer,
+            permutation_cfg,
+            resolve_module=resolve_module,
+            torch_module=torch,
+            context=permutation_context,
+        )
+        _apply_ffn_permutation(
+            layer,
+            perm,
+            resolve_module=resolve_module,
+            torch_module=torch,
+        )
+        d_scale, d_stats = _build_d_transform_scale(
+            permutation_cfg,
+            perm=perm,
+            context=permutation_context,
+            torch_module=torch,
+        )
+        if d_scale is not None:
+            _apply_ffn_hidden_scale(
+                layer,
+                d_scale,
+                resolve_module=resolve_module,
+                torch_module=torch,
+            )
+        sync_device(torch.device(device))
+        invariance = None
+        if reference_layer is not None:
+            invariance = _compare_layers(
+                reference_layer,
+                layer,
+                samples,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+                max_samples=compare_samples,
+                batch_label=f"obr ffn gauge invariance L{layer_index}",
+                forward_layer_sample=forward_layer_sample,
+                extract_layer_hidden_state=extract_layer_hidden_state,
+                sync_device=sync_device,
+                torch_module=torch,
+            )
+        stats = dict(permutation_context.get("swap_stats_by_name", {}).get(permutation_cfg["name"], {}))
+        return {
+            "enabled": True,
+            "layer_index": int(layer_index),
+            "layer_prefix": layer_prefix,
+            "permutation": {
+                "name": permutation_cfg["name"],
+                "kind": str(permutation_cfg.get("kind")),
+                "trials": int(permutation_cfg.get("trials", 0)),
+                "beam_size": int(permutation_cfg.get("beam_size", 0)),
+                "score_mode": str(permutation_cfg.get("score_mode", "")),
+                "perm_first16": [int(x) for x in perm.detach().cpu()[:16].tolist()],
+            },
+            "permutation_stats": stats,
+            "d_transform": d_stats,
+            "invariance": invariance,
+            "seconds": time.perf_counter() - started,
+        }
+    finally:
+        del reference_layer
+        cleanup_memory()
 
 
 def _resolve_data_config(config: dict[str, Any]) -> dict[str, Any]:

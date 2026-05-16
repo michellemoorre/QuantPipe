@@ -57,6 +57,7 @@ OBR_BACKEND_NAME="${OBR_BACKEND_NAME:-}"
 OBR_W_SYMMETRIC="${OBR_W_SYMMETRIC:-}"
 OBR_QEP_ALPHA="${OBR_QEP_ALPHA:-}"
 OBR_NO_WEIGHT_SCHEDULE="${OBR_NO_WEIGHT_SCHEDULE:-}"
+OBR_ONLY="${OBR_ONLY:-}"
 WEIGHT_SCHEDULE_JSON="${WEIGHT_SCHEDULE_JSON:-}"
 WEIGHT_SCHEDULE_TAG="${WEIGHT_SCHEDULE_TAG:-}"
 FORCE_WEIGHT_SCHEDULE_SYMMETRIC="${FORCE_WEIGHT_SCHEDULE_SYMMETRIC:-}"
@@ -106,6 +107,9 @@ fi
 if [ -n "${OBR_NO_WEIGHT_SCHEDULE}" ]; then
   GENERATOR_ARGS+=(--obr-no-weight-schedule)
 fi
+if [ -n "${OBR_ONLY}" ]; then
+  GENERATOR_ARGS+=(--obr-only)
+fi
 
 mapfile -t CONFIGS < <(
   "${PYTHON}" scripts/build_explicit_calibration_eval_configs.py \
@@ -141,9 +145,9 @@ done
   --runs-root "${TORSIONQUANT_RUNS_ROOT}" \
   --view-report "${VIEW_DIR}/calibration_view_report.json" \
   --output-dir "${SUMMARY_DIR}" \
-  --title "Gemma4 Ultimate Full-Projection OBR ${PRUNE_SCORE} + GPTQ ${HESSIAN_AGGREGATION} ${EVAL_PROFILE} Proxy" \
+  --title "${SUMMARY_TITLE:-Gemma4 Ultimate Full-Projection OBR ${PRUNE_SCORE} + GPTQ ${HESSIAN_AGGREGATION} ${EVAL_PROFILE} Proxy}" \
   --calibration-note "Explicit calibration view variant(s) from ${VIEW_DIR}; default target is current best/newest full ultimate mix U_random256_5120." \
-  --hessian-note "Post-OBR GPTQ Hessian aggregation is ${HESSIAN_AGGREGATION}; OBR pruning score is ${PRUNE_SCORE}." \
+  --hessian-note "${HESSIAN_NOTE:-Post-OBR GPTQ Hessian aggregation is ${HESSIAN_AGGREGATION}; OBR pruning score is ${PRUNE_SCORE}.}" \
   --quant-note "${QUANT_NOTE}" \
   --eval-note "distribution_proxy profile ${EVAL_PROFILE}." \
   --markdown-name "obr_full_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}.md" \

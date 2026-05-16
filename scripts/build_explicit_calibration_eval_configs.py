@@ -80,6 +80,11 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--obr-only",
+        action="store_true",
+        help="Generate an OBR-only recipe with no post-OBR quantize step.",
+    )
+    parser.add_argument(
         "--obr-target-profile",
         choices=[
             "base",
@@ -164,6 +169,7 @@ def main() -> None:
                 obr_qep_alpha=args.obr_qep_alpha,
                 obr_apply_weight_schedule=bool(args.obr_apply_weight_schedule),
                 obr_no_weight_schedule=bool(args.obr_no_weight_schedule),
+                obr_only=bool(args.obr_only),
                 schedule_override=schedule_override,
                 schedule_tag=schedule_tag,
             )
@@ -321,10 +327,16 @@ def _build_obr_config(
     obr_qep_alpha: float | None,
     obr_apply_weight_schedule: bool,
     obr_no_weight_schedule: bool,
+    obr_only: bool,
     schedule_override: dict[str, Any] | None,
     schedule_tag: str | None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base)
+    if obr_only:
+        cfg["pipeline"] = [
+            step for step in (cfg.get("pipeline") or []) if step.get("step") != "quantize"
+        ]
+        cfg.pop("quantize", None)
     slug = str(variant["slug"])
     eval_key = f"dist_proxy_{eval_profile}"
     schedule_part = f"_{schedule_tag}" if schedule_tag else ""
@@ -337,17 +349,20 @@ def _build_obr_config(
     obr_step = _find_pipeline_step(cfg, "obr")
     obr_step["name"] = obr_key
     obr_step["use"] = obr_key
-    quant_step = _find_pipeline_step(cfg, "quantize")
-    quant_step["name"] = quant_key
-    quant_step["use"] = quant_key
+    quant_step = _find_pipeline_step_optional(cfg, "quantize")
+    if quant_step is not None:
+        quant_step["name"] = quant_key
+        quant_step["use"] = quant_key
     eval_step = _find_pipeline_step(cfg, "eval")
     eval_step["use"] = eval_key
 
     old_obr_key = next(iter(cfg["obr"]))
     obr_cfg = cfg["obr"][old_obr_key]
     obr_cfg["data"] = copy.deepcopy(data_cfg)
-    old_quant_key = next(iter(cfg["quantize"]))
-    quant_cfg = cfg["quantize"][old_quant_key]
+    quant_cfg = None
+    if isinstance(cfg.get("quantize"), dict) and cfg["quantize"]:
+        old_quant_key = next(iter(cfg["quantize"]))
+        quant_cfg = cfg["quantize"][old_quant_key]
     compression_cfg = dict(obr_cfg.get("compression") or {})
     compression_cfg["prune_score"] = prune_score
     if obr_sparsity_ratio is not None:
@@ -367,20 +382,21 @@ def _build_obr_config(
         obr_cfg["backend"] = backend_cfg
     cfg["obr"] = {obr_key: obr_cfg}
 
-    gptq_cfg = dict(quant_cfg.get("gptq") or {})
-    gptq_cfg["hessian_aggregation"] = hessian_aggregation
-    quant_cfg["gptq"] = gptq_cfg
-    if schedule_override is not None:
-        quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
-        _apply_schedule_default_to_weights(quant_cfg, schedule_override)
-    quant_cfg["data"] = copy.deepcopy(data_cfg)
+    if quant_cfg is not None:
+        gptq_cfg = dict(quant_cfg.get("gptq") or {})
+        gptq_cfg["hessian_aggregation"] = hessian_aggregation
+        quant_cfg["gptq"] = gptq_cfg
+        if schedule_override is not None:
+            quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
+            _apply_schedule_default_to_weights(quant_cfg, schedule_override)
+        quant_cfg["data"] = copy.deepcopy(data_cfg)
     if obr_target_profile != "base":
         _apply_obr_target_profile(
             profile=obr_target_profile,
             obr_cfg=obr_cfg,
             quant_cfg=quant_cfg,
         )
-    schedule_for_obr = schedule_override or quant_cfg.get("weight_schedule")
+    schedule_for_obr = schedule_override or (quant_cfg.get("weight_schedule") if quant_cfg is not None else None)
     if (
         not obr_no_weight_schedule
         and isinstance(schedule_for_obr, dict)
@@ -392,7 +408,8 @@ def _build_obr_config(
             "--obr-apply-weight-schedule requires either --weight-schedule-json "
             "or a weight_schedule in the base quantize config"
         )
-    cfg["quantize"] = {quant_key: quant_cfg}
+    if quant_cfg is not None:
+        cfg["quantize"] = {quant_key: quant_cfg}
 
     old_eval_key = next(iter(cfg["eval"]))
     eval_cfg = cfg["eval"][old_eval_key]
@@ -419,7 +436,11 @@ def _build_obr_config(
         metadata["obr_applies_weight_schedule"] = True
     if obr_no_weight_schedule:
         metadata["obr_weight_schedule_disabled"] = True
-    metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
+    if obr_only:
+        metadata["obr_only"] = True
+        metadata["obr_hessian_aggregation"] = hessian_aggregation
+    else:
+        metadata["post_obr_gptq_hessian_aggregation"] = hessian_aggregation
     if schedule_tag:
         metadata["weight_schedule_tag"] = schedule_tag
     cfg["metadata"] = metadata
@@ -456,7 +477,7 @@ def _apply_obr_target_profile(
     *,
     profile: str,
     obr_cfg: dict[str, Any],
-    quant_cfg: dict[str, Any],
+    quant_cfg: dict[str, Any] | None,
 ) -> None:
     obr_projection_patterns = list(projection_patterns_for_obr_profile(profile))
 
@@ -468,24 +489,25 @@ def _apply_obr_target_profile(
     obr_execution["groups"] = [0, 1, 2, 3]
     obr_cfg["execution"] = obr_execution
 
-    quant_cfg["exclude_module_patterns"] = [
-        *obr_projection_patterns,
-        *PLE_PROTECTED_PATTERNS,
-    ]
-    quant_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
-    quant_cfg["require_protected_module_match"] = True
+    if quant_cfg is not None:
+        quant_cfg["exclude_module_patterns"] = [
+            *obr_projection_patterns,
+            *PLE_PROTECTED_PATTERNS,
+        ]
+        quant_cfg["protected_module_patterns"] = list(PLE_PROTECTED_PATTERNS)
+        quant_cfg["require_protected_module_match"] = True
 
-    schedule_cfg = quant_cfg.get("weight_schedule")
-    if isinstance(schedule_cfg, dict):
-        schedule_cfg = copy.deepcopy(schedule_cfg)
-        schedule_cfg["variant"] = f"{schedule_cfg.get('variant', 'schedule')}_{profile}"
-        for group in schedule_cfg.get("groups") or []:
-            if isinstance(group, dict):
-                match = dict(group.get("match") or {})
-                match["allow_empty"] = True
-                match["allow_missing"] = True
-                group["match"] = match
-        quant_cfg["weight_schedule"] = schedule_cfg
+        schedule_cfg = quant_cfg.get("weight_schedule")
+        if isinstance(schedule_cfg, dict):
+            schedule_cfg = copy.deepcopy(schedule_cfg)
+            schedule_cfg["variant"] = f"{schedule_cfg.get('variant', 'schedule')}_{profile}"
+            for group in schedule_cfg.get("groups") or []:
+                if isinstance(group, dict):
+                    match = dict(group.get("match") or {})
+                    match["allow_empty"] = True
+                    match["allow_missing"] = True
+                    group["match"] = match
+            quant_cfg["weight_schedule"] = schedule_cfg
 
 
 def _load_weight_schedule_json(
@@ -589,6 +611,13 @@ def _find_pipeline_step(config: dict[str, Any], step_name: str) -> dict[str, Any
     raise ValueError(f"Base config has no pipeline step {step_name!r}")
 
 
+def _find_pipeline_step_optional(config: dict[str, Any], step_name: str) -> dict[str, Any] | None:
+    for step_cfg in config.get("pipeline") or []:
+        if step_cfg.get("step") == step_name:
+            return step_cfg
+    return None
+
+
 def _manifest_entry(
     cfg: dict[str, Any],
     *,
@@ -605,7 +634,8 @@ def _manifest_entry(
         "run_name": cfg["run"]["name"],
         "mode": mode,
         "hessian_aggregation": metadata.get("gptq_hessian_aggregation")
-        or metadata.get("post_obr_gptq_hessian_aggregation"),
+        or metadata.get("post_obr_gptq_hessian_aggregation")
+        or metadata.get("obr_hessian_aggregation"),
         "prune_score": metadata.get("obr_prune_score"),
         "obr_sparsity_ratio": metadata.get("obr_sparsity_ratio"),
         "obr_prune_n": metadata.get("obr_prune_n"),
