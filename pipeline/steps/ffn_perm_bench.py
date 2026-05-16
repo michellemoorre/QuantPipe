@@ -1,0 +1,955 @@
+from __future__ import annotations
+
+import copy
+import csv
+import json
+import math
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pipeline.logging as log
+from pipeline.context import RunContext, StepArtifacts
+from pipeline.datasets import load_token_batches
+from pipeline.steps.obr import (
+    _build_standalone_config,
+    _install_obr_standalone_path,
+    _resolve_data_config,
+    _resolve_execution_options,
+    _resolve_layer_limit,
+    _validate_runtime_state,
+)
+
+
+FFN_GROUPS = {
+    2: ["mlp.up_proj", "mlp.gate_proj"],
+    3: ["mlp.down_proj"],
+}
+FFN_MODULES = ["mlp.up_proj", "mlp.gate_proj", "mlp.down_proj"]
+
+
+def ffn_perm_bench_step(
+    context: RunContext,
+    config: dict[str, Any],
+    artifacts: StepArtifacts,
+) -> None:
+    model = context.state.get("model")
+    tokenizer = context.state.get("tokenizer")
+    device = context.state.get("device")
+    if model is None or tokenizer is None or device is None:
+        raise RuntimeError("FFN permutation bench requires model, tokenizer, and device.")
+
+    _validate_ffn_perm_config(config)
+    _validate_runtime_state(context)
+    _install_obr_standalone_path()
+
+    import torch
+
+    from obr_standalone.backends import load_backend_runner
+    from obr_standalone.config import (
+        BackendConfig,
+        CalibrationConfig,
+        CompressionConfig,
+        EvaluationConfig,
+        ModelConfig,
+        RotationConfig,
+        RuntimeConfig,
+        StandaloneConfig,
+    )
+    from obr_standalone.layer_runner import (
+        LayerRunnerOptions,
+        cleanup_memory,
+        configure_weight_quantizer,
+        module_weight_spec,
+        obr_kwargs,
+        resolve_module,
+        sync_device,
+    )
+    from obr_standalone.obr import OBRWrapper
+    from pipeline.quantization.gptq import (
+        _capture_decoder_inputs,
+        _extract_layer_hidden_state,
+        _forward_layer_sample,
+        _propagate_layer_samples,
+        _resolve_decoder_layers,
+        _resolve_decoder_parent,
+        _restore_model_use_cache,
+        _set_model_use_cache,
+    )
+
+    data_cfg = _resolve_data_config(config)
+    standalone_config = _build_standalone_config(
+        config,
+        model_config_cls=ModelConfig,
+        rotation_config_cls=RotationConfig,
+        calibration_config_cls=CalibrationConfig,
+        compression_config_cls=CompressionConfig,
+        backend_config_cls=BackendConfig,
+        evaluation_config_cls=EvaluationConfig,
+        runtime_config_cls=RuntimeConfig,
+        standalone_config_cls=StandaloneConfig,
+        model_id=str(context.state.get("model_id") or "pipeline_model"),
+        seed=context.seed,
+        data_cfg=data_cfg,
+    )
+    execution = _resolve_execution_options(config, layer_runner_options_cls=LayerRunnerOptions)
+    selected_groups = sorted(int(group) for group in execution["selected_groups"] if int(group) in FFN_GROUPS)
+    if not selected_groups:
+        selected_groups = [2, 3]
+    selected_modules = execution["selected_modules"]
+    if selected_modules is not None:
+        unknown = sorted(set(selected_modules) - set(FFN_MODULES))
+        if unknown:
+            raise ValueError(f"ffn_perm_bench supports only FFN modules, got: {unknown}")
+
+    calibration_batches, snapshot = load_token_batches(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        seed=context.seed,
+        processor=context.state.get("processor"),
+    )
+    if not calibration_batches:
+        raise ValueError("FFN permutation bench could not build calibration batches.")
+    context.write_json(artifacts.step_dir / "data_snapshot.json", snapshot)
+
+    standalone_config = replace(
+        standalone_config,
+        calibration=replace(
+            standalone_config.calibration,
+            nsamples=len(calibration_batches),
+            seqlen=int(data_cfg.get("seq_len") or data_cfg.get("max_length") or 0),
+        ),
+    )
+    if str(standalone_config.backend.name) not in {"pcg_hvp", "pcg_hvp_strict", "pcg_hvp_quantopt"}:
+        raise ValueError(
+            "ffn_perm_bench is intended for the PCG backend family; "
+            f"got backend.name={standalone_config.backend.name!r}."
+        )
+
+    layers_prefix, layers = _resolve_decoder_layers(model)
+    if not layers:
+        raise ValueError("FFN permutation bench could not find decoder layers.")
+    layer_limit = _resolve_layer_limit(
+        len(layers),
+        getattr(standalone_config.compression, "max_obr_layers", None),
+    )
+    layer_indices = _resolve_layer_indices(config.get("layers"), layer_limit)
+    if not layer_indices:
+        raise ValueError("FFN permutation bench selected no layers.")
+    last_layer = max(layer_indices)
+    decoder_parent = _resolve_decoder_parent(model, layers_prefix)
+    backend_runner = load_backend_runner(standalone_config.backend.name)
+    permutations = _resolve_permutations(config.get("permutations"))
+    compare_cfg = _resolve_compare_config(config.get("compare"))
+
+    previous_use_cache = _set_model_use_cache(model, False)
+    try:
+        layer_samples = _capture_decoder_inputs(
+            model=model,
+            decoder_parent=decoder_parent,
+            first_layer=layers[0],
+            calibration_batches=calibration_batches,
+            device=str(device),
+            cache_device=str(execution["cache_device"]),
+        )
+    finally:
+        _restore_model_use_cache(model, previous_use_cache)
+
+    rows: list[dict[str, Any]] = []
+    variants: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    total_collect_s = 0.0
+    total_solve_s = 0.0
+
+    log.info(
+        "method: ffn_perm_bench/"
+        f"{standalone_config.backend.name}  |  "
+        f"W{standalone_config.compression.w_bits} "
+        f"g{standalone_config.compression.w_groupsize}  |  "
+        f"{standalone_config.compression.prune_n}:{standalone_config.compression.prune_m}"
+    )
+
+    for layer_index, layer in enumerate(
+        log.progress(layers[: last_layer + 1], "ffn perm bench layers", total=last_layer + 1)
+    ):
+        if layer_index in layer_indices:
+            result = _bench_layer_permutations(
+                layer=layer,
+                layer_prefix=f"{layers_prefix}.{layer_index}",
+                layer_index=layer_index,
+                samples=layer_samples,
+                decoder_parent=decoder_parent,
+                device=str(device),
+                standalone_config=standalone_config,
+                backend_runner=backend_runner,
+                permutations=permutations,
+                selected_groups=selected_groups,
+                selected_modules=selected_modules,
+                compare_cfg=compare_cfg,
+                wrapper_cls=OBRWrapper,
+                resolve_module=resolve_module,
+                configure_weight_quantizer=configure_weight_quantizer,
+                module_weight_spec=module_weight_spec,
+                obr_kwargs=obr_kwargs,
+                forward_layer_sample=_forward_layer_sample,
+                extract_layer_hidden_state=_extract_layer_hidden_state,
+                sync_device=sync_device,
+                cleanup_memory=cleanup_memory,
+                profile_stdout=bool(execution["profile_stdout"]),
+                torch_module=torch,
+            )
+            rows.extend(result["rows"])
+            variants.extend(result["variants"])
+            total_collect_s += float(result["collect_s"])
+            total_solve_s += float(result["solve_s"])
+        if layer_index < last_layer:
+            layer_samples = _propagate_layer_samples(
+                layer=layer,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                samples=layer_samples,
+                device=str(device),
+                cache_device=str(execution["cache_device"]),
+                progress_label=f"ffn perm bench propagate L{layer_index}",
+            )
+        cleanup_memory()
+
+    if not rows:
+        raise RuntimeError("FFN permutation bench did not process any modules.")
+
+    _write_jsonl(artifacts.step_dir / "ffn_perm_results.jsonl", rows)
+    _write_csv(artifacts.step_dir / "ffn_perm_results.csv", rows)
+    context.write_json(artifacts.step_dir / "ffn_perm_variants.json", variants)
+    context.write_text(artifacts.step_dir / "ffn_perm_summary.md", _summary_markdown(rows, variants))
+
+    artifacts.metrics["layers"] = float(len(layer_indices))
+    artifacts.metrics["variants"] = float(len(variants))
+    artifacts.metrics["modules"] = float(len(rows))
+    artifacts.metrics["collect_s"] = total_collect_s
+    artifacts.metrics["solve_s"] = total_solve_s
+    artifacts.metrics["total_s"] = time.perf_counter() - started
+
+
+def _bench_layer_permutations(
+    *,
+    layer: Any,
+    layer_prefix: str,
+    layer_index: int,
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    standalone_config: Any,
+    backend_runner: Any,
+    permutations: list[dict[str, Any]],
+    selected_groups: list[int],
+    selected_modules: set[str] | None,
+    compare_cfg: dict[str, Any],
+    wrapper_cls: Any,
+    resolve_module: Any,
+    configure_weight_quantizer: Any,
+    module_weight_spec: Any,
+    obr_kwargs: Any,
+    forward_layer_sample: Any,
+    extract_layer_hidden_state: Any,
+    sync_device: Any,
+    cleanup_memory: Any,
+    profile_stdout: bool,
+    torch_module: Any,
+) -> dict[str, Any]:
+    original_state = _capture_ffn_state(
+        layer=layer,
+        resolve_module=resolve_module,
+        torch_module=torch_module,
+    )
+    reference_layer = copy.deepcopy(layer).to(device)
+    reference_layer.eval()
+    _freeze(reference_layer)
+
+    rows: list[dict[str, Any]] = []
+    variant_results: list[dict[str, Any]] = []
+    total_collect_s = 0.0
+    total_solve_s = 0.0
+
+    try:
+        for perm_cfg in permutations:
+            _restore_ffn_state(
+                layer,
+                original_state,
+                resolve_module=resolve_module,
+                torch_module=torch_module,
+            )
+            perm = _build_permutation(
+                layer,
+                perm_cfg,
+                resolve_module=resolve_module,
+                torch_module=torch_module,
+            )
+            _apply_ffn_permutation(
+                layer,
+                perm,
+                resolve_module=resolve_module,
+                torch_module=torch_module,
+            )
+            sync_device(torch_module.device(device))
+
+            invariance = _compare_layers(
+                reference_layer,
+                layer,
+                samples,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+                max_samples=int(compare_cfg["invariance_samples"]),
+                batch_label=f"L{layer_index}:{perm_cfg['name']}:invariance",
+                forward_layer_sample=forward_layer_sample,
+                extract_layer_hidden_state=extract_layer_hidden_state,
+                sync_device=sync_device,
+                torch_module=torch_module,
+            )
+            dense_layer = copy.deepcopy(layer).to(device)
+            dense_layer.eval()
+            _freeze(dense_layer)
+
+            variant_collect_s = 0.0
+            variant_solve_s = 0.0
+            variant_rows: list[dict[str, Any]] = []
+            for group_index in selected_groups:
+                relative_names = _filter_group_names(
+                    FFN_GROUPS[group_index],
+                    selected_modules=selected_modules,
+                )
+                if not relative_names:
+                    continue
+                group_result = _run_permuted_group(
+                    layer=layer,
+                    reference_layer=dense_layer,
+                    layer_prefix=layer_prefix,
+                    layer_index=layer_index,
+                    relative_names=relative_names,
+                    group_index=group_index,
+                    samples=samples,
+                    decoder_parent=decoder_parent,
+                    device=device,
+                    standalone_config=standalone_config,
+                    backend_runner=backend_runner,
+                    wrapper_cls=wrapper_cls,
+                    resolve_module=resolve_module,
+                    configure_weight_quantizer=configure_weight_quantizer,
+                    module_weight_spec=module_weight_spec,
+                    obr_kwargs=obr_kwargs,
+                    forward_layer_sample=forward_layer_sample,
+                    sync_device=sync_device,
+                    cleanup_memory=cleanup_memory,
+                    profile_stdout=profile_stdout,
+                    torch_module=torch_module,
+                    permutation_name=str(perm_cfg["name"]),
+                )
+                variant_collect_s += float(group_result["collect_s"])
+                variant_solve_s += float(group_result["solve_s"])
+                variant_rows.extend(group_result["rows"])
+
+            compressed_vs_dense = _compare_layers(
+                dense_layer,
+                layer,
+                samples,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+                max_samples=int(compare_cfg["compressed_samples"]),
+                batch_label=f"L{layer_index}:{perm_cfg['name']}:compressed",
+                forward_layer_sample=forward_layer_sample,
+                extract_layer_hidden_state=extract_layer_hidden_state,
+                sync_device=sync_device,
+                torch_module=torch_module,
+            )
+            for row in variant_rows:
+                row.update(
+                    {
+                        "invariance_max_abs": _scalar_or_none(invariance["max_abs"]),
+                        "invariance_rel_mse": _scalar_or_none(invariance["relative_mse"]),
+                        "compressed_output_kl_mean": _scalar_or_none(
+                            compressed_vs_dense["kl_mean"]
+                        ),
+                        "compressed_output_kl_p95": _scalar_or_none(
+                            compressed_vs_dense["kl_p95"]
+                        ),
+                        "compressed_output_top1_agree": _scalar_or_none(
+                            compressed_vs_dense["top1_agree"]
+                        ),
+                        "compressed_output_rel_mse": _scalar_or_none(
+                            compressed_vs_dense["relative_mse"]
+                        ),
+                        "compressed_output_max_abs": _scalar_or_none(
+                            compressed_vs_dense["max_abs"]
+                        ),
+                    }
+                )
+            rows.extend(variant_rows)
+            variant_results.append(
+                {
+                    "layer_index": int(layer_index),
+                    "permutation": str(perm_cfg["name"]),
+                    "kind": str(perm_cfg["kind"]),
+                    "groups": list(selected_groups),
+                    "perm_checksum": int(perm.detach().long().sum().item()),
+                    "perm_first16": [int(x) for x in perm.detach().cpu()[:16].tolist()],
+                    "invariance": invariance,
+                    "compressed_vs_dense": compressed_vs_dense,
+                    "collect_s": variant_collect_s,
+                    "solve_s": variant_solve_s,
+                    "module_rows": variant_rows,
+                }
+            )
+            total_collect_s += variant_collect_s
+            total_solve_s += variant_solve_s
+            cleanup_memory()
+            del dense_layer
+    finally:
+        _restore_ffn_state(
+            layer,
+            original_state,
+            resolve_module=resolve_module,
+            torch_module=torch_module,
+        )
+        del reference_layer
+
+    return {
+        "rows": rows,
+        "variants": variant_results,
+        "collect_s": total_collect_s,
+        "solve_s": total_solve_s,
+    }
+
+
+def _run_permuted_group(
+    *,
+    layer: Any,
+    reference_layer: Any,
+    layer_prefix: str,
+    layer_index: int,
+    relative_names: list[str],
+    group_index: int,
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    standalone_config: Any,
+    backend_runner: Any,
+    wrapper_cls: Any,
+    resolve_module: Any,
+    configure_weight_quantizer: Any,
+    module_weight_spec: Any,
+    obr_kwargs: Any,
+    forward_layer_sample: Any,
+    sync_device: Any,
+    cleanup_memory: Any,
+    profile_stdout: bool,
+    torch_module: Any,
+    permutation_name: str,
+) -> dict[str, Any]:
+    wrappers: dict[str, Any] = {}
+    target_inputs: dict[str, Any] = {}
+    handles = []
+    reference_handles = []
+    use_qep = float(standalone_config.compression.qep_alpha) != 0.0
+
+    def _capture_target(_module: Any, inputs: tuple[Any, ...], _output: Any, *, name: str) -> None:
+        if inputs:
+            target_inputs[name] = inputs[0].detach()
+
+    def _add_batch(_module: Any, inputs: tuple[Any, ...], output: Any, *, name: str) -> None:
+        if not inputs:
+            return
+        wrappers[name].add_batch(
+            inputs[0].detach(),
+            output.detach() if hasattr(output, "detach") else output,
+            target_inp=target_inputs.get(name) if use_qep else None,
+        )
+
+    for relative_name in relative_names:
+        module = resolve_module(layer, relative_name)
+        wrapper = wrapper_cls(module)
+        full_name = f"{layer_prefix}.{relative_name}"
+        wrapper.quantizer = configure_weight_quantizer(standalone_config, full_name)
+        wrapper.name = full_name
+        wrapper.weight_spec = module_weight_spec(standalone_config, full_name)
+        wrappers[relative_name] = wrapper
+        handles.append(
+            module.register_forward_hook(
+                lambda module, inputs, output, name=relative_name: _add_batch(
+                    module,
+                    inputs,
+                    output,
+                    name=name,
+                )
+            )
+        )
+        if use_qep:
+            reference_module = resolve_module(reference_layer, relative_name)
+            reference_handles.append(
+                reference_module.register_forward_hook(
+                    lambda module, inputs, output, name=relative_name: _capture_target(
+                        module,
+                        inputs,
+                        output,
+                        name=name,
+                    )
+                )
+            )
+
+    collect_start = time.perf_counter()
+    try:
+        with torch_module.no_grad():
+            for sample in log.progress(
+                samples,
+                f"ffn perm collect {permutation_name} L{layer_index} G{group_index}",
+                total=len(samples),
+            ):
+                target_inputs.clear()
+                if use_qep:
+                    forward_layer_sample(
+                        reference_layer,
+                        sample,
+                        decoder_parent=decoder_parent,
+                        layer_index=layer_index,
+                        device=device,
+                    )
+                forward_layer_sample(
+                    layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+        sync_device(torch_module.device(device))
+    finally:
+        for handle in handles:
+            handle.remove()
+        for handle in reference_handles:
+            handle.remove()
+    collect_s = time.perf_counter() - collect_start
+
+    rows: list[dict[str, Any]] = []
+    solve_start = time.perf_counter()
+    kwargs = obr_kwargs(standalone_config)
+    for relative_name, wrapper in wrappers.items():
+        module = resolve_module(layer, relative_name)
+        ref_module = resolve_module(reference_layer, relative_name)
+        full_name = f"{layer_prefix}.{relative_name}"
+        H = wrapper.H
+        reference_weight = ref_module.weight.detach().float()
+        module_start = time.perf_counter()
+        backend_runner(wrapper, standalone_config.backend, **kwargs)
+        sync_device(torch_module.device(device))
+        method_s = time.perf_counter() - module_start
+        compressed_weight = module.weight.detach().float()
+        zero_loss = _h_loss(reference_weight, torch_module.zeros_like(reference_weight), H)
+        loss = _h_loss(reference_weight, compressed_weight, H)
+        sparsity = float((module.weight.detach() == 0).float().mean().item())
+        rows.append(
+            {
+                "layer_index": int(layer_index),
+                "group_index": int(group_index),
+                "module": full_name,
+                "relative_name": relative_name,
+                "permutation": permutation_name,
+                "backend": str(standalone_config.backend.name),
+                "weights": dict(getattr(wrapper, "weight_spec", {}) or {}),
+                "rows": int(module.weight.shape[0]),
+                "columns": int(module.weight.shape[1]),
+                "nsamples": int(wrapper.nsamples),
+                "h_loss": float(loss),
+                "h_loss_zero": float(zero_loss),
+                "h_loss_norm": float(loss / max(zero_loss, torch_module.finfo(torch_module.float32).eps)),
+                "sparsity": sparsity,
+                "method_s": method_s,
+                "collect_s": collect_s,
+            }
+        )
+        wrapper.free()
+    solve_s = time.perf_counter() - solve_start
+    cleanup_memory()
+
+    if profile_stdout:
+        print(
+            "FFN_PERM_ONE_GROUP "
+            f"variant={permutation_name} group={group_index} modules={','.join(relative_names)} "
+            f"collect_s={collect_s:.6f} solve_s={solve_s:.6f}",
+            flush=True,
+        )
+
+    return {"collect_s": collect_s, "solve_s": solve_s, "rows": rows}
+
+
+def _capture_ffn_state(*, layer: Any, resolve_module: Any, torch_module: Any) -> dict[str, dict[str, Any]]:
+    state: dict[str, dict[str, Any]] = {}
+    for name in FFN_MODULES:
+        module = resolve_module(layer, name)
+        entry = {"weight": module.weight.detach().clone()}
+        bias = getattr(module, "bias", None)
+        if bias is not None:
+            entry["bias"] = bias.detach().clone()
+        state[name] = entry
+    return state
+
+
+def _restore_ffn_state(
+    layer: Any,
+    state: dict[str, dict[str, Any]],
+    *,
+    resolve_module: Any,
+    torch_module: Any,
+) -> None:
+    with torch_module.no_grad():
+        for name, entry in state.items():
+            module = resolve_module(layer, name)
+            module.weight.copy_(entry["weight"].to(device=module.weight.device, dtype=module.weight.dtype))
+            if "bias" in entry and getattr(module, "bias", None) is not None:
+                module.bias.copy_(entry["bias"].to(device=module.bias.device, dtype=module.bias.dtype))
+
+
+def _apply_ffn_permutation(
+    layer: Any,
+    perm: Any,
+    *,
+    resolve_module: Any,
+    torch_module: Any,
+) -> None:
+    up = resolve_module(layer, "mlp.up_proj")
+    gate = resolve_module(layer, "mlp.gate_proj")
+    down = resolve_module(layer, "mlp.down_proj")
+    perm = perm.to(device=up.weight.device)
+    _validate_permutation_shapes(up, gate, down, perm)
+    with torch_module.no_grad():
+        up.weight.copy_(up.weight.index_select(0, perm))
+        gate.weight.copy_(gate.weight.index_select(0, perm))
+        down.weight.copy_(down.weight.index_select(1, perm.to(device=down.weight.device)))
+        if getattr(up, "bias", None) is not None:
+            up.bias.copy_(up.bias.index_select(0, perm))
+        if getattr(gate, "bias", None) is not None:
+            gate.bias.copy_(gate.bias.index_select(0, perm))
+
+
+def _validate_permutation_shapes(up: Any, gate: Any, down: Any, perm: Any) -> None:
+    intermediate = int(up.weight.shape[0])
+    if int(gate.weight.shape[0]) != intermediate:
+        raise ValueError("FFN gate/up output dimensions do not match.")
+    if int(down.weight.shape[1]) != intermediate:
+        raise ValueError("FFN down input dimension does not match gate/up output dimension.")
+    if int(perm.numel()) != intermediate:
+        raise ValueError(f"Permutation length mismatch: got {perm.numel()}, expected {intermediate}.")
+
+
+def _build_permutation(
+    layer: Any,
+    cfg: dict[str, Any],
+    *,
+    resolve_module: Any,
+    torch_module: Any,
+) -> Any:
+    kind = str(cfg["kind"]).lower()
+    down = resolve_module(layer, "mlp.down_proj")
+    up = resolve_module(layer, "mlp.up_proj")
+    gate = resolve_module(layer, "mlp.gate_proj")
+    size = int(down.weight.shape[1])
+    if kind == "identity":
+        return torch_module.arange(size, dtype=torch_module.long, device=down.weight.device)
+    if kind == "reverse":
+        return torch_module.arange(size - 1, -1, -1, dtype=torch_module.long, device=down.weight.device)
+    if kind == "random":
+        seed = int(cfg.get("seed", 0))
+        generator = torch_module.Generator(device="cpu")
+        generator.manual_seed(seed)
+        return torch_module.randperm(size, generator=generator).to(device=down.weight.device)
+    if kind in {"down_col_norm_desc", "down_col_norm_balanced", "ffn_weight_norm_desc", "ffn_weight_norm_balanced"}:
+        score = _permutation_score(
+            kind,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+        )
+        order = torch_module.argsort(score, descending=True)
+        if kind.endswith("_balanced"):
+            order = _balanced_order(order, block_size=int(cfg.get("block_size", 8)), torch_module=torch_module)
+        return order.to(device=down.weight.device)
+    raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
+
+
+def _permutation_score(kind: str, *, up: Any, gate: Any, down: Any, torch_module: Any) -> Any:
+    down_score = down.weight.detach().float().pow(2).sum(dim=0)
+    if kind.startswith("down_col_norm"):
+        return down_score
+    up_score = up.weight.detach().float().pow(2).sum(dim=1)
+    gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
+    return down_score + 0.5 * (up_score + gate_score)
+
+
+def _balanced_order(order: Any, *, block_size: int, torch_module: Any) -> Any:
+    block_size = max(1, int(block_size))
+    size = int(order.numel())
+    block_count = int(math.ceil(size / block_size))
+    buckets: list[list[int]] = [[] for _ in range(block_count)]
+    for rank, index in enumerate(order.detach().cpu().tolist()):
+        buckets[rank % block_count].append(int(index))
+    flattened = [index for bucket in buckets for index in bucket]
+    return torch_module.tensor(flattened[:size], dtype=torch_module.long, device=order.device)
+
+
+def _compare_layers(
+    reference_layer: Any,
+    candidate_layer: Any,
+    samples: list[Any],
+    *,
+    decoder_parent: Any,
+    layer_index: int,
+    device: str,
+    max_samples: int,
+    batch_label: str,
+    forward_layer_sample: Any,
+    extract_layer_hidden_state: Any,
+    sync_device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    total = len(samples) if max_samples <= 0 else min(len(samples), int(max_samples))
+    if total <= 0:
+        return _empty_compare()
+    sq_sum = 0.0
+    ref_sq_sum = 0.0
+    abs_sum = 0.0
+    max_abs = 0.0
+    count = 0
+    top1_matches = 0
+    token_count = 0
+    kl_values = []
+    started = time.perf_counter()
+    with torch_module.no_grad():
+        for sample in log.progress(samples[:total], batch_label, total=total):
+            ref = extract_layer_hidden_state(
+                forward_layer_sample(
+                    reference_layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+            ).float()
+            cand = extract_layer_hidden_state(
+                forward_layer_sample(
+                    candidate_layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+            ).float()
+            diff = cand - ref
+            sq_sum += float(diff.pow(2).sum().item())
+            ref_sq_sum += float(ref.pow(2).sum().item())
+            abs_sum += float(diff.abs().sum().item())
+            max_abs = max(max_abs, float(diff.abs().max().item()))
+            count += int(diff.numel())
+            ref_flat = ref.reshape(-1, ref.shape[-1])
+            cand_flat = cand.reshape(-1, cand.shape[-1])
+            ref_probs = torch_module.nn.functional.softmax(ref_flat, dim=-1)
+            cand_log_probs = torch_module.nn.functional.log_softmax(cand_flat, dim=-1)
+            kl = torch_module.nn.functional.kl_div(
+                cand_log_probs,
+                ref_probs,
+                reduction="none",
+            ).sum(dim=-1)
+            kl_values.append(kl.detach().cpu())
+            top1_matches += int((cand_flat.argmax(dim=-1) == ref_flat.argmax(dim=-1)).sum().item())
+            token_count += int(ref_flat.shape[0])
+    sync_device(torch_module.device(device))
+    kl_all = torch_module.cat(kl_values).float() if kl_values else None
+    mse = sq_sum / max(count, 1)
+    rel_mse = sq_sum / max(ref_sq_sum, torch_module.finfo(torch_module.float32).eps)
+    return {
+        "samples": int(total),
+        "tokens": int(token_count),
+        "mse": float(mse),
+        "rmse": float(mse**0.5),
+        "relative_mse": float(rel_mse),
+        "relative_rmse": float(rel_mse**0.5),
+        "mae": float(abs_sum / max(count, 1)),
+        "max_abs": float(max_abs),
+        "kl_mean": float(kl_all.mean().item()) if kl_all is not None else None,
+        "kl_p95": float(torch_module.quantile(kl_all, 0.95).item()) if kl_all is not None else None,
+        "kl_max": float(kl_all.max().item()) if kl_all is not None else None,
+        "top1_agree": float(top1_matches / max(token_count, 1)),
+        "seconds": float(time.perf_counter() - started),
+    }
+
+
+def _empty_compare() -> dict[str, Any]:
+    return {
+        "samples": 0,
+        "tokens": 0,
+        "mse": None,
+        "rmse": None,
+        "relative_mse": None,
+        "relative_rmse": None,
+        "mae": None,
+        "max_abs": None,
+        "kl_mean": None,
+        "kl_p95": None,
+        "kl_max": None,
+        "top1_agree": None,
+        "seconds": 0.0,
+    }
+
+
+def _h_loss(reference_weight: Any, candidate_weight: Any, hessian: Any, *, row_chunk_size: int = 128) -> float:
+    err = (candidate_weight - reference_weight).float()
+    H = hessian.float()
+    total = 0.0
+    for start in range(0, int(err.shape[0]), max(1, int(row_chunk_size))):
+        chunk = err[start : start + row_chunk_size]
+        total += float((chunk.matmul(H) * chunk).sum().item())
+    return 0.5 * total
+
+
+def _filter_group_names(names: list[str], *, selected_modules: set[str] | None) -> list[str]:
+    if selected_modules is None:
+        return list(names)
+    return [name for name in names if name in selected_modules]
+
+
+def _freeze(module: Any) -> None:
+    for param in module.parameters():
+        param.requires_grad_(False)
+
+
+def _resolve_layer_indices(raw: Any, layer_limit: int) -> list[int]:
+    if raw is None or raw == "":
+        return list(range(layer_limit))
+    values = [int(item) for item in (raw.split(",") if isinstance(raw, str) else raw)]
+    unknown = sorted(index for index in values if index < 0 or index >= layer_limit)
+    if unknown:
+        raise ValueError(f"FFN permutation bench layer indices out of range: {unknown}")
+    return sorted(set(values))
+
+
+def _resolve_permutations(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        raw = [{"name": "identity", "kind": "identity"}]
+    if not isinstance(raw, list):
+        raise ValueError("ffn_perm_bench permutations must be a list.")
+    result: list[dict[str, Any]] = []
+    names = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each ffn_perm_bench permutation must be a mapping.")
+        kind = str(item.get("kind") or item.get("name") or "identity")
+        name = str(item.get("name") or kind)
+        if name in names:
+            raise ValueError(f"Duplicate ffn_perm_bench permutation name: {name}")
+        names.add(name)
+        result.append({"name": name, "kind": kind, **dict(item)})
+    return result
+
+
+def _resolve_compare_config(raw: Any) -> dict[str, Any]:
+    cfg = dict(raw or {})
+    return {
+        "invariance_samples": int(cfg.get("invariance_samples", 2)),
+        "compressed_samples": int(cfg.get("compressed_samples", 4)),
+    }
+
+
+def _validate_ffn_perm_config(config: dict[str, Any]) -> None:
+    if "data" not in config:
+        raise ValueError("step: ffn_perm_bench requires data: {...}.")
+    unsupported = sorted(key for key in ("include_module_patterns", "exclude_module_patterns") if key in config)
+    if unsupported:
+        raise ValueError(
+            "step: ffn_perm_bench uses explicit FFN layer/module selection and does not "
+            f"support selector keys: {unsupported}."
+        )
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    fieldnames = sorted({key for row in rows for key in row})
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]) -> str:
+    lines = [
+        "# FFN Permutation Bench",
+        "",
+        "## Variant Output Proxy",
+        "",
+        "| layer | permutation | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for variant in sorted(variants, key=lambda item: (int(item["layer_index"]), str(item["permutation"]))):
+        inv = dict(variant.get("invariance") or {})
+        comp = dict(variant.get("compressed_vs_dense") or {})
+        lines.append(
+            "| "
+            f"{variant['layer_index']} | "
+            f"{variant['permutation']} | "
+            f"{_fmt(inv.get('max_abs'))} | "
+            f"{_fmt(inv.get('relative_mse'))} | "
+            f"{_fmt(comp.get('kl_mean'))} | "
+            f"{_fmt(comp.get('relative_mse'))} | "
+            f"{_fmt(comp.get('top1_agree'))} | "
+            f"{_fmt(variant.get('collect_s'))} | "
+            f"{_fmt(variant.get('solve_s'))} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Module H-Loss",
+            "",
+            "| layer | permutation | module | H-loss norm | sparsity | method s |",
+            "|---:|---|---|---:|---:|---:|",
+        ]
+    )
+    for row in sorted(
+        rows,
+        key=lambda item: (int(item["layer_index"]), str(item["permutation"]), str(item["relative_name"])),
+    ):
+        lines.append(
+            "| "
+            f"{row['layer_index']} | "
+            f"{row['permutation']} | "
+            f"{row['relative_name']} | "
+            f"{_fmt(row.get('h_loss_norm'))} | "
+            f"{_fmt(row.get('sparsity'))} | "
+            f"{_fmt(row.get('method_s'))} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _scalar_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt(value: Any) -> str:
+    scalar = _scalar_or_none(value)
+    if scalar is None:
+        return ""
+    if scalar == 0:
+        return "0"
+    if abs(scalar) < 1e-4 or abs(scalar) >= 1e4:
+        return f"{scalar:.4e}"
+    return f"{scalar:.6f}"
