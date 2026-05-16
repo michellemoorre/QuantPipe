@@ -217,13 +217,28 @@ def test_standalone_obr_math_matches_spinquant_helpers():
         prune_m=4,
         score_mode="maxdet",
     )
+    pair_weight = torch.cat([W, W.flip(1)], dim=1)
+    pair_hessian = torch.eye(8)
+    schur_pair_mask = obr_math.hessian_nm_pruning(
+        pair_weight,
+        pair_hessian,
+        prune_n=2,
+        prune_m=4,
+        score_mode="schur_pair",
+    )
     assert schur_mask.shape == W.shape
     assert no_comp_mask.shape == W.shape
     assert maxdet_mask.shape == W.shape
+    assert schur_pair_mask.shape == pair_weight.shape
     assert torch.all(schur_mask.sum(dim=1) == 2)
     assert torch.all(no_comp_mask.sum(dim=1) == 2)
     assert torch.all(maxdet_mask.sum(dim=1) == 2)
+    assert torch.all(schur_pair_mask.reshape(pair_weight.shape[0], 2, 4).sum(dim=2) == 2)
     expected_l2_mask = torch.tensor([[0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]])
     torch.testing.assert_close(no_comp_mask, expected_l2_mask)
     torch.testing.assert_close(schur_mask, expected_l2_mask)
+    torch.testing.assert_close(
+        schur_pair_mask,
+        torch.cat([expected_l2_mask, expected_l2_mask.flip(1)], dim=1),
+    )
     torch.testing.assert_close(maxdet_mask, torch.tensor([[1.0, 1.0, 0.0, 0.0]]).expand_as(W))

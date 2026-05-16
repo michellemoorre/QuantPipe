@@ -273,7 +273,7 @@ def optimal_brain_restoration_exact_quantopt(
         ),
         detail_nvtx,
     ):
-        if prune_score_mode in {"no_comp", "schur", "maxdet"}:
+        if prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
             W_mask = hessian_nm_pruning(
                 weight=mask_weight,
                 hessian=XTX,

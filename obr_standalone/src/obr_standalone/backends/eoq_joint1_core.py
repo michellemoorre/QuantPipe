@@ -65,7 +65,7 @@ def initial_keep_mask(
     prune_score_mode: str,
     ria_alpha: float,
 ) -> torch.Tensor:
-    if prune_score_mode in {"no_comp", "schur", "maxdet"}:
+    if prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
         return hessian_nm_pruning(
             weight=W,
             hessian=H,

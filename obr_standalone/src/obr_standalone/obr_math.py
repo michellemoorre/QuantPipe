@@ -172,11 +172,12 @@ def hessian_nm_pruning(
 
     ``prune_n`` follows the existing OBR convention: number of columns pruned
     per ``prune_m`` block. ``schur`` scores candidate pruned columns with the
-    Schur complement conditioned on the retained columns.
+    Schur complement conditioned on the retained columns. ``schur_pair`` does
+    the same exhaustive search over two adjacent N:M blocks at a time.
     """
     prune_n = int(prune_n)
     prune_m = int(prune_m)
-    if score_mode not in {"no_comp", "schur", "maxdet"}:
+    if score_mode not in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
         raise ValueError(f"Unsupported Hessian N:M score mode: {score_mode}")
     if prune_n <= 0 or prune_m <= 0 or prune_n >= prune_m:
         raise ValueError(f"Expected 0 < prune_n < prune_m, got {prune_n}:{prune_m}")
@@ -191,6 +192,17 @@ def hessian_nm_pruning(
     if columns % prune_m != 0:
         raise ValueError(
             f"Hessian N:M pruning requires columns divisible by prune_m, got {columns} and {prune_m}"
+        )
+    if score_mode in {"schur_pair", "schur_pair_adjacent"}:
+        return _hessian_nm_pair_pruning(
+            weight=weight,
+            hessian=hessian,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            row_chunk=min(int(row_chunk), 128),
+            group_chunk=4,
+            damp=damp,
+            dtype=dtype,
         )
 
     groups = columns // prune_m
@@ -273,6 +285,184 @@ def _hessian_group_blocks(hessian: torch.Tensor, block_size: int) -> torch.Tenso
     reshaped = hessian.reshape(groups, block_size, groups, block_size)
     group_idx = torch.arange(groups, device=hessian.device)
     return reshaped[group_idx, :, group_idx, :]
+
+
+def _hessian_nm_pair_pruning(
+    *,
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    prune_n: int,
+    prune_m: int,
+    row_chunk: int,
+    group_chunk: int,
+    damp: float,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    rows, columns = weight.shape
+    groups = columns // prune_m
+    if groups < 2:
+        return hessian_nm_pruning(
+            weight,
+            hessian,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            score_mode="schur",
+            row_chunk=row_chunk,
+            damp=damp,
+            dtype=dtype,
+        )
+
+    keep_count = prune_m - prune_n
+    device = weight.device
+    pair_block_size = 2 * prune_m
+    pair_keep_count = 2 * keep_count
+    pair_prune_count = 2 * prune_n
+    paired_groups = groups - (groups % 2)
+    pair_count = paired_groups // 2
+    paired_columns = paired_groups * prune_m
+
+    keep_masks = _nm_keep_masks(keep_count, prune_m, device=device, dtype=dtype)
+    candidate_count = keep_masks.shape[0]
+    keep_idx = keep_masks.bool()
+    prune_idx = ~keep_idx
+    retained_ix = keep_idx.nonzero(as_tuple=False)[:, 1].view(candidate_count, keep_count)
+    pruned_ix = prune_idx.nonzero(as_tuple=False)[:, 1].view(candidate_count, prune_n)
+
+    left_candidate = torch.arange(candidate_count, device=device).repeat_interleave(candidate_count)
+    right_candidate = torch.arange(candidate_count, device=device).repeat(candidate_count)
+    pair_candidate_count = int(left_candidate.numel())
+    pair_retained_ix = torch.cat(
+        [
+            retained_ix[left_candidate],
+            retained_ix[right_candidate] + prune_m,
+        ],
+        dim=1,
+    )
+    pair_pruned_ix = torch.cat(
+        [
+            pruned_ix[left_candidate],
+            pruned_ix[right_candidate] + prune_m,
+        ],
+        dim=1,
+    )
+    pair_keep_masks = torch.zeros(
+        pair_candidate_count,
+        pair_block_size,
+        device=device,
+        dtype=dtype,
+    )
+    pair_keep_masks.scatter_(1, pair_retained_ix, 1.0)
+
+    weight_pairs = weight.to(dtype)[:, :paired_columns].reshape(
+        rows,
+        pair_count,
+        pair_block_size,
+    )
+    pair_blocks = _hessian_pair_blocks(
+        hessian.to(device=device, dtype=dtype)[:paired_columns, :paired_columns],
+        pair_block_size,
+    )
+    pair_blocks = 0.5 * (pair_blocks + pair_blocks.transpose(-1, -2))
+
+    selected = torch.empty(rows, pair_count, dtype=torch.long, device=device)
+    row_chunk = max(1, int(row_chunk))
+    group_chunk = max(1, int(group_chunk))
+    eye = torch.eye(pair_keep_count, device=device, dtype=dtype)
+    gather_index = pair_pruned_ix[:, None, None, :].expand(
+        pair_candidate_count,
+        row_chunk,
+        group_chunk,
+        pair_prune_count,
+    )
+
+    for group_start in range(0, pair_count, group_chunk):
+        group_end = min(group_start + group_chunk, pair_count)
+        current_group_chunk = group_end - group_start
+        blocks = pair_blocks[group_start:group_end]
+        retained_blocks = _candidate_subblocks_batched(
+            blocks,
+            pair_retained_ix,
+            pair_retained_ix,
+        )
+        cross_blocks = _candidate_subblocks_batched(
+            blocks,
+            pair_pruned_ix,
+            pair_retained_ix,
+        )
+        pruned_blocks = _candidate_subblocks_batched(
+            blocks,
+            pair_pruned_ix,
+            pair_pruned_ix,
+        )
+        retained_blocks = retained_blocks + float(damp) * eye
+        solved = torch.linalg.solve(retained_blocks, cross_blocks.transpose(-1, -2))
+        kernels = pruned_blocks - cross_blocks @ solved
+        kernels = 0.5 * (kernels + kernels.transpose(-1, -2))
+
+        for row_start in range(0, rows, row_chunk):
+            row_end = min(row_start + row_chunk, rows)
+            current_row_chunk = row_end - row_start
+            chunk = weight_pairs[row_start:row_end, group_start:group_end]
+            expanded = chunk.unsqueeze(0).expand(pair_candidate_count, -1, -1, -1)
+            if current_row_chunk == row_chunk and current_group_chunk == group_chunk:
+                index = gather_index
+            else:
+                index = pair_pruned_ix[:, None, None, :].expand(
+                    pair_candidate_count,
+                    current_row_chunk,
+                    current_group_chunk,
+                    pair_prune_count,
+                )
+            gathered = torch.gather(expanded, -1, index)
+            scores = torch.einsum("crgi,cgij,crgj->crg", gathered, kernels, gathered)
+            selected[row_start:row_end, group_start:group_end] = scores.argmin(dim=0)
+
+    chosen = pair_keep_masks[selected].reshape(rows, paired_columns)
+    if paired_groups == groups:
+        return chosen.bool().to(weight.dtype)
+
+    tail = hessian_nm_pruning(
+        weight[:, paired_columns:],
+        hessian[paired_columns:, paired_columns:],
+        prune_n=prune_n,
+        prune_m=prune_m,
+        score_mode="schur",
+        row_chunk=row_chunk,
+        damp=damp,
+        dtype=dtype,
+    )
+    return torch.cat([chosen.bool().to(weight.dtype), tail], dim=1)
+
+
+def _hessian_pair_blocks(hessian: torch.Tensor, pair_block_size: int) -> torch.Tensor:
+    pair_count = hessian.shape[0] // pair_block_size
+    reshaped = hessian.reshape(pair_count, pair_block_size, pair_count, pair_block_size)
+    pair_idx = torch.arange(pair_count, device=hessian.device)
+    return reshaped[pair_idx, :, pair_idx, :]
+
+
+def _candidate_subblocks_batched(
+    blocks: torch.Tensor,
+    row_indices: torch.Tensor,
+    col_indices: torch.Tensor,
+) -> torch.Tensor:
+    candidate_count = int(row_indices.shape[0])
+    block_count = int(blocks.shape[0])
+    expanded = blocks.unsqueeze(0).expand(candidate_count, -1, -1, -1)
+    row_gather = row_indices[:, None, :, None].expand(
+        candidate_count,
+        block_count,
+        int(row_indices.shape[1]),
+        int(blocks.shape[-1]),
+    )
+    rows = torch.gather(expanded, 2, row_gather)
+    col_gather = col_indices[:, None, None, :].expand(
+        candidate_count,
+        block_count,
+        int(row_indices.shape[1]),
+        int(col_indices.shape[1]),
+    )
+    return torch.gather(rows, 3, col_gather)
 
 
 def _candidate_subblocks(
