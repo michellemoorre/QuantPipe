@@ -42,6 +42,7 @@ def eoq_bench_step(context: RunContext, config: dict[str, Any], artifacts: StepA
     import torch
 
     from obr_standalone.backends.eoq_joint1_core import run_eoq_joint1_tensors
+    from obr_standalone.backends.eoq_quality_core import run_eoq_quality_tensors
     from obr_standalone.config import (
         BackendConfig,
         CalibrationConfig,
@@ -225,6 +226,7 @@ def eoq_bench_step(context: RunContext, config: dict[str, Any], artifacts: StepA
                     module_weight_spec=module_weight_spec,
                     obr_kwargs=obr_kwargs,
                     run_eoq_joint1_tensors=run_eoq_joint1_tensors,
+                    run_eoq_quality_tensors=run_eoq_quality_tensors,
                     forward_layer_sample=_forward_layer_sample,
                     sync_device=sync_device,
                     cleanup_memory=cleanup_memory,
@@ -347,10 +349,18 @@ def _resolve_variants(raw: Any, *, backend_config_cls: Any) -> list[dict[str, An
         unknown = sorted(set(backend) - known_backend_keys)
         if unknown:
             raise ValueError(f"Unknown step: eoq_bench variant backend keys for {name}: {unknown}")
+        engine = str(item.get("engine") or "eoq_joint1")
+        if engine not in {"eoq_joint1", "eoq_quality"}:
+            raise ValueError(
+                f"Unsupported step: eoq_bench variant engine for {name}: {engine!r}"
+            )
+        quality = dict(item.get("quality") or {})
         variants.append(
             {
                 "name": name,
+                "engine": engine,
                 "backend": backend,
+                "quality": quality,
                 "compute_exact_baseline": bool(item.get("compute_exact_baseline", False)),
             }
         )
@@ -377,6 +387,7 @@ def _collect_and_bench_group(
     module_weight_spec: Any,
     obr_kwargs: Any,
     run_eoq_joint1_tensors: Any,
+    run_eoq_quality_tensors: Any,
     forward_layer_sample: Any,
     sync_device: Any,
     cleanup_memory: Any,
@@ -491,22 +502,32 @@ def _collect_and_bench_group(
         for variant in variants:
             variant_backend = replace(standalone_config.backend, **variant["backend"])
             variant_start = time.perf_counter()
-            result = run_eoq_joint1_tensors(
-                weight=W,
-                hessian=H,
-                scaler_row=scaler_row,
-                backend_config=variant_backend,
-                group_size=int(spec["group_size"]),
-                percdamp=float(kwargs["percdamp"]),
-                sparsity_ratio=float(kwargs["sparsity_ratio"]),
-                prune_n=int(kwargs["prune_n"]),
-                prune_m=int(kwargs["prune_m"]),
-                prune_score_mode=str(kwargs["prune_score_mode"]),
-                ria_alpha=float(kwargs["ria_alpha"]),
-                compute_exact_baseline=bool(variant["compute_exact_baseline"]),
-                progress_label=f"{full_name}:{variant['name']}",
-                debug_sync=bool(kwargs["debug_sync"]),
+            engine = str(variant.get("engine") or "eoq_joint1")
+            runner = (
+                run_eoq_quality_tensors
+                if engine == "eoq_quality"
+                else run_eoq_joint1_tensors
             )
+            runner_kwargs = {
+                "weight": W,
+                "hessian": H,
+                "scaler_row": scaler_row,
+                "backend_config": variant_backend,
+                "group_size": int(spec["group_size"]),
+                "bits": int(spec["n_bit"]),
+                "percdamp": float(kwargs["percdamp"]),
+                "sparsity_ratio": float(kwargs["sparsity_ratio"]),
+                "prune_n": int(kwargs["prune_n"]),
+                "prune_m": int(kwargs["prune_m"]),
+                "prune_score_mode": str(kwargs["prune_score_mode"]),
+                "ria_alpha": float(kwargs["ria_alpha"]),
+                "compute_exact_baseline": bool(variant["compute_exact_baseline"]),
+                "progress_label": f"{full_name}:{variant['name']}",
+                "debug_sync": bool(kwargs["debug_sync"]),
+            }
+            if engine == "eoq_quality":
+                runner_kwargs["quality_config"] = dict(variant.get("quality") or {})
+            result = runner(**runner_kwargs)
             sync_device(torch_module.device(device))
             row = _result_row(
                 layer_index=layer_index,
@@ -665,6 +686,7 @@ def _result_row(
         "module": module,
         "relative_name": relative_name,
         "variant": str(variant["name"]),
+        "engine": str(variant.get("engine") or "eoq_joint1"),
         "bundle": str(bundle_path),
         "rows": int(shape[0]),
         "columns": int(shape[1]),
@@ -690,6 +712,27 @@ def _result_row(
         "pcg_iters": int(stats.get("pcg_iters") or 0),
         "objective": str(stats.get("objective") or ""),
         "mask_parameterization": str(stats.get("mask_parameterization") or ""),
+        "quality_use_adaround": bool(stats.get("quality_use_adaround") or False),
+        "quality_top_c": int(stats.get("quality_top_c") or 0),
+        "quality_selected_rank": int(stats.get("quality_selected_rank") or 0),
+        "quality_code_change_rate_same_active": _scalar_or_none(
+            stats.get("quality_code_change_rate_same_active")
+        ),
+        "quality_fraction_abs_code_eq_1": _scalar_or_none(
+            stats.get("quality_fraction_abs_code_eq_1")
+        ),
+        "quality_fraction_abs_code_eq_max": _scalar_or_none(
+            stats.get("quality_fraction_abs_code_eq_max")
+        ),
+        "quality_initial_fraction_abs_code_eq_1": _scalar_or_none(
+            stats.get("quality_initial_fraction_abs_code_eq_1")
+        ),
+        "quality_initial_fraction_abs_code_eq_max": _scalar_or_none(
+            stats.get("quality_initial_fraction_abs_code_eq_max")
+        ),
+        "quality_pcg_residual_final": _scalar_or_none(
+            stats.get("quality_pcg_residual_final")
+        ),
         "subset_temperature": _scalar_or_none(stats.get("subset_temperature")),
         "oracle_distill_tau_start": _scalar_or_none(
             stats.get("oracle_distill_tau_start")
@@ -997,6 +1040,35 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['active_zero_count']} | "
             f"{_fmt(row['total_s'])} |"
         )
+    quality_rows = [row for row in rows if str(row.get("engine")) == "eoq_quality"]
+    if quality_rows:
+        lines.extend(
+            [
+                "",
+                "## Quality Oracle Diagnostics",
+                "",
+                "| layer | variant | adaround | top C | selected | code change | abs code 1 | abs code max | init abs code 1 | init abs code max | PCG residual |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(
+            quality_rows,
+            key=lambda item: (int(item["layer_index"]), str(item["variant"])),
+        ):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['variant']} | "
+                f"{int(bool(row['quality_use_adaround']))} | "
+                f"{row['quality_top_c']} | "
+                f"{row['quality_selected_rank']} | "
+                f"{_fmt(row['quality_code_change_rate_same_active'])} | "
+                f"{_fmt(row['quality_fraction_abs_code_eq_1'])} | "
+                f"{_fmt(row['quality_fraction_abs_code_eq_max'])} | "
+                f"{_fmt(row['quality_initial_fraction_abs_code_eq_1'])} | "
+                f"{_fmt(row['quality_initial_fraction_abs_code_eq_max'])} | "
+                f"{_fmt(row['quality_pcg_residual_final'])} |"
+            )
     postquant_rows = [
         row
         for row in rows
