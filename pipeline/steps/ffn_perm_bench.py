@@ -848,6 +848,46 @@ def _build_permutation(
             )
         context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
         return perm.to(device=down.weight.device)
+    if kind in {
+        "schur_group_swap_hillclimb",
+        "schur_group_swaps",
+        "schur_group_beam_search",
+        "schur_group_beam",
+        "direct_schur_group_swap_hillclimb",
+        "direct_schur_group_swaps",
+        "direct_schur_group_beam_search",
+        "direct_schur_group_beam",
+    }:
+        down_weight = context.get("down_weight")
+        down_hessian = context.get("down_hessian")
+        if down_weight is None or down_hessian is None:
+            raise RuntimeError(f"Permutation kind {kind!r} requires down_proj Hessian context.")
+        base = _initial_schur_group_permutation(
+            cfg,
+            size=size,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+            context=context,
+        )
+        perm, stats = _schur_group_beam_swap_search(
+            down_weight,
+            down_hessian,
+            base_perm=base,
+            trials=int(cfg.get("trials", 5000)),
+            seed=int(cfg.get("seed", 0)),
+            beam_size=int(cfg.get("beam_size", 4)),
+            expand_all=bool(cfg.get("expand_all", False)),
+            score_mode=str(cfg.get("score_mode", "schur_block_gram")),
+            score_rows=int(cfg.get("score_rows", 0)),
+            prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
+            prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
+            damp=float(cfg.get("score_damp", 1.0e-4)),
+            torch_module=torch_module,
+        )
+        context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
+        return perm.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
 
 
@@ -858,6 +898,78 @@ def _permutation_score(kind: str, *, up: Any, gate: Any, down: Any, torch_module
     up_score = up.weight.detach().float().pow(2).sum(dim=1)
     gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
     return down_score + 0.5 * (up_score + gate_score)
+
+
+def _initial_schur_group_permutation(
+    cfg: dict[str, Any],
+    *,
+    size: int,
+    up: Any,
+    gate: Any,
+    down: Any,
+    torch_module: Any,
+    context: dict[str, Any],
+) -> Any:
+    init = str(cfg.get("init", "identity")).lower()
+    device = down.weight.device
+    if init == "identity":
+        return torch_module.arange(size, dtype=torch_module.long, device=device)
+    if init == "random":
+        generator = torch_module.Generator(device="cpu")
+        generator.manual_seed(int(cfg.get("seed", 0)))
+        return torch_module.randperm(size, generator=generator).to(device=device)
+    if init in {
+        "down_col_norm_desc",
+        "down_norm_desc",
+        "down_desc",
+        "ffn_weight_norm_desc",
+        "ffn_norm_desc",
+    }:
+        score_kind = "down_col_norm_desc" if init.startswith("down") else "ffn_weight_norm_desc"
+        score = _permutation_score(
+            score_kind,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+        )
+        return torch_module.argsort(score, descending=True).to(device=device)
+    if init in {
+        "down_col_norm_balanced",
+        "down_norm_balanced",
+        "down_balanced",
+        "ffn_weight_norm_balanced",
+        "ffn_norm_balanced",
+    }:
+        score_kind = "down_col_norm_balanced" if init.startswith("down") else "ffn_weight_norm_balanced"
+        score = _permutation_score(
+            score_kind,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+        )
+        order = torch_module.argsort(score, descending=True)
+        return _balanced_order(
+            order,
+            block_size=int(cfg.get("block_size", 8)),
+            torch_module=torch_module,
+        ).to(device=device)
+    if init in {"wanda_desc", "wanda_unstruct_desc", "wanda_balanced", "wanda_unstruct_balanced"}:
+        keep_rate = context.get("down_wanda_keep_rate")
+        if keep_rate is None:
+            raise RuntimeError(
+                f"Schur group permutation init {init!r} requires down_proj Wanda context."
+            )
+        order = torch_module.argsort(keep_rate.to(device=device), descending=True)
+        if init.endswith("_balanced") or init == "wanda_balanced":
+            order = _balanced_order(
+                order,
+                block_size=int(cfg.get("block_size", 8)),
+                torch_module=torch_module,
+            )
+        return order.to(device=device)
+    raise ValueError(f"Unsupported Schur group permutation init: {init!r}")
 
 
 def _build_permutation_context(
@@ -878,7 +990,7 @@ def _build_permutation_context(
     kinds = {str(item.get("kind") or "").lower() for item in permutations}
     needs_wanda = any(kind.startswith("wanda_unstruct") for kind in kinds)
     needs_down_hessian = any("schur" in kind for kind in kinds)
-    if not needs_wanda:
+    if not needs_wanda and not needs_down_hessian:
         return {}
 
     down_stats = _collect_down_statistics(
@@ -894,25 +1006,30 @@ def _build_permutation_context(
         sync_device=sync_device,
         torch_module=torch_module,
     )
-    scaler_row = down_stats["scaler_row"]
     down = resolve_module(layer, "mlp.down_proj")
-    sparsity_ratio = getattr(standalone_config.compression, "sparsity_ratio", None)
-    if sparsity_ratio is None:
-        sparsity_ratio = 0.5
-    keep_mask, keep_rate = _wanda_unstructured_keep_mask(
-        down.weight.detach(),
-        scaler_row,
-        sparsity_ratio=float(sparsity_ratio),
-        torch_module=torch_module,
-    )
     context = {
-        "down_wanda_scaler_row": scaler_row.detach(),
-        "down_wanda_keep_mask": keep_mask.detach(),
-        "down_wanda_keep_rate": keep_rate.detach(),
-        "down_wanda_sparsity_ratio": float(sparsity_ratio),
         "prune_n": int(getattr(standalone_config.compression, "prune_n", 4)),
         "prune_m": int(getattr(standalone_config.compression, "prune_m", 8)),
     }
+    scaler_row = down_stats["scaler_row"]
+    if needs_wanda:
+        sparsity_ratio = getattr(standalone_config.compression, "sparsity_ratio", None)
+        if sparsity_ratio is None:
+            sparsity_ratio = 0.5
+        keep_mask, keep_rate = _wanda_unstructured_keep_mask(
+            down.weight.detach(),
+            scaler_row,
+            sparsity_ratio=float(sparsity_ratio),
+            torch_module=torch_module,
+        )
+        context.update(
+            {
+                "down_wanda_scaler_row": scaler_row.detach(),
+                "down_wanda_keep_mask": keep_mask.detach(),
+                "down_wanda_keep_rate": keep_rate.detach(),
+                "down_wanda_sparsity_ratio": float(sparsity_ratio),
+            }
+        )
     if needs_down_hessian:
         context.update(
             {
@@ -953,7 +1070,7 @@ def _collect_down_statistics(
         with torch_module.no_grad():
             for sample in log.progress(
                 samples,
-                f"ffn perm collect Wanda scaler L{layer_index} down_proj",
+                f"ffn perm collect down stats L{layer_index} down_proj",
                 total=len(samples),
             ):
                 forward_layer_sample(
@@ -1253,6 +1370,7 @@ def _wanda_schur_beam_swap_search(
     prune_m: int,
     damp: float,
     torch_module: Any,
+    expand_all: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     columns = int(weight.shape[1])
     block_size = int(prune_m)
@@ -1293,12 +1411,17 @@ def _wanda_schur_beam_swap_search(
         prune_m=block_size,
         torch_module=torch_module,
     )
+    score_cache: dict[tuple[int, ...], float] = {}
 
     def block_score(perm_cpu: Any, block: int) -> float:
         start = int(block) * block_size
         cols = perm_cpu[start : start + block_size]
+        key = tuple(sorted(int(col) for col in cols.detach().cpu().tolist()))
+        cached = score_cache.get(key)
+        if cached is not None:
+            return cached
         if score_mode == "schur_row_sample":
-            return _schur_block_row_sample_score(
+            score = _schur_block_row_sample_score(
                 weight_score,
                 hessian_cpu,
                 cols,
@@ -1307,15 +1430,18 @@ def _wanda_schur_beam_swap_search(
                 damp=float(damp),
                 torch_module=torch_module,
             )
-        return _schur_block_gram_score(
-            weight_score,
-            hessian_cpu,
-            cols,
-            keep_idx=keep_idx,
-            pruned_idx=pruned_idx,
-            damp=float(damp),
-            torch_module=torch_module,
-        )
+        else:
+            score = _schur_block_gram_score(
+                weight_score,
+                hessian_cpu,
+                cols,
+                keep_idx=keep_idx,
+                pruned_idx=pruned_idx,
+                damp=float(damp),
+                torch_module=torch_module,
+            )
+        score_cache[key] = float(score)
+        return float(score)
 
     initial_scores = torch_module.empty(block_count, dtype=torch_module.float64)
     for block in range(block_count):
@@ -1346,39 +1472,44 @@ def _wanda_schur_beam_swap_search(
             skipped_same_block += 1
             continue
 
-        parent_index = trial % len(states)
-        parent = states[parent_index]
-        perm_cpu = parent["perm"]
-        block_scores = parent["block_scores"]
-        old_local = float(block_scores[left_block].item() + block_scores[right_block].item())
+        parent_indices = range(len(states)) if bool(expand_all) else [trial % len(states)]
+        new_states: list[dict[str, Any]] = []
+        for parent_index in parent_indices:
+            parent = states[int(parent_index)]
+            perm_cpu = parent["perm"]
+            block_scores = parent["block_scores"]
+            old_local = float(block_scores[left_block].item() + block_scores[right_block].item())
 
-        candidate_perm = perm_cpu.clone()
-        left_col = int(candidate_perm[left].item())
-        right_col = int(candidate_perm[right].item())
-        candidate_perm[left] = right_col
-        candidate_perm[right] = left_col
-        new_left = block_score(candidate_perm, left_block)
-        new_right = block_score(candidate_perm, right_block)
-        new_score = float(parent["score"] - old_local + new_left + new_right)
-        evaluated += 1
+            candidate_perm = perm_cpu.clone()
+            left_col = int(candidate_perm[left].item())
+            right_col = int(candidate_perm[right].item())
+            candidate_perm[left] = right_col
+            candidate_perm[right] = left_col
+            new_left = block_score(candidate_perm, left_block)
+            new_right = block_score(candidate_perm, right_block)
+            new_score = float(parent["score"] - old_local + new_left + new_right)
+            evaluated += 1
 
-        if new_score >= float(parent["score"]) - 1.0e-12:
+            if new_score >= float(parent["score"]) - 1.0e-12:
+                continue
+
+            candidate_scores = block_scores.clone()
+            candidate_scores[left_block] = new_left
+            candidate_scores[right_block] = new_right
+            new_states.append(
+                {
+                    "score": new_score,
+                    "perm": candidate_perm,
+                    "block_scores": candidate_scores,
+                }
+            )
+            accepted += 1
+        if not new_states:
             continue
-
-        candidate_scores = block_scores.clone()
-        candidate_scores[left_block] = new_left
-        candidate_scores[right_block] = new_right
-        states.append(
-            {
-                "score": new_score,
-                "perm": candidate_perm,
-                "block_scores": candidate_scores,
-            }
-        )
+        states.extend(new_states)
         states.sort(key=lambda item: float(item["score"]))
         if len(states) > beam_size:
             states = states[:beam_size]
-        accepted += 1
 
     best = min(states, key=lambda item: float(item["score"]))
     final_score = float(best["score"])
@@ -1391,11 +1522,50 @@ def _wanda_schur_beam_swap_search(
         "swap_score_mode": str(score_mode),
         "swap_score_rows": int(weight_score.shape[0]) if score_mode == "schur_row_sample" else 0,
         "swap_beam_size": int(beam_size),
+        "swap_expand_all": bool(expand_all),
         "swap_initial_score": float(initial_total),
         "swap_final_score": float(final_score),
         "swap_score_gain_sum": float(initial_total - final_score),
+        "swap_score_cache_entries": int(len(score_cache)),
     }
     return best["perm"].to(device=base_perm.device), stats
+
+
+def _schur_group_beam_swap_search(
+    weight: Any,
+    hessian: Any,
+    *,
+    base_perm: Any,
+    trials: int,
+    seed: int,
+    beam_size: int,
+    expand_all: bool,
+    score_mode: str,
+    score_rows: int,
+    prune_n: int,
+    prune_m: int,
+    damp: float,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    perm, stats = _wanda_schur_beam_swap_search(
+        weight,
+        hessian,
+        base_perm=base_perm,
+        trials=trials,
+        seed=seed,
+        beam_size=beam_size,
+        score_mode=score_mode,
+        score_rows=score_rows,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        damp=damp,
+        expand_all=expand_all,
+        torch_module=torch_module,
+    )
+    stats = dict(stats)
+    stats["swap_score_mode"] = f"direct_{stats.get('swap_score_mode', score_mode)}"
+    stats["swap_teacher"] = "schur_group_cost"
+    return perm, stats
 
 
 def _nm_candidate_indices(
