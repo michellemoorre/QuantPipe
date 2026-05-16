@@ -494,6 +494,9 @@ def _bench_layer_permutations(
                         "d_transform_learn_down_proxy": projection.get(
                             "d_transform_learn_down_proxy"
                         ),
+                        "d_transform_learn_up_proxy": projection.get(
+                            "d_transform_learn_up_proxy"
+                        ),
                         "d_transform_learn_block_size": int(
                             projection.get("d_transform_learn_block_size") or 0
                         ),
@@ -502,6 +505,9 @@ def _bench_layer_permutations(
                         ),
                         "d_transform_learn_peak_weight": _scalar_or_none(
                             projection.get("d_transform_learn_peak_weight")
+                        ),
+                        "d_transform_learn_schur_damp": _scalar_or_none(
+                            projection.get("d_transform_learn_schur_damp")
                         ),
                         "d_transform_learn_loss_initial": _scalar_or_none(
                             projection.get("d_transform_learn_loss_initial")
@@ -1290,9 +1296,11 @@ def _learn_d_transform_scale(
     up_weight_factor = float(raw.get("up_weight", raw.get("lambda_up", 0.5)))
     reg_weight = float(raw.get("reg", raw.get("log_d_reg", 0.005)))
     down_proxy = str(raw.get("down_proxy", raw.get("proxy", "diag"))).lower()
+    up_proxy = str(raw.get("up_proxy", raw.get("up_loss", "weight"))).lower()
     block_size = int(raw.get("block_size", group_size))
     tail_weight = float(raw.get("tail_weight", raw.get("block_tail_weight", 0.0)))
     peak_weight = float(raw.get("peak_weight", raw.get("group_peak_weight", 0.0)))
+    schur_damp = float(raw.get("schur_damp", raw.get("score_damp", 1.0e-4)))
     if steps < 0:
         raise ValueError(f"learned d_transform steps must be non-negative, got {steps}.")
     if lr <= 0.0:
@@ -1303,12 +1311,37 @@ def _learn_d_transform_scale(
         raise ValueError(f"learned d_transform group_size must be positive, got {group_size}.")
     if block_size <= 0:
         raise ValueError(f"learned d_transform block_size must be positive, got {block_size}.")
-    if down_proxy not in {"diag", "diagonal", "block", "block_diag", "block64"}:
+    if down_proxy not in {
+        "diag",
+        "diagonal",
+        "block",
+        "block_diag",
+        "block64",
+        "block64_schur8",
+        "block_schur8",
+        "schur8",
+    }:
         raise ValueError(f"Unsupported learned d_transform down_proxy: {down_proxy!r}.")
+    if up_proxy in {"plain", "weight", "weights", "diag", "diagonal", "mse"}:
+        up_proxy = "weight"
+    elif up_proxy in {
+        "sens",
+        "sensitivity",
+        "sensitive",
+        "gate_sens",
+        "gate_sensitivity",
+        "ffn_sens",
+        "ffn_sensitivity",
+    }:
+        up_proxy = "sensitivity"
+    else:
+        raise ValueError(f"Unsupported learned d_transform up_proxy: {up_proxy!r}.")
     if tail_weight < 0.0:
         raise ValueError(f"learned d_transform tail_weight must be non-negative, got {tail_weight}.")
     if peak_weight < 0.0:
         raise ValueError(f"learned d_transform peak_weight must be non-negative, got {peak_weight}.")
+    if schur_damp < 0.0:
+        raise ValueError(f"learned d_transform schur_damp must be non-negative, got {schur_damp}.")
 
     init_raw = raw.get("init")
     if init_raw is None:
@@ -1366,7 +1399,7 @@ def _learn_d_transform_scale(
     )
     h_down_diag = h_down_diag / h_down_diag.mean().clamp_min(1.0e-8)
     H_down = None
-    if down_proxy in {"block", "block_diag", "block64"}:
+    if down_proxy in {"block", "block_diag", "block64", "block64_schur8", "block_schur8", "schur8"}:
         H_down = (
             down_hessian.detach()
             .to(device="cpu", dtype=torch_module.float32)
@@ -1376,6 +1409,19 @@ def _learn_d_transform_scale(
         )
         h_mean = H_down.diagonal().mean().clamp_min(1.0e-8)
         H_down = H_down / h_mean
+    gate_sensitivity = None
+    if up_proxy == "sensitivity":
+        gate_mean_sq = context.get("gate_act_mean_sq")
+        if gate_mean_sq is None:
+            raise RuntimeError("learned d_transform up_proxy='sensitivity' requires gate activation statistics.")
+        gate_sensitivity = (
+            gate_mean_sq.detach()
+            .to(device="cpu", dtype=torch_module.float32)
+            .index_select(0, perm_cpu)
+            .clamp_min(1.0e-12)
+            .to(device=learn_device)
+        )
+        gate_sensitivity = gate_sensitivity / gate_sensitivity.mean().clamp_min(1.0e-12)
 
     max_log = float(math.log(clip))
     init_log = init_scale.detach().to(device=learn_device, dtype=torch_module.float32).clamp(
@@ -1401,6 +1447,7 @@ def _learn_d_transform_scale(
                 block_size=block_size,
                 tail_weight=tail_weight,
                 peak_weight=peak_weight,
+                schur_damp=schur_damp,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1409,6 +1456,9 @@ def _learn_d_transform_scale(
             up0 = _d_transform_up_proxy_loss(
                 W_up,
                 log_d0,
+                up_proxy=up_proxy,
+                W_down_sensitivity=W_down,
+                gate_sensitivity=gate_sensitivity,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1433,6 +1483,7 @@ def _learn_d_transform_scale(
                 block_size=block_size,
                 tail_weight=tail_weight,
                 peak_weight=peak_weight,
+                schur_damp=schur_damp,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1441,6 +1492,9 @@ def _learn_d_transform_scale(
             up_loss = _d_transform_up_proxy_loss(
                 W_up,
                 log_d,
+                up_proxy=up_proxy,
+                W_down_sensitivity=W_down,
+                gate_sensitivity=gate_sensitivity,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1477,9 +1531,11 @@ def _learn_d_transform_scale(
         "d_transform_learn_up_weight": float(up_weight_factor),
         "d_transform_learn_reg": float(reg_weight),
         "d_transform_learn_down_proxy": str(down_proxy),
+        "d_transform_learn_up_proxy": str(up_proxy),
         "d_transform_learn_block_size": int(block_size),
         "d_transform_learn_tail_weight": float(tail_weight),
         "d_transform_learn_peak_weight": float(peak_weight),
+        "d_transform_learn_schur_damp": float(schur_damp),
         "d_transform_learn_loss_initial": float(total0),
         "d_transform_learn_loss_final": float(final_total.detach().cpu().item()),
         "d_transform_learn_down_loss_initial": float(down0.detach().cpu().item()),
@@ -1500,6 +1556,7 @@ def _d_transform_down_proxy_loss(
     block_size: int = 64,
     tail_weight: float = 0.0,
     peak_weight: float = 0.0,
+    schur_damp: float = 1.0e-4,
     group_size: int,
     prune_n: int,
     prune_m: int,
@@ -1509,17 +1566,20 @@ def _d_transform_down_proxy_loss(
     transformed = W_down / d.reshape(1, -1).clamp_min(1.0e-12)
     col_weight = (h_diag * d.pow(2)).clamp_min(1.0e-8)
     col_weight = col_weight / col_weight.mean().clamp_min(1.0e-8)
-    if down_proxy in {"block", "block_diag", "block64"}:
+    if down_proxy in {"block", "block_diag", "block64", "block64_schur8", "block_schur8", "schur8"}:
         if H_down is None:
             raise RuntimeError("block learned d_transform down proxy requires H_down.")
+        mask_mode = "schur8" if down_proxy in {"block64_schur8", "block_schur8", "schur8"} else "topk"
         return _sparse_group_quant_block_loss(
             transformed,
             H_down,
             d,
             col_weight=col_weight,
+            mask_mode=mask_mode,
             block_size=block_size,
             tail_weight=tail_weight,
             peak_weight=peak_weight,
+            schur_damp=schur_damp,
             group_size=group_size,
             prune_n=prune_n,
             prune_m=prune_m,
@@ -1539,12 +1599,34 @@ def _d_transform_up_proxy_loss(
     W_up: Any,
     log_d: Any,
     *,
+    up_proxy: str = "weight",
+    W_down_sensitivity: Any | None = None,
+    gate_sensitivity: Any | None = None,
     group_size: int,
     prune_n: int,
     prune_m: int,
     torch_module: Any,
 ) -> Any:
-    transformed = W_up * log_d.exp().reshape(-1, 1)
+    d = log_d.exp()
+    transformed = W_up * d.reshape(-1, 1)
+    if str(up_proxy) == "sensitivity":
+        if W_down_sensitivity is None or gate_sensitivity is None:
+            raise RuntimeError("up_proxy='sensitivity' requires W_down_sensitivity and gate_sensitivity.")
+        down_transformed = W_down_sensitivity.to(
+            device=W_up.device,
+            dtype=W_up.dtype,
+        ) / d.reshape(1, -1).clamp_min(1.0e-12)
+        row_weight = gate_sensitivity.to(device=W_up.device, dtype=W_up.dtype)
+        row_weight = row_weight * down_transformed.pow(2).sum(dim=0).clamp_min(1.0e-12)
+        row_weight = row_weight / row_weight.mean().clamp_min(1.0e-12)
+        return _sparse_group_quant_row_loss(
+            transformed,
+            row_weight,
+            group_size=group_size,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            torch_module=torch_module,
+        )
     return _sparse_group_quant_diag_loss(
         transformed,
         None,
@@ -1580,15 +1662,10 @@ def _sparse_group_quant_diag_loss(
     return (error.pow(2) * weight).mean()
 
 
-def _sparse_group_quant_block_loss(
+def _sparse_group_quant_row_loss(
     W: Any,
-    H: Any,
-    d: Any,
+    row_weight: Any,
     *,
-    col_weight: Any,
-    block_size: int,
-    tail_weight: float,
-    peak_weight: float,
     group_size: int,
     prune_n: int,
     prune_m: int,
@@ -1596,11 +1673,52 @@ def _sparse_group_quant_block_loss(
 ) -> Any:
     masked = _proxy_nm_masked_weight(
         W,
-        col_weight=col_weight,
+        col_weight=None,
         prune_n=prune_n,
         prune_m=prune_m,
         torch_module=torch_module,
     )
+    quantized = _proxy_group_quantize(masked, group_size=group_size, torch_module=torch_module)
+    error = quantized - W
+    weight = row_weight.reshape(-1).to(device=W.device, dtype=W.dtype)
+    weight = weight / weight.mean().clamp_min(1.0e-12)
+    return (error.pow(2).mean(dim=1) * weight).mean()
+
+
+def _sparse_group_quant_block_loss(
+    W: Any,
+    H: Any,
+    d: Any,
+    *,
+    col_weight: Any,
+    mask_mode: str,
+    block_size: int,
+    tail_weight: float,
+    peak_weight: float,
+    schur_damp: float,
+    group_size: int,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    if str(mask_mode) == "schur8":
+        masked = _proxy_nm_schur_masked_weight(
+            W,
+            H,
+            d,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            damp=schur_damp,
+            torch_module=torch_module,
+        )
+    else:
+        masked = _proxy_nm_masked_weight(
+            W,
+            col_weight=col_weight,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            torch_module=torch_module,
+        )
     quantized = _proxy_group_quantize(masked, group_size=group_size, torch_module=torch_module)
     error = quantized - W
     rows, columns = int(error.shape[0]), int(error.shape[1])
@@ -1645,6 +1763,88 @@ def _group_peakiness_loss(
     rms = grouped.pow(2).mean(dim=-1).sqrt().clamp_min(1.0e-8)
     peak = grouped.amax(dim=-1).clamp_min(1.0e-8)
     return (peak / rms).log().mean()
+
+
+def _proxy_nm_schur_masked_weight(
+    W: Any,
+    H: Any,
+    d: Any,
+    *,
+    prune_n: int,
+    prune_m: int,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    if prune_n <= 0:
+        return torch_module.zeros_like(W)
+    if prune_m <= 0 or prune_n >= prune_m:
+        return W
+    rows, columns = int(W.shape[0]), int(W.shape[1])
+    usable = (columns // prune_m) * prune_m
+    if usable <= 0:
+        return W
+
+    keep_idx, pruned_idx = _nm_retain_candidate_indices(
+        retain_n=int(prune_n),
+        prune_m=int(prune_m),
+        device=W.device,
+        torch_module=torch_module,
+    )
+    candidate_count = int(keep_idx.shape[0])
+    mask_main = torch_module.empty_like(W[:, :usable])
+    W_select = W.detach()
+    H_select = H.detach().to(device=W.device, dtype=W.dtype)
+    d_select = d.detach().to(device=W.device, dtype=W.dtype)
+    with torch_module.no_grad():
+        for start in range(0, usable, int(prune_m)):
+            end = start + int(prune_m)
+            W_block = W_select[:, start:end]
+            d_block = d_select[start:end]
+            H_block = H_select[start:end, start:end]
+            H_transformed = H_block * d_block.reshape(-1, 1) * d_block.reshape(1, -1)
+            kernels = _schur_candidate_kernels(
+                H_transformed,
+                keep_idx=keep_idx,
+                pruned_idx=pruned_idx,
+                damp=float(damp),
+                torch_module=torch_module,
+            )
+            gathered = torch_module.gather(
+                W_block.unsqueeze(0).expand(candidate_count, -1, -1),
+                -1,
+                pruned_idx[:, None, :].expand(-1, rows, -1),
+            )
+            scores = torch_module.einsum("cri,cij,crj->cr", gathered, kernels, gathered)
+            best = scores.argmin(dim=0)
+            row_keep = keep_idx.index_select(0, best)
+            mask = torch_module.zeros(
+                (rows, int(prune_m)),
+                dtype=W.dtype,
+                device=W.device,
+            )
+            mask.scatter_(1, row_keep, 1.0)
+            mask_main[:, start:end] = mask
+    masked_main = W[:, :usable] * mask_main
+    if usable < columns:
+        return torch_module.cat([masked_main, W[:, usable:]], dim=1)
+    return masked_main
+
+
+def _nm_retain_candidate_indices(
+    *,
+    retain_n: int,
+    prune_m: int,
+    device: Any,
+    torch_module: Any,
+) -> tuple[Any, Any]:
+    retain_n = int(max(0, min(int(retain_n), int(prune_m))))
+    prune_m = int(prune_m)
+    choices = list(combinations(range(prune_m), retain_n))
+    keep_idx = torch_module.tensor(choices, dtype=torch_module.long, device=device)
+    all_cols = set(range(prune_m))
+    pruned = [sorted(all_cols - set(choice)) for choice in choices]
+    pruned_idx = torch_module.tensor(pruned, dtype=torch_module.long, device=device)
+    return keep_idx, pruned_idx
 
 
 def _proxy_nm_masked_weight(
@@ -1722,6 +1922,10 @@ def _build_permutation_context(
     needs_d_transform = any(bool(item.get("d_transform")) for item in permutations)
     needs_wanda = any(kind.startswith("wanda_unstruct") for kind in kinds)
     needs_down_hessian = any("schur" in kind for kind in kinds) or needs_d_transform
+    needs_up_sensitivity = any(
+        _d_transform_needs_up_sensitivity(item.get("d_transform"))
+        for item in permutations
+    )
     if not needs_wanda and not needs_down_hessian:
         return {}
 
@@ -1732,6 +1936,7 @@ def _build_permutation_context(
         decoder_parent=decoder_parent,
         device=device,
         include_hessian=needs_down_hessian,
+        include_ffn_sensitivity=needs_up_sensitivity,
         wrapper_cls=wrapper_cls,
         resolve_module=resolve_module,
         forward_layer_sample=forward_layer_sample,
@@ -1771,7 +1976,32 @@ def _build_permutation_context(
                 "down_hessian": down_stats["hessian"],
             }
         )
+    if needs_up_sensitivity:
+        gate_act_mean_sq = down_stats.get("gate_act_mean_sq")
+        up_out_mean_sq = down_stats.get("up_out_mean_sq")
+        if gate_act_mean_sq is not None:
+            context["gate_act_mean_sq"] = gate_act_mean_sq
+        if up_out_mean_sq is not None:
+            context["up_out_mean_sq"] = up_out_mean_sq
     return context
+
+
+def _d_transform_needs_up_sensitivity(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    kind = str(raw.get("kind") or raw.get("score") or "column_norm").lower()
+    if kind not in {"learned", "learned_quant", "learned_quant_proxy", "quant_proxy"}:
+        return False
+    up_proxy = str(raw.get("up_proxy", raw.get("up_loss", "weight"))).lower()
+    return up_proxy in {
+        "sens",
+        "sensitivity",
+        "sensitive",
+        "gate_sens",
+        "gate_sensitivity",
+        "ffn_sens",
+        "ffn_sensitivity",
+    }
 
 
 def _collect_down_statistics(
@@ -1782,6 +2012,7 @@ def _collect_down_statistics(
     decoder_parent: Any,
     device: str,
     include_hessian: bool,
+    include_ffn_sensitivity: bool,
     wrapper_cls: Any,
     resolve_module: Any,
     forward_layer_sample: Any,
@@ -1790,6 +2021,24 @@ def _collect_down_statistics(
 ) -> Any:
     down = resolve_module(layer, "mlp.down_proj")
     wrapper = wrapper_cls(down)
+    up_sq_sum = None
+    gate_sq_sum = None
+    up_token_count = 0
+    gate_token_count = 0
+
+    def _first_tensor(value: Any) -> Any:
+        if isinstance(value, (tuple, list)):
+            if not value:
+                return None
+            return value[0]
+        return value
+
+    def _sum_last_dim_square(value: Any) -> tuple[Any, int]:
+        flat = value.detach().float().reshape(-1, int(value.shape[-1]))
+        return flat.pow(2).sum(dim=0).detach().cpu(), int(flat.shape[0])
+
+    mlp = getattr(layer, "mlp", None)
+    act_fn = getattr(mlp, "act_fn", None)
 
     def _add_batch(_module: Any, inputs: tuple[Any, ...], output: Any) -> None:
         if not inputs:
@@ -1799,7 +2048,31 @@ def _collect_down_statistics(
             output.detach() if hasattr(output, "detach") else output,
         )
 
-    handle = down.register_forward_hook(_add_batch)
+    def _add_up_stats(_module: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        nonlocal up_sq_sum, up_token_count
+        value = _first_tensor(output)
+        if value is None:
+            return
+        current, tokens = _sum_last_dim_square(value)
+        up_sq_sum = current if up_sq_sum is None else up_sq_sum + current
+        up_token_count += tokens
+
+    def _add_gate_stats(_module: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        nonlocal gate_sq_sum, gate_token_count
+        value = _first_tensor(output)
+        if value is None:
+            return
+        activated = act_fn(value) if callable(act_fn) else value
+        current, tokens = _sum_last_dim_square(activated)
+        gate_sq_sum = current if gate_sq_sum is None else gate_sq_sum + current
+        gate_token_count += tokens
+
+    handles = [down.register_forward_hook(_add_batch)]
+    if include_ffn_sensitivity:
+        up = resolve_module(layer, "mlp.up_proj")
+        gate = resolve_module(layer, "mlp.gate_proj")
+        handles.append(up.register_forward_hook(_add_up_stats))
+        handles.append(gate.register_forward_hook(_add_gate_stats))
     try:
         with torch_module.no_grad():
             for sample in log.progress(
@@ -1818,9 +2091,15 @@ def _collect_down_statistics(
         stats = {"scaler_row": wrapper.scaler_row.detach().clone()}
         if include_hessian:
             stats["hessian"] = wrapper.H.detach().float().cpu().clone()
+        if include_ffn_sensitivity:
+            if gate_sq_sum is not None and gate_token_count > 0:
+                stats["gate_act_mean_sq"] = (gate_sq_sum / float(gate_token_count)).float().cpu()
+            if up_sq_sum is not None and up_token_count > 0:
+                stats["up_out_mean_sq"] = (up_sq_sum / float(up_token_count)).float().cpu()
         return stats
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
         wrapper.free()
 
 
