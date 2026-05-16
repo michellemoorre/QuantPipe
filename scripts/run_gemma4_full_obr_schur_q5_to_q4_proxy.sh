@@ -54,9 +54,12 @@ OBR_PRUNE_N="${OBR_PRUNE_N:-}"
 OBR_PRUNE_M="${OBR_PRUNE_M:-}"
 OBR_TARGET_PROFILE="${OBR_TARGET_PROFILE:-all_layer_proj_except_embed_ple}"
 OBR_BACKEND_NAME="${OBR_BACKEND_NAME:-}"
+OBR_W_SYMMETRIC="${OBR_W_SYMMETRIC:-}"
+OBR_QEP_ALPHA="${OBR_QEP_ALPHA:-}"
 OBR_NO_WEIGHT_SCHEDULE="${OBR_NO_WEIGHT_SCHEDULE:-}"
 WEIGHT_SCHEDULE_JSON="${WEIGHT_SCHEDULE_JSON:-}"
 WEIGHT_SCHEDULE_TAG="${WEIGHT_SCHEDULE_TAG:-}"
+FORCE_WEIGHT_SCHEDULE_SYMMETRIC="${FORCE_WEIGHT_SCHEDULE_SYMMETRIC:-}"
 VIEW_DIR="${VIEW_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/views}"
 CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/eval_configs/obr_full_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
 SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_ultimate_v0/obr_full_${PRUNE_SCORE}_${HESSIAN_AGGREGATION}_${EVAL_PROFILE}}"
@@ -76,6 +79,12 @@ done
 if [ -n "${OBR_BACKEND_NAME}" ]; then
   GENERATOR_ARGS+=(--obr-backend-name "${OBR_BACKEND_NAME}")
 fi
+if [ -n "${OBR_W_SYMMETRIC}" ]; then
+  GENERATOR_ARGS+=(--obr-w-symmetric "${OBR_W_SYMMETRIC}")
+fi
+if [ -n "${OBR_QEP_ALPHA}" ]; then
+  GENERATOR_ARGS+=(--obr-qep-alpha "${OBR_QEP_ALPHA}")
+fi
 if [ -n "${OBR_SPARSITY_RATIO}" ]; then
   GENERATOR_ARGS+=(--obr-sparsity-ratio "${OBR_SPARSITY_RATIO}")
 fi
@@ -90,6 +99,9 @@ if [ -n "${WEIGHT_SCHEDULE_JSON}" ]; then
 fi
 if [ -n "${WEIGHT_SCHEDULE_TAG}" ]; then
   GENERATOR_ARGS+=(--weight-schedule-tag "${WEIGHT_SCHEDULE_TAG}")
+fi
+if [ -n "${FORCE_WEIGHT_SCHEDULE_SYMMETRIC}" ]; then
+  GENERATOR_ARGS+=(--force-weight-schedule-symmetric)
 fi
 if [ -n "${OBR_NO_WEIGHT_SCHEDULE}" ]; then
   GENERATOR_ARGS+=(--obr-no-weight-schedule)

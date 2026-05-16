@@ -37,16 +37,16 @@ def _validate_config(wrapper, kwargs: dict[str, Any]) -> None:
     quantizer = wrapper.quantizer
     bits = int(getattr(quantizer, "bits", 0))
     group_size = int(getattr(quantizer, "weight_groupsize", 0))
-    if bits != 4:
-        raise ValueError(f"eoq_joint1 requires w_bits=4, got {bits}")
+    if bits < 4:
+        raise ValueError(f"eoq_joint1 requires w_bits>=4, got {bits}")
     if not bool(getattr(quantizer, "sym", False)):
         raise ValueError("eoq_joint1 v1 requires strict symmetric scale-only quantization")
     if group_size <= 0:
         raise ValueError(f"eoq_joint1 requires group-wise scales, got group_size={group_size}")
     if int(kwargs.get("prune_n", 0)) != 4 or int(kwargs.get("prune_m", 0)) != 8:
         raise ValueError("eoq_joint1 v1 requires prune_n=4 and prune_m=8")
-    if float(kwargs.get("qep_alpha", 0.0)) != 0.0:
-        raise ValueError("eoq_joint1 v1 does not include the QEP cross term; set qep_alpha=0.0")
+    if float(kwargs.get("qep_alpha", 0.0)) != 0.0 and wrapper.qep_cross is None:
+        raise ValueError("eoq_joint1 QEP run requires collected qep_cross statistics")
     columns = int(wrapper.columns)
     if columns % 8 != 0:
         raise ValueError(f"eoq_joint1 requires columns divisible by 8, got {columns}")
@@ -95,8 +95,11 @@ def optimal_eoq_joint1(
         weight=wrapper.layer.weight.detach(),
         hessian=wrapper.H,
         scaler_row=wrapper.scaler_row,
+        qep_cross=wrapper.qep_cross,
+        qep_alpha=float(qep_alpha),
         backend_config=backend_config,
         group_size=group_size,
+        bits=bits,
         percdamp=float(percdamp),
         sparsity_ratio=float(sparsity_ratio),
         prune_n=int(prune_n),

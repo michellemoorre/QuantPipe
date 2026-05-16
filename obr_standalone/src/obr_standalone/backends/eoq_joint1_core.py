@@ -11,12 +11,11 @@ from typing import Any
 
 import torch
 
-from ..obr_math import hessian_nm_pruning, wanda_pruning
+from ..obr_math import hessian_nm_pruning, qep_linear_term, resolve_qep_prune_weight, wanda_pruning
 from ._pcg_hvp_helpers import masked_pcg_solve_buffered, resolve_preconditioner_inv
 
 
 BACKEND_NAME = "eoq_joint1"
-_NONZERO_INT4_CODES = (-7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7)
 
 
 @dataclass(frozen=True)
@@ -31,16 +30,23 @@ def prepare_weight_and_hessian(
     hessian: torch.Tensor,
     *,
     percdamp: float,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    qep_cross: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, Any]]:
     W = weight.detach().float().clone()
     H = hessian.detach().float()
     dead = H.diagonal() == 0
     H = H.clone()
     H.diagonal().masked_fill_(dead, 1)
     W.mul_((~dead).to(dtype=W.dtype).unsqueeze(0))
+    prepared_qep_cross = None
+    if qep_cross is not None:
+        prepared_qep_cross = qep_cross.detach().float().clone()
+        alive = (~dead).to(dtype=prepared_qep_cross.dtype)
+        prepared_qep_cross.mul_(alive.unsqueeze(0))
+        prepared_qep_cross.mul_(alive.unsqueeze(1))
     damp = float(percdamp) * torch.mean(torch.diag(H))
     H.add_(damp * torch.eye(H.size(0), device=H.device, dtype=H.dtype))
-    return W, H, {
+    return W, H, prepared_qep_cross, {
         "dead_columns": int(dead.sum().item()),
         "damp": float(damp.item()),
         "diag_mean_after_dead_fill": float(torch.mean(torch.diag(H)).item()),
@@ -329,6 +335,9 @@ def _oracle_candidate_values(
     scales: torch.Tensor,
     group_size: int,
     *,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     target_mode: str,
     h_blocks: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -336,7 +345,7 @@ def _oracle_candidate_values(
     rows, columns = W.shape
     groups = columns // block
     scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    residual = _objective_residual(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha)
     q_current = quantized.to(dtype=W.dtype)
 
     mode = _normalize_oracle_target_mode(target_mode)
@@ -359,7 +368,7 @@ def _oracle_candidate_values(
         ).squeeze(-1)
         target = (q_current_g - correction).reshape(rows, columns).to(dtype=W.dtype)
 
-    candidate_codes = _nearest_nonzero_codes(target / scale_expanded)
+    candidate_codes = _nearest_nonzero_codes(target / scale_expanded, bits=bits)
     q_candidate = scale_expanded * candidate_codes
     q_swap = torch.where(mask.bool(), q_current, q_candidate)
     return q_swap, q_candidate, residual
@@ -397,6 +406,9 @@ def _oracle_delta_loss_table(
     *,
     patterns: torch.Tensor | None = None,
     h_blocks: torch.Tensor | None = None,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     target_mode: str = "raw",
     include_recode_stats: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, dict[str, float]]:
@@ -425,6 +437,9 @@ def _oracle_delta_loss_table(
         quantized,
         scales,
         group_size,
+        bits=bits,
+        qep_term=qep_term,
+        qep_alpha=qep_alpha,
         target_mode=target_mode,
         h_blocks=h_blocks,
     )
@@ -511,6 +526,9 @@ def _oracle_subset_diagnostics(
     row_batch_size: int,
     eps: float,
     subset_temperature: float,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     target_mode: str = "raw",
 ) -> dict[str, float | int | None]:
     block = 8
@@ -553,6 +571,9 @@ def _oracle_subset_diagnostics(
                 group_size,
                 patterns=patterns,
                 h_blocks=h_blocks,
+                bits=bits,
+                qep_term=qep_term[row_slice] if qep_term is not None else None,
+                qep_alpha=qep_alpha,
                 target_mode=target_mode,
                 include_recode_stats=True,
             )
@@ -626,6 +647,8 @@ def _pcg_delta(
     pcg_iters: int,
     preconditioner_inv: torch.Tensor | None,
     row_batch_size: int,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if rows is None:
@@ -640,6 +663,8 @@ def _pcg_delta(
         keep_mask_f = keep_mask.to(dtype=W.dtype)
         pruned_weights = W[row_idx] * (~keep_mask).to(dtype=W.dtype)
         rhs = pruned_weights.matmul(H)
+        if qep_term is not None and float(qep_alpha) != 0.0:
+            rhs = rhs - float(qep_alpha) * qep_term[row_idx].to(device=W.device, dtype=W.dtype)
         rhs.mul_(keep_mask_f)
         out[start:end] = masked_pcg_solve_buffered(
             H,
@@ -667,6 +692,8 @@ def _exact_delta_full(
     H: torch.Tensor,
     mask: torch.Tensor,
     *,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     progress_label: str,
 ) -> torch.Tensor:
     rows, columns = W.shape
@@ -682,6 +709,8 @@ def _exact_delta_full(
         h_ii = H[retained[:, None], retained[None, :]]
         h_iz = H[retained[:, None], pruned[None, :]]
         rhs = h_iz.matmul(W[row, pruned])
+        if qep_term is not None and float(qep_alpha) != 0.0:
+            rhs = rhs - float(qep_alpha) * qep_term[row, retained].to(dtype=rhs.dtype)
         delta[row, retained] = _safe_cholesky_solve(h_ii, rhs)
         if row and row % 64 == 0:
             elapsed = time.perf_counter() - started
@@ -696,47 +725,68 @@ def _expand_group_values(values: torch.Tensor, group_size: int) -> torch.Tensor:
     return values.repeat_interleave(group_size, dim=1)
 
 
+def _max_nonzero_code(bits: int) -> int:
+    bits = int(bits)
+    if bits < 2:
+        raise ValueError(f"EOQ requires at least 2 weight bits, got {bits}")
+    return (1 << (bits - 1)) - 1
+
+
+def _nonzero_codes_tuple(bits: int) -> tuple[int, ...]:
+    max_code = _max_nonzero_code(bits)
+    return (*range(-max_code, 0), *range(1, max_code + 1))
+
+
 @torch.no_grad()
-def _initial_scales(target: torch.Tensor, mask: torch.Tensor, group_size: int) -> torch.Tensor:
+def _initial_scales(
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    group_size: int,
+    *,
+    bits: int,
+) -> torch.Tensor:
     rows, columns = target.shape
     groups = columns // group_size
     grouped = target.abs().reshape(rows, groups, group_size)
     grouped_mask = mask.reshape(rows, groups, group_size)
     active_abs = grouped.masked_fill(~grouped_mask, 0)
     max_abs = active_abs.amax(dim=-1).clamp_min(1e-6)
-    return max_abs / 7.0
+    return max_abs / float(_max_nonzero_code(bits))
 
 
-def _nearest_nonzero_codes(values: torch.Tensor) -> torch.Tensor:
-    codes = torch.tensor(_NONZERO_INT4_CODES, device=values.device, dtype=values.dtype)
+def _nearest_nonzero_codes(values: torch.Tensor, *, bits: int = 4) -> torch.Tensor:
+    codes = torch.tensor(_nonzero_codes_tuple(bits), device=values.device, dtype=values.dtype)
     nearest = torch.argmin((values.unsqueeze(-1) - codes).abs(), dim=-1)
     return codes[nearest]
 
 
-def _nonzero_codebook(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    return torch.tensor(_NONZERO_INT4_CODES, device=device, dtype=dtype)
+def _nonzero_codebook(device: torch.device, dtype: torch.dtype, *, bits: int = 4) -> torch.Tensor:
+    return torch.tensor(_nonzero_codes_tuple(bits), device=device, dtype=dtype)
 
 
-def _nonzero_code_indices(codes: torch.Tensor) -> torch.Tensor:
+def _nonzero_code_indices(codes: torch.Tensor, *, bits: int = 4) -> torch.Tensor:
+    max_code = _max_nonzero_code(bits)
     rounded = codes.round().to(dtype=torch.long)
-    indices = torch.where(rounded < 0, rounded + 7, rounded + 6)
-    return indices.clamp(min=0, max=len(_NONZERO_INT4_CODES) - 1)
+    indices = torch.where(rounded < 0, rounded + max_code, rounded + max_code - 1)
+    return indices.clamp(min=0, max=(2 * max_code) - 1)
 
 
 def _code_neighbor_offsets(device: torch.device) -> torch.Tensor:
     return torch.tensor(list(product((-1, 0, 1), repeat=4)), device=device, dtype=torch.long)
 
 
-def _soft_nonzero_codes(values: torch.Tensor, tau: float) -> torch.Tensor:
-    codes = torch.tensor(_NONZERO_INT4_CODES, device=values.device, dtype=values.dtype)
+def _soft_nonzero_codes(values: torch.Tensor, tau: float, *, bits: int = 4) -> torch.Tensor:
+    codes = torch.tensor(_nonzero_codes_tuple(bits), device=values.device, dtype=values.dtype)
     logits = -((values.unsqueeze(-1) - codes) ** 2) / (2.0 * max(float(tau), 1e-6) ** 2)
     probs = torch.softmax(logits, dim=-1)
     return (probs * codes).sum(dim=-1)
 
 
-def _ste_nonzero_codes(values: torch.Tensor, tau: float) -> torch.Tensor:
-    hard = _nearest_nonzero_codes(values)
-    soft = _soft_nonzero_codes(values, tau)
+def _ste_nonzero_codes(values: torch.Tensor, tau: float, *, bits: int = 4) -> torch.Tensor:
+    hard = _nearest_nonzero_codes(values, bits=bits)
+    if int(bits) > 4:
+        return hard
+    soft = _soft_nonzero_codes(values, tau, bits=bits)
     return hard + soft - soft.detach()
 
 
@@ -746,9 +796,11 @@ def _quantize_nonzero(
     mask: torch.Tensor,
     scales: torch.Tensor,
     group_size: int,
+    *,
+    bits: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
-    codes = _nearest_nonzero_codes(target / scale_expanded)
+    codes = _nearest_nonzero_codes(target / scale_expanded, bits=bits)
     codes = codes * mask.to(dtype=target.dtype)
     quantized = scale_expanded * codes
     return quantized, codes
@@ -768,6 +820,33 @@ def _h_loss(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> torch.Tensor:
     return 0.5 * (error.matmul(H.float()) * error).sum()
 
 
+def _objective_loss(
+    W: torch.Tensor,
+    Q: torch.Tensor,
+    H: torch.Tensor,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
+) -> torch.Tensor:
+    loss = _h_loss(W, Q, H)
+    if qep_term is not None and float(qep_alpha) != 0.0:
+        error = Q.float() - W.float()
+        loss = loss + float(qep_alpha) * (error * qep_term.float()).sum()
+    return loss
+
+
+def _objective_residual(
+    W: torch.Tensor,
+    Q: torch.Tensor,
+    H: torch.Tensor,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
+) -> torch.Tensor:
+    residual = (Q.float() - W.float()).matmul(H.float())
+    if qep_term is not None and float(qep_alpha) != 0.0:
+        residual = residual + float(qep_alpha) * qep_term.float()
+    return residual.to(dtype=W.dtype)
+
+
 @torch.no_grad()
 def _scale_refit(
     W: torch.Tensor,
@@ -778,6 +857,8 @@ def _scale_refit(
     group_size: int,
     *,
     sweeps: int,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     scales = scales.clone().clamp_min(1e-8)
     codes = codes.to(dtype=W.dtype) * mask.to(dtype=W.dtype)
@@ -796,6 +877,10 @@ def _scale_refit(
             denom = (v_h[:, start:end] * v).sum(dim=1).clamp_min(eps)
             old_scale = scales[:, group]
             numerator = (v_h * residual).sum(dim=1) + old_scale * denom
+            if qep_term is not None and float(qep_alpha) != 0.0:
+                numerator = numerator - float(qep_alpha) * (
+                    v * qep_term[:, start:end].to(device=W.device, dtype=W.dtype)
+                ).sum(dim=1)
             new_scale = (numerator / denom).clamp_min(1e-8)
             delta_scale = new_scale - old_scale
             Q[:, start:end].add_(delta_scale[:, None] * v)
@@ -811,13 +896,15 @@ def _postquant_newton_target(
     quantized: torch.Tensor,
     *,
     mode: str,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     h_blocks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     normalized_mode = _normalize_postquant_polish_mode(mode)
     if normalized_mode == "none":
         raise ValueError("Postquant Newton target requires a non-none polish mode.")
     rows, columns = W.shape
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    residual = _objective_residual(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha)
     q_current = quantized.to(dtype=W.dtype)
     if normalized_mode == "postquant_diag_same_mask":
         h_diag = H.diagonal().to(device=W.device, dtype=W.dtype).clamp_min(1e-8)
@@ -854,12 +941,20 @@ def _postquant_residual_diagnostics(
     mask: torch.Tensor,
     delta: torch.Tensor,
     quantized: torch.Tensor,
+    *,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> dict[str, float]:
     mask_f = mask.to(device=W.device, dtype=torch.float32)
     h = H.float()
     e_cont = mask_f * delta.float() - (1.0 - mask_f) * W.float()
-    r_cont_active = e_cont.matmul(h) * mask_f
+    r_cont = e_cont.matmul(h)
     r_full = (quantized.float() - W.float()).matmul(h)
+    if qep_term is not None and float(qep_alpha) != 0.0:
+        qep = float(qep_alpha) * qep_term.float()
+        r_cont = r_cont + qep
+        r_full = r_full + qep
+    r_cont_active = r_cont * mask_f
     r_quant_active = r_full * mask_f
     full_norm = torch.linalg.vector_norm(r_full).clamp_min(torch.finfo(torch.float32).eps)
     cont_norm = torch.linalg.vector_norm(r_cont_active)
@@ -889,6 +984,9 @@ def _postquant_same_mask_polish(
     steps: int,
     scale_refit_sweeps: int,
     accept_if_improves: bool,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, Any]]:
     normalized_mode = _normalize_postquant_polish_mode(mode)
     current_quantized = quantized.detach().clone()
@@ -896,7 +994,9 @@ def _postquant_same_mask_polish(
     current_scales = scales.detach().clone().clamp_min(1e-8)
     initial_codes = current_codes.detach().clone()
     initial_scales = current_scales.detach().clone()
-    initial_loss = float(_h_loss(W, current_quantized, H).item())
+    initial_loss = float(
+        _objective_loss(W, current_quantized, H, qep_term=qep_term, qep_alpha=qep_alpha).item()
+    )
     current_loss = initial_loss
     stats: dict[str, Any] = {
         "postquant_polish_mode": normalized_mode,
@@ -928,10 +1028,12 @@ def _postquant_same_mask_polish(
             H,
             current_quantized,
             mode=normalized_mode,
+            qep_term=qep_term,
+            qep_alpha=qep_alpha,
             h_blocks=h_blocks,
         )
         expanded_scales = _expand_group_values(current_scales, group_size).clamp_min(1e-8)
-        proposal_codes = _nearest_nonzero_codes(target / expanded_scales) * mask_f
+        proposal_codes = _nearest_nonzero_codes(target / expanded_scales, bits=bits) * mask_f
         proposal_scales, proposal_quantized = _scale_refit(
             W,
             H,
@@ -940,8 +1042,18 @@ def _postquant_same_mask_polish(
             current_scales,
             group_size,
             sweeps=scale_refit_sweeps,
+            qep_term=qep_term,
+            qep_alpha=qep_alpha,
         )
-        proposal_loss = float(_h_loss(W, proposal_quantized, H).item())
+        proposal_loss = float(
+            _objective_loss(
+                W,
+                proposal_quantized,
+                H,
+                qep_term=qep_term,
+                qep_alpha=qep_alpha,
+            ).item()
+        )
         if accept_if_improves and proposal_loss > current_loss + 1e-8:
             break
         current_quantized = proposal_quantized.detach().clone()
@@ -979,9 +1091,11 @@ def _postquant_pre_refit_state(
     delta: torch.Tensor,
     scales: torch.Tensor,
     group_size: int,
+    *,
+    bits: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     target = mask.to(dtype=W.dtype) * (W + delta)
-    return _quantize_nonzero(target, mask, scales, group_size)
+    return _quantize_nonzero(target, mask, scales, group_size, bits=bits)
 
 
 @torch.no_grad()
@@ -1020,9 +1134,10 @@ def _active_code_kkt_diagnostics(
     residual: torch.Tensor,
     group_size: int,
     *,
+    bits: int = 4,
     eps: float = 1e-12,
 ) -> dict[str, float]:
-    codebook = _nonzero_codebook(codes.device, codes.dtype)
+    codebook = _nonzero_codebook(codes.device, codes.dtype, bits=bits)
     active = mask.bool()
     if not bool(active.any().item()):
         return {
@@ -1039,13 +1154,13 @@ def _active_code_kkt_diagnostics(
     h_diag = H.diagonal().to(device=codes.device, dtype=scale_expanded.dtype).reshape(1, -1)
     delta_loss = residual.to(dtype=scale_expanded.dtype).unsqueeze(-1) * deltas
     delta_loss = delta_loss + 0.5 * h_diag.unsqueeze(-1) * deltas * deltas
-    current_idx = _nonzero_code_indices(codes)
+    current_idx = _nonzero_code_indices(codes, bits=bits)
     delta_loss.scatter_(-1, current_idx.unsqueeze(-1), 0.0)
     best_delta = delta_loss.min(dim=-1).values[active]
     best_gain = torch.clamp(-best_delta, min=0.0)
 
     previous_idx = (current_idx - 1).clamp_min(0)
-    next_idx = (current_idx + 1).clamp_max(len(_NONZERO_INT4_CODES) - 1)
+    next_idx = (current_idx + 1).clamp_max(_nonzero_codebook(codes.device, codes.dtype, bits=bits).numel() - 1)
     adjacent_idx = torch.stack((previous_idx, next_idx), dim=-1)
     adjacent_delta = delta_loss.gather(-1, adjacent_idx).min(dim=-1).values[active]
     adjacent_gain = torch.clamp(-adjacent_delta, min=0.0)
@@ -1054,7 +1169,9 @@ def _active_code_kkt_diagnostics(
         "active_code_improvable_frac": float((best_delta < -float(eps)).float().mean().item()),
         "active_code_best_gain_sum": float(best_gain.sum().item()),
         "active_code_adjacent_gain_sum": float(adjacent_gain.sum().item()),
-        "active_code_saturation_frac": float((active_codes.abs() == 7).float().mean().item()),
+        "active_code_saturation_frac": float(
+            (active_codes.abs() == _max_nonzero_code(bits)).float().mean().item()
+        ),
         "active_code_margin_median": float(torch.quantile(best_delta.float(), 0.50).item()),
         "active_code_gain_p99": float(torch.quantile(best_gain.float(), 0.99).item()),
     }
@@ -1071,6 +1188,9 @@ def _fixed_mask_block_code_candidates(
     group_size: int,
     *,
     row_batch_size: int,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     h_blocks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block = 8
@@ -1084,11 +1204,11 @@ def _fixed_mask_block_code_candidates(
     else:
         h_blocks = h_blocks.to(device=W.device, dtype=torch.float32)
     offsets = _code_neighbor_offsets(W.device)
-    codebook = _nonzero_codebook(W.device, W.dtype)
+    codebook = _nonzero_codebook(W.device, W.dtype, bits=bits)
     best_delta = torch.empty((rows, groups), device=W.device, dtype=torch.float32)
     best_codes = torch.empty((rows, groups, block), device=W.device, dtype=W.dtype)
     scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    residual = _objective_residual(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha)
     batch_size = max(1, int(row_batch_size))
     for start in range(0, rows, batch_size):
         end = min(start + batch_size, rows)
@@ -1102,10 +1222,10 @@ def _fixed_mask_block_code_candidates(
         offset_by_coord = offset_by_coord.t().reshape(end - start, groups, block, -1)
         offset_by_coord = offset_by_coord.permute(0, 1, 3, 2)
         offset_by_coord = torch.where(mask_g.unsqueeze(2), offset_by_coord, 0)
-        current_idx = _nonzero_code_indices(codes_g)
+        current_idx = _nonzero_code_indices(codes_g, bits=bits)
         candidate_idx = (current_idx.unsqueeze(2) + offset_by_coord).clamp(
             min=0,
-            max=len(_NONZERO_INT4_CODES) - 1,
+            max=codebook.numel() - 1,
         )
         candidate_codes = codebook[candidate_idx] * mask_g.unsqueeze(2).to(dtype=W.dtype)
         d = (candidate_codes - codes_g.unsqueeze(2)) * scales_g.unsqueeze(2)
@@ -1131,6 +1251,9 @@ def _support70_candidates(
     group_size: int,
     *,
     row_batch_size: int,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     target_mode: str,
     h_blocks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1159,6 +1282,9 @@ def _support70_candidates(
             quantized[start:end],
             scales[start:end],
             group_size,
+            bits=bits,
+            qep_term=qep_term[start:end] if qep_term is not None else None,
+            qep_alpha=qep_alpha,
             target_mode=target_mode,
             h_blocks=h_blocks,
         )
@@ -1179,7 +1305,7 @@ def _support70_candidates(
             groups,
             block,
         )
-        batch_best_codes = _nearest_nonzero_codes(q_values / scale_values)
+        batch_best_codes = _nearest_nonzero_codes(q_values / scale_values, bits=bits)
         batch_best_codes = batch_best_codes * batch_best_mask.to(dtype=W.dtype)
         best_delta[start:end] = batch_best_delta.float()
         best_mask[start:end] = batch_best_mask.bool()
@@ -1201,10 +1327,13 @@ def _discrete_stationarity_diagnostics(
     row_batch_size: int,
     reference_zero_loss: float,
     support_target_mode: str,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     eps: float = 1e-12,
     prefix: str = "",
 ) -> dict[str, float]:
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    residual = _objective_residual(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha)
     h_blocks = torch.stack(
         [H[start : start + 8, start : start + 8] for start in range(0, W.shape[1], 8)],
         dim=0,
@@ -1219,6 +1348,7 @@ def _discrete_stationarity_diagnostics(
             scales,
             residual,
             group_size,
+            bits=bits,
             eps=eps,
         )
     )
@@ -1239,6 +1369,9 @@ def _discrete_stationarity_diagnostics(
         scales,
         group_size,
         row_batch_size=row_batch_size,
+        bits=bits,
+        qep_term=qep_term,
+        qep_alpha=qep_alpha,
         h_blocks=h_blocks,
     )
     block_gain = torch.clamp(-block_delta, min=0.0)
@@ -1264,6 +1397,9 @@ def _discrete_stationarity_diagnostics(
         scales,
         group_size,
         row_batch_size=row_batch_size,
+        bits=bits,
+        qep_term=qep_term,
+        qep_alpha=qep_alpha,
         target_mode=support_target_mode,
         h_blocks=h_blocks.to(dtype=W.dtype),
     )
@@ -1340,6 +1476,9 @@ def _discrete_polish_once(
     support_target_mode: str,
     current_loss: float,
     accept_if_improves: bool,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, float | int]]:
     h_blocks = torch.stack(
@@ -1356,6 +1495,9 @@ def _discrete_polish_once(
             scales,
             group_size,
             row_batch_size=row_batch_size,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_alpha,
             h_blocks=h_blocks,
         )
         candidate_mask = None
@@ -1369,6 +1511,9 @@ def _discrete_polish_once(
             scales,
             group_size,
             row_batch_size=row_batch_size,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_alpha,
             target_mode=support_target_mode,
             h_blocks=h_blocks.to(dtype=W.dtype),
         )
@@ -1401,8 +1546,18 @@ def _discrete_polish_once(
             scales,
             group_size,
             sweeps=scale_refit_sweeps,
+            qep_term=qep_term,
+            qep_alpha=qep_alpha,
         )
-        proposed_loss = float(_h_loss(W, proposed_quantized, H).item())
+        proposed_loss = float(
+            _objective_loss(
+                W,
+                proposed_quantized,
+                H,
+                qep_term=qep_term,
+                qep_alpha=qep_alpha,
+            ).item()
+        )
         if (not accept_if_improves) or proposed_loss <= current_loss + 1e-8:
             return (
                 proposed_mask,
@@ -1444,6 +1599,9 @@ def _discrete_polish(
     scale_refit_sweeps: int,
     support_target_mode: str,
     accept_if_improves: bool,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, Any]]:
     normalized_mode = _normalize_discrete_polish_mode(mode)
     current_mask = mask.detach().bool().clone()
@@ -1452,7 +1610,9 @@ def _discrete_polish(
     current_scales = scales.detach().clone()
     initial_mask = current_mask.detach().clone()
     initial_codes = current_codes.detach().clone()
-    initial_loss = float(_h_loss(W, current_quantized, H).item())
+    initial_loss = float(
+        _objective_loss(W, current_quantized, H, qep_term=qep_term, qep_alpha=qep_alpha).item()
+    )
     current_loss = initial_loss
     stats: dict[str, Any] = {
         "discrete_polish_mode": normalized_mode,
@@ -1508,6 +1668,9 @@ def _discrete_polish(
                 support_target_mode=support_target_mode,
                 current_loss=current_loss,
                 accept_if_improves=accept_if_improves,
+                bits=bits,
+                qep_term=qep_term,
+                qep_alpha=qep_alpha,
             )
             per_mode_stats.update(sub_stats)
             accepted_blocks = int(sub_stats.get(f"discrete_{submode}_accepted_blocks", 0))
@@ -1559,10 +1722,13 @@ def _evaluate_mask(
     group_size: int,
     *,
     scale_refit_sweeps: int,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
     target = mask.to(dtype=W.dtype) * (W + delta)
-    scales = _initial_scales(target, mask, group_size)
-    _q_initial, codes = _quantize_nonzero(target, mask, scales, group_size)
+    scales = _initial_scales(target, mask, group_size, bits=bits)
+    _q_initial, codes = _quantize_nonzero(target, mask, scales, group_size, bits=bits)
     scales, quantized = _scale_refit(
         W,
         H,
@@ -1571,8 +1737,12 @@ def _evaluate_mask(
         scales,
         group_size,
         sweeps=scale_refit_sweeps,
+        qep_term=qep_term,
+        qep_alpha=qep_alpha,
     )
-    return quantized, codes, scales, float(_h_loss(W, quantized, H).item())
+    return quantized, codes, scales, float(
+        _objective_loss(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha).item()
+    )
 
 
 @torch.no_grad()
@@ -1585,9 +1755,12 @@ def _evaluate_mask_with_scales(
     group_size: int,
     *,
     scale_refit_sweeps: int,
+    bits: int = 4,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
     target = mask.to(dtype=W.dtype) * (W + delta)
-    quantized, codes = _quantize_nonzero(target, mask, scales, group_size)
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size, bits=bits)
     scales, quantized = _scale_refit(
         W,
         H,
@@ -1596,8 +1769,12 @@ def _evaluate_mask_with_scales(
         scales,
         group_size,
         sweeps=scale_refit_sweeps,
+        qep_term=qep_term,
+        qep_alpha=qep_alpha,
     )
-    return quantized, codes, scales, float(_h_loss(W, quantized, H).item())
+    return quantized, codes, scales, float(
+        _objective_loss(W, quantized, H, qep_term=qep_term, qep_alpha=qep_alpha).item()
+    )
 
 
 def _tau_at_step(start: float, end: float, step: int, total_steps: int) -> float:
@@ -1675,6 +1852,8 @@ def _training_candidate(
     rows: torch.Tensor,
     *,
     mode: str,
+    qep_term: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     hard = hard_mask[rows].bool()
     y_active = W[rows] + batch_delta
@@ -1687,6 +1866,8 @@ def _training_candidate(
     hard_f = hard.to(dtype=W.dtype)
     e_cont = hard_f * batch_delta - (1.0 - hard_f) * W[rows]
     g_cont = e_cont.matmul(H)
+    if qep_term is not None and float(qep_alpha) != 0.0:
+        g_cont = g_cont + float(qep_alpha) * qep_term[rows].to(device=W.device, dtype=W.dtype)
     h_diag = H.diagonal().clamp_min(1e-8)
     y_inactive = -g_cont / h_diag
     candidate = torch.where(hard, y_active, y_inactive)
@@ -1699,6 +1880,8 @@ def _inactive_target_stats(
     inactive_target: torch.Tensor,
     hard: torch.Tensor,
     scales: torch.Tensor,
+    *,
+    bits: int = 4,
 ) -> dict[str, float]:
     inactive = ~hard.bool()
     if not bool(inactive.any().item()):
@@ -1707,11 +1890,11 @@ def _inactive_target_stats(
             "inactive_y_add_rms": 0.0,
         }
     inactive_u = (candidate / scales)[inactive]
-    inactive_codes = _nearest_nonzero_codes(inactive_u)
+    inactive_codes = _nearest_nonzero_codes(inactive_u, bits=bits)
     inactive_values = inactive_target[inactive]
     return {
         "inactive_code_saturation_rate": float(
-            (inactive_codes.abs() == 7).float().mean().item()
+            (inactive_codes.abs() == _max_nonzero_code(bits)).float().mean().item()
         ),
         "inactive_y_add_rms": float(inactive_values.pow(2).mean().sqrt().item()),
     }
@@ -1722,8 +1905,11 @@ def run_eoq_joint1_tensors(
     weight: torch.Tensor,
     hessian: torch.Tensor,
     scaler_row: torch.Tensor,
+    qep_cross: torch.Tensor | None = None,
+    qep_alpha: float = 0.0,
     backend_config: Any,
     group_size: int,
+    bits: int = 4,
     percdamp: float = 0.01,
     sparsity_ratio: float = 0.5,
     prune_n: int = 4,
@@ -1735,7 +1921,18 @@ def run_eoq_joint1_tensors(
     debug_sync: bool = False,
 ) -> EOQJoint1TensorResult:
     started = time.perf_counter()
-    W, H, prep_stats = prepare_weight_and_hessian(weight, hessian, percdamp=percdamp)
+    W, H, qep_cross, prep_stats = prepare_weight_and_hessian(
+        weight,
+        hessian,
+        percdamp=percdamp,
+        qep_cross=qep_cross,
+    )
+    qep_scale = float(qep_alpha)
+    qep_term = None
+    mask_weight = W
+    if qep_cross is not None and qep_scale != 0.0:
+        qep_term = qep_linear_term(W, qep_cross).to(device=W.device, dtype=W.dtype)
+        mask_weight, _qep_dense_delta = resolve_qep_prune_weight(W, H, qep_term, qep_scale)
     scaler = scaler_row.detach().to(device=W.device, dtype=W.dtype)
     rows, columns = W.shape
     row_batch_size = max(1, int(backend_config.eoq_row_batch_size))
@@ -1806,7 +2003,7 @@ def run_eoq_joint1_tensors(
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
-        W,
+        mask_weight,
         H,
         scaler,
         sparsity_ratio=float(sparsity_ratio),
@@ -1825,6 +2022,8 @@ def run_eoq_joint1_tensors(
         pcg_iters=pcg_iters,
         preconditioner_inv=preconditioner_inv,
         row_batch_size=row_batch_size,
+        qep_term=qep_term,
+        qep_alpha=qep_scale,
     )
     _initial_pcg_q, _initial_pcg_codes, initial_scales, initial_pcg_loss = _evaluate_mask(
         W,
@@ -1833,6 +2032,9 @@ def run_eoq_joint1_tensors(
         initial_pcg_delta,
         group_size,
         scale_refit_sweeps=scale_refit_sweeps,
+        bits=bits,
+        qep_term=qep_term,
+        qep_alpha=qep_scale,
     )
     pcg_s = time.perf_counter() - pcg_start
 
@@ -1844,6 +2046,8 @@ def run_eoq_joint1_tensors(
             W,
             H,
             initial_mask,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
             progress_label=progress_label,
         )
         _initial_exact_q, _initial_exact_codes, _initial_exact_scales, initial_exact_loss = (
@@ -1854,6 +2058,9 @@ def run_eoq_joint1_tensors(
                 initial_exact_delta,
                 group_size,
                 scale_refit_sweeps=scale_refit_sweeps,
+                bits=bits,
+                qep_term=qep_term,
+                qep_alpha=qep_scale,
             )
         )
         exact_s = time.perf_counter() - exact_start
@@ -1930,6 +2137,8 @@ def run_eoq_joint1_tensors(
                     pcg_iters=pcg_iters,
                     preconditioner_inv=preconditioner_inv,
                     row_batch_size=row_batch_size,
+                    qep_term=qep_term,
+                    qep_alpha=qep_scale,
                     rows=row_idx,
                 )
             batch_hard = full_hard_mask[row_idx]
@@ -1937,10 +2146,16 @@ def run_eoq_joint1_tensors(
             scales = _expand_group_values(scale_groups, group_size).clamp_min(1e-8)
             with torch.no_grad():
                 target = batch_hard.to(dtype=W.dtype) * (W[row_idx] + batch_delta)
-                hard_codes = _nearest_nonzero_codes(target / scales.detach())
+                hard_codes = _nearest_nonzero_codes(target / scales.detach(), bits=bits)
                 hard_codes = hard_codes * batch_hard.to(dtype=W.dtype)
             quantized = scales * hard_codes
-            scale_loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
+            scale_loss = _objective_loss(
+                W[row_idx],
+                quantized,
+                H,
+                qep_term=qep_term[row_idx] if qep_term is not None else None,
+                qep_alpha=qep_scale,
+            ) / float(row_idx.numel())
             with torch.no_grad():
                 candidate, _candidate_hard, inactive_target = _training_candidate(
                     W,
@@ -1949,12 +2164,15 @@ def run_eoq_joint1_tensors(
                     batch_delta,
                     row_idx,
                     mode=inactive_target_mode,
+                    qep_term=qep_term,
+                    qep_alpha=qep_scale,
                 )
                 inactive_stats = _inactive_target_stats(
                     candidate,
                     inactive_target,
                     batch_hard,
                     scales.detach(),
+                    bits=bits,
                 )
                 delta_loss, current_idx, current_delta_abs_max, _linear, _recode_stats = (
                     _oracle_delta_loss_table(
@@ -1967,6 +2185,9 @@ def run_eoq_joint1_tensors(
                         group_size,
                         patterns=subset_patterns,
                         h_blocks=oracle_h_blocks,
+                        bits=bits,
+                        qep_term=qep_term[row_idx] if qep_term is not None else None,
+                        qep_alpha=qep_scale,
                         target_mode=oracle_target_mode,
                     )
                 )
@@ -2027,6 +2248,8 @@ def run_eoq_joint1_tensors(
                     pcg_iters=pcg_iters,
                     preconditioner_inv=preconditioner_inv,
                     row_batch_size=row_batch_size,
+                    qep_term=qep_term,
+                    qep_alpha=qep_scale,
                     rows=row_idx,
                 )
             scales = _expand_group_values(log_scales[row_idx].exp(), group_size).clamp_min(1e-8)
@@ -2038,12 +2261,15 @@ def run_eoq_joint1_tensors(
                     batch_delta,
                     row_idx,
                     mode=inactive_target_mode,
+                    qep_term=qep_term,
+                    qep_alpha=qep_scale,
                 )
                 inactive_stats = _inactive_target_stats(
                     candidate,
                     inactive_target,
                     batch_hard,
                     scales.detach(),
+                    bits=bits,
                 )
             tau = _tau_at_step(
                 float(backend_config.eoq_tau_start),
@@ -2052,9 +2278,15 @@ def run_eoq_joint1_tensors(
                 steps,
             )
             u = candidate / scales
-            codes = _ste_nonzero_codes(u, tau)
+            codes = _ste_nonzero_codes(u, tau, bits=bits)
             quantized = relaxed_mask * scales * codes
-            loss = _h_loss(W[row_idx], quantized, H) / float(row_idx.numel())
+            loss = _objective_loss(
+                W[row_idx],
+                quantized,
+                H,
+                qep_term=qep_term[row_idx] if qep_term is not None else None,
+                qep_alpha=qep_scale,
+            ) / float(row_idx.numel())
         loss.backward()
         mask_grad_norm = _grad_norm(logits.grad)
         scale_grad_norm = _grad_norm(log_scales.grad)
@@ -2128,6 +2360,8 @@ def run_eoq_joint1_tensors(
                         pcg_iters=pcg_iters,
                         preconditioner_inv=preconditioner_inv,
                         row_batch_size=row_batch_size,
+                        qep_term=qep_term,
+                        qep_alpha=qep_scale,
                     )
                     _trace_q, _trace_codes, _trace_scales, hard_loss = _evaluate_mask_with_scales(
                         W,
@@ -2137,6 +2371,9 @@ def run_eoq_joint1_tensors(
                         current_scales,
                         group_size,
                         scale_refit_sweeps=scale_refit_sweeps,
+                        bits=bits,
+                        qep_term=qep_term,
+                        qep_alpha=qep_scale,
                     )
                     trace_row.update(
                         {
@@ -2216,6 +2453,8 @@ def run_eoq_joint1_tensors(
             pcg_iters=pcg_iters,
             preconditioner_inv=preconditioner_inv,
             row_batch_size=row_batch_size,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
         final_quantized, final_codes, final_scales, final_loss = _evaluate_mask_with_scales(
             W,
@@ -2225,6 +2464,9 @@ def run_eoq_joint1_tensors(
             best_scales,
             group_size,
             scale_refit_sweeps=scale_refit_sweeps,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
         final_s = time.perf_counter() - final_start
 
@@ -2242,6 +2484,9 @@ def run_eoq_joint1_tensors(
             steps=postquant_polish_steps,
             scale_refit_sweeps=scale_refit_sweeps,
             accept_if_improves=postquant_polish_accept,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
     )
     polish_s = time.perf_counter() - polish_start
@@ -2254,8 +2499,11 @@ def run_eoq_joint1_tensors(
             final_delta,
             best_scales,
             group_size,
+            bits=bits,
         )
-        pre_refit_loss = float(_h_loss(W, pre_refit_q, H).item())
+        pre_refit_loss = float(
+            _objective_loss(W, pre_refit_q, H, qep_term=qep_term, qep_alpha=qep_scale).item()
+        )
         discrete_pre_refit_stats = {
             "pre_refit_loss": pre_refit_loss,
             "pre_refit_loss_norm": _normalized_loss(pre_refit_loss, reference_zero_loss),
@@ -2273,6 +2521,9 @@ def run_eoq_joint1_tensors(
                 row_batch_size=discrete_diagnostics_row_batch_size,
                 reference_zero_loss=reference_zero_loss,
                 support_target_mode=discrete_support_target_mode,
+                bits=bits,
+                qep_term=qep_term,
+                qep_alpha=qep_scale,
                 prefix="pre_refit_",
             )
         )
@@ -2301,6 +2552,9 @@ def run_eoq_joint1_tensors(
         scale_refit_sweeps=scale_refit_sweeps,
         support_target_mode=discrete_support_target_mode,
         accept_if_improves=discrete_polish_accept,
+        bits=bits,
+        qep_term=qep_term,
+        qep_alpha=qep_scale,
     )
     discrete_s = time.perf_counter() - discrete_start
     if bool((best_mask != initial_mask).any().item()) and discrete_polish_mode != "none":
@@ -2311,6 +2565,8 @@ def run_eoq_joint1_tensors(
             pcg_iters=pcg_iters,
             preconditioner_inv=preconditioner_inv,
             row_batch_size=row_batch_size,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
 
     discrete_stats: dict[str, float] = {}
@@ -2327,6 +2583,9 @@ def run_eoq_joint1_tensors(
             row_batch_size=discrete_diagnostics_row_batch_size,
             reference_zero_loss=reference_zero_loss,
             support_target_mode=discrete_support_target_mode,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
 
     postquant_residual_stats: dict[str, float] = {}
@@ -2343,6 +2602,8 @@ def run_eoq_joint1_tensors(
             best_mask,
             final_delta,
             final_quantized,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
         )
 
     oracle_stats: dict[str, float | int | None] = {}
@@ -2362,6 +2623,9 @@ def run_eoq_joint1_tensors(
             row_batch_size=oracle_row_batch_size,
             eps=oracle_eps,
             subset_temperature=subset_temperature,
+            bits=bits,
+            qep_term=qep_term,
+            qep_alpha=qep_scale,
             target_mode=oracle_target_mode,
         )
         oracle_stats["oracle_best_gain_norm"] = _normalized_loss(
@@ -2390,7 +2654,10 @@ def run_eoq_joint1_tensors(
         exact_gap = initial_pcg_loss - initial_exact_loss
     stats = {
         "backend": BACKEND_NAME,
-        "strict_nonzero_int4": True,
+        "strict_nonzero_symmetric": True,
+        "nonzero_code_bits": int(bits),
+        "qep_alpha": float(qep_scale),
+        "qep_enabled": bool(qep_term is not None and qep_scale != 0.0),
         "loss_reference_zero": reference_zero_loss,
         "loss_initial_pcg_nonzero_refit": initial_pcg_loss,
         "loss_initial_exact_nonzero_refit": initial_exact_loss,

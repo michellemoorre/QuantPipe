@@ -52,6 +52,18 @@ def main() -> None:
     parser.add_argument("--obr-prune-m", type=int, default=None)
     parser.add_argument("--obr-backend-name", default=None)
     parser.add_argument(
+        "--obr-w-symmetric",
+        choices=["true", "false"],
+        default=None,
+        help="Override OBR compression.w_symmetric before applying any weight schedule.",
+    )
+    parser.add_argument(
+        "--obr-qep-alpha",
+        type=float,
+        default=None,
+        help="Override OBR compression.qep_alpha.",
+    )
+    parser.add_argument(
         "--obr-apply-weight-schedule",
         action="store_true",
         help=(
@@ -85,6 +97,14 @@ def main() -> None:
     )
     parser.add_argument("--weight-schedule-json", type=Path, default=None)
     parser.add_argument("--weight-schedule-tag", default=None)
+    parser.add_argument(
+        "--force-weight-schedule-symmetric",
+        action="store_true",
+        help=(
+            "Preserve schedule bit/group assignments, but force all schedule "
+            "weight specs to symmetric quantization."
+        ),
+    )
     parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
 
@@ -92,7 +112,11 @@ def main() -> None:
     variants = _load_variants(args.variant_manifest)
     selected = _select_variants(variants, args.variant or ["all"])
     schedule_override = (
-        _load_weight_schedule_json(args.weight_schedule_json, tag=args.weight_schedule_tag)
+        _load_weight_schedule_json(
+            args.weight_schedule_json,
+            tag=args.weight_schedule_tag,
+            force_symmetric=bool(args.force_weight_schedule_symmetric),
+        )
         if args.weight_schedule_json
         else None
     )
@@ -136,6 +160,8 @@ def main() -> None:
                 obr_prune_m=args.obr_prune_m,
                 obr_target_profile=args.obr_target_profile,
                 obr_backend_name=args.obr_backend_name,
+                obr_w_symmetric=args.obr_w_symmetric,
+                obr_qep_alpha=args.obr_qep_alpha,
                 obr_apply_weight_schedule=bool(args.obr_apply_weight_schedule),
                 obr_no_weight_schedule=bool(args.obr_no_weight_schedule),
                 schedule_override=schedule_override,
@@ -290,6 +316,8 @@ def _build_obr_config(
     obr_prune_m: int | None,
     obr_target_profile: str,
     obr_backend_name: str | None,
+    obr_w_symmetric: str | None,
+    obr_qep_alpha: float | None,
     obr_apply_weight_schedule: bool,
     obr_no_weight_schedule: bool,
     schedule_override: dict[str, Any] | None,
@@ -327,6 +355,10 @@ def _build_obr_config(
         compression_cfg["prune_n"] = int(obr_prune_n)
     if obr_prune_m is not None:
         compression_cfg["prune_m"] = int(obr_prune_m)
+    if obr_w_symmetric is not None:
+        compression_cfg["w_symmetric"] = obr_w_symmetric == "true"
+    if obr_qep_alpha is not None:
+        compression_cfg["qep_alpha"] = float(obr_qep_alpha)
     obr_cfg["compression"] = compression_cfg
     if obr_backend_name:
         backend_cfg = dict(obr_cfg.get("backend") or {})
@@ -377,6 +409,10 @@ def _build_obr_config(
     metadata["obr_target_profile"] = obr_target_profile
     if obr_backend_name:
         metadata["obr_backend_name"] = obr_backend_name
+    if obr_w_symmetric is not None:
+        metadata["obr_w_symmetric"] = obr_w_symmetric == "true"
+    if obr_qep_alpha is not None:
+        metadata["obr_qep_alpha"] = float(obr_qep_alpha)
     if isinstance(obr_cfg.get("weight_schedule"), dict):
         metadata["obr_applies_weight_schedule"] = True
     if obr_no_weight_schedule:
@@ -436,25 +472,31 @@ def _apply_obr_target_profile(
         quant_cfg["weight_schedule"] = schedule_cfg
 
 
-def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]:
+def _load_weight_schedule_json(
+    path: Path,
+    *,
+    tag: str | None,
+    force_symmetric: bool = False,
+) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         loaded = json.load(handle)
     modules = loaded.get("modules") if isinstance(loaded, dict) else None
     if not isinstance(modules, dict):
         raise ValueError(f"Expected {{'modules': {{...}}}} in {path}")
 
+    default_symmetric = True if force_symmetric else False
     grouped: dict[tuple[int, bool, int], list[str]] = {}
     for module_name, spec in modules.items():
         if not isinstance(spec, dict):
             raise ValueError(f"Invalid schedule entry for {module_name}: {spec!r}")
         n_bit = int(spec["n_bit"])
-        symmetric = bool(spec.get("symmetric", False))
+        symmetric = True if force_symmetric else bool(spec.get("symmetric", False))
         group_size = int(spec.get("group_size", 64))
         grouped.setdefault((n_bit, symmetric, group_size), []).append(str(module_name))
 
     groups: list[dict[str, Any]] = []
     for (n_bit, symmetric, group_size), module_names in sorted(grouped.items()):
-        if n_bit == 4 and not symmetric and group_size == 64:
+        if n_bit == 4 and symmetric == default_symmetric and group_size == 64:
             continue
         groups.append(
             {
@@ -481,7 +523,7 @@ def _load_weight_schedule_json(path: Path, *, tag: str | None) -> dict[str, Any]
         "default": {
             "weights": {
                 "n_bit": 4,
-                "symmetric": False,
+                "symmetric": default_symmetric,
                 "granularity": {
                     "type": "block",
                     "axis": 0,
