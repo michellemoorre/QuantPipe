@@ -320,6 +320,20 @@ def _bench_layer_permutations(
                 resolve_module=resolve_module,
                 torch_module=torch_module,
             )
+            d_scale, d_stats = _build_d_transform_scale(
+                perm_cfg,
+                perm=perm,
+                context=permutation_context,
+                torch_module=torch_module,
+            )
+            if d_scale is not None:
+                _apply_ffn_hidden_scale(
+                    layer,
+                    d_scale,
+                    resolve_module=resolve_module,
+                    torch_module=torch_module,
+                )
+                projection.update(d_stats)
             sync_device(torch_module.device(device))
 
             invariance = _compare_layers(
@@ -456,6 +470,23 @@ def _bench_layer_permutations(
                         ),
                         "wanda_projection_swap_score_gain_sum": _scalar_or_none(
                             projection.get("swap_score_gain_sum")
+                        ),
+                        "d_transform_kind": projection.get("d_transform_kind"),
+                        "d_transform_beta": _scalar_or_none(
+                            projection.get("d_transform_beta")
+                        ),
+                        "d_transform_clip": _scalar_or_none(
+                            projection.get("d_transform_clip")
+                        ),
+                        "d_transform_normalize": projection.get("d_transform_normalize"),
+                        "d_transform_scale_min": _scalar_or_none(
+                            projection.get("d_transform_scale_min")
+                        ),
+                        "d_transform_scale_p95": _scalar_or_none(
+                            projection.get("d_transform_scale_p95")
+                        ),
+                        "d_transform_scale_max": _scalar_or_none(
+                            projection.get("d_transform_scale_max")
                         ),
                     }
                 )
@@ -703,6 +734,29 @@ def _apply_ffn_permutation(
             up.bias.copy_(up.bias.index_select(0, perm))
         if getattr(gate, "bias", None) is not None:
             gate.bias.copy_(gate.bias.index_select(0, perm))
+
+
+def _apply_ffn_hidden_scale(
+    layer: Any,
+    scale: Any,
+    *,
+    resolve_module: Any,
+    torch_module: Any,
+) -> None:
+    up = resolve_module(layer, "mlp.up_proj")
+    down = resolve_module(layer, "mlp.down_proj")
+    if int(scale.numel()) != int(up.weight.shape[0]):
+        raise ValueError(
+            f"FFN hidden scale length mismatch: got {scale.numel()}, "
+            f"expected {up.weight.shape[0]}."
+        )
+    with torch_module.no_grad():
+        up_scale = scale.to(device=up.weight.device, dtype=up.weight.dtype).clamp_min(1.0e-12)
+        down_scale = scale.to(device=down.weight.device, dtype=down.weight.dtype).clamp_min(1.0e-12)
+        up.weight.mul_(up_scale[:, None])
+        if getattr(up, "bias", None) is not None:
+            up.bias.mul_(up_scale)
+        down.weight.div_(down_scale[None, :])
 
 
 def _validate_permutation_shapes(up: Any, gate: Any, down: Any, perm: Any) -> None:
@@ -1065,6 +1119,113 @@ def _initial_schur_group_permutation(
     raise ValueError(f"Unsupported Schur group permutation init: {init!r}")
 
 
+def _build_d_transform_scale(
+    cfg: dict[str, Any],
+    *,
+    perm: Any,
+    context: dict[str, Any],
+    torch_module: Any,
+) -> tuple[Any | None, dict[str, Any]]:
+    raw = cfg.get("d_transform")
+    if raw is None or raw is False:
+        return None, {}
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("d_transform must be a mapping, true, or omitted.")
+
+    kind = str(raw.get("kind") or raw.get("score") or "column_norm").lower()
+    normalize = str(raw.get("normalize") or raw.get("norm") or "global_median").lower()
+    beta = float(raw.get("beta", 0.5))
+    clip = float(raw.get("clip", raw.get("max", 2.0)))
+    group_size = int(raw.get("group_size", 64))
+    if clip <= 0.0:
+        raise ValueError(f"d_transform clip must be positive, got {clip}.")
+    if group_size <= 0:
+        raise ValueError(f"d_transform group_size must be positive, got {group_size}.")
+
+    down_weight = context.get("down_weight")
+    if down_weight is None:
+        raise RuntimeError("d_transform requires down_proj weight context.")
+    perm_cpu = perm.detach().to(device="cpu", dtype=torch_module.long)
+    W = down_weight.detach().to(device="cpu", dtype=torch_module.float32).index_select(1, perm_cpu)
+    score = W.pow(2).sum(dim=0).sqrt()
+
+    if kind in {"column_norm", "col_norm", "down_col_norm", "l2"}:
+        pass
+    elif kind in {"h_aware", "haware", "column_norm_hessian", "col_norm_hessian"}:
+        down_hessian = context.get("down_hessian")
+        if down_hessian is None:
+            raise RuntimeError(f"d_transform kind {kind!r} requires down_proj Hessian context.")
+        h_diag = (
+            down_hessian.detach()
+            .to(device="cpu", dtype=torch_module.float32)
+            .diagonal()
+            .index_select(0, perm_cpu)
+            .clamp_min(0.0)
+            .sqrt()
+        )
+        score = score * h_diag
+    else:
+        raise ValueError(f"Unsupported d_transform kind: {kind!r}")
+
+    score = score.clamp_min(1.0e-12)
+    reference = _d_transform_reference(
+        score,
+        normalize=normalize,
+        group_size=group_size,
+        torch_module=torch_module,
+    ).clamp_min(1.0e-12)
+    scale = (score / reference).pow(beta).clamp(1.0 / clip, clip)
+    scale = scale.to(dtype=torch_module.float32, device="cpu")
+    quantiles = torch_module.quantile(
+        scale,
+        torch_module.tensor([0.05, 0.50, 0.95], dtype=scale.dtype, device=scale.device),
+    )
+    stats = {
+        "d_transform_kind": str(kind),
+        "d_transform_beta": float(beta),
+        "d_transform_clip": float(clip),
+        "d_transform_normalize": str(normalize),
+        "d_transform_group_size": int(group_size),
+        "d_transform_scale_min": float(scale.min().item()),
+        "d_transform_scale_p05": float(quantiles[0].item()),
+        "d_transform_scale_p50": float(quantiles[1].item()),
+        "d_transform_scale_p95": float(quantiles[2].item()),
+        "d_transform_scale_max": float(scale.max().item()),
+        "d_transform_scale_mean": float(scale.mean().item()),
+    }
+    return scale, stats
+
+
+def _d_transform_reference(
+    score: Any,
+    *,
+    normalize: str,
+    group_size: int,
+    torch_module: Any,
+) -> Any:
+    if normalize in {"global", "global_median", "median"}:
+        return score.median().expand_as(score)
+    if normalize in {"g64", "group64", "group_median", "local_median"}:
+        return _blockwise_median_reference(
+            score,
+            block_size=int(group_size),
+            torch_module=torch_module,
+        )
+    if normalize in {"block8", "nm8", "eight", "8"}:
+        return _blockwise_median_reference(score, block_size=8, torch_module=torch_module)
+    raise ValueError(f"Unsupported d_transform normalize mode: {normalize!r}")
+
+
+def _blockwise_median_reference(score: Any, *, block_size: int, torch_module: Any) -> Any:
+    reference = torch_module.empty_like(score)
+    for start in range(0, int(score.numel()), max(1, int(block_size))):
+        end = min(int(score.numel()), start + max(1, int(block_size)))
+        reference[start:end] = score[start:end].median()
+    return reference
+
+
 def _build_permutation_context(
     *,
     layer: Any,
@@ -1081,8 +1242,9 @@ def _build_permutation_context(
     torch_module: Any,
 ) -> dict[str, Any]:
     kinds = {str(item.get("kind") or "").lower() for item in permutations}
+    needs_d_transform = any(bool(item.get("d_transform")) for item in permutations)
     needs_wanda = any(kind.startswith("wanda_unstruct") for kind in kinds)
-    needs_down_hessian = any("schur" in kind for kind in kinds)
+    needs_down_hessian = any("schur" in kind for kind in kinds) or needs_d_transform
     if not needs_wanda and not needs_down_hessian:
         return {}
 
