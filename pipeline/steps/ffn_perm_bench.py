@@ -894,6 +894,48 @@ def _build_permutation(
         )
         context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
         return perm.to(device=down.weight.device)
+    if kind in {
+        "schur_group_softsort",
+        "schur_group_softsort_search",
+        "direct_schur_group_softsort",
+        "direct_schur_group_softsort_search",
+    }:
+        down_weight = context.get("down_weight")
+        down_hessian = context.get("down_hessian")
+        if down_weight is None or down_hessian is None:
+            raise RuntimeError(f"Permutation kind {kind!r} requires down_proj Hessian context.")
+        base = _initial_schur_group_permutation(
+            cfg,
+            size=size,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+            context=context,
+        )
+        perm, stats = _schur_group_softsort_search(
+            down_weight,
+            down_hessian,
+            base_perm=base,
+            steps=int(cfg.get("steps", 64)),
+            seed=int(cfg.get("seed", 0)),
+            lr=float(cfg.get("lr", 0.05)),
+            tau_start=float(cfg.get("tau_start", cfg.get("tau", 1.0))),
+            tau_end=float(cfg.get("tau_end", cfg.get("tau", 0.25))),
+            window_blocks=int(cfg.get("window_blocks", 8)),
+            windows_per_step=int(cfg.get("windows_per_step", 2)),
+            window_sampler=str(cfg.get("window_sampler", cfg.get("sampler", "bad_group"))),
+            bad_group_topk=int(cfg.get("bad_group_topk", cfg.get("topk", 128))),
+            bad_group_power=float(cfg.get("bad_group_power", 1.0)),
+            softmin_tau=float(cfg.get("softmin_tau", 0.0)),
+            sinkhorn_iters=int(cfg.get("sinkhorn_iters", 0)),
+            prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
+            prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
+            damp=float(cfg.get("score_damp", 1.0e-4)),
+            torch_module=torch_module,
+        )
+        context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
+        return perm.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
 
 
@@ -1610,6 +1652,321 @@ def _schur_group_beam_swap_search(
     stats["swap_score_mode"] = f"direct_{stats.get('swap_score_mode', score_mode)}"
     stats["swap_teacher"] = "schur_group_cost"
     return perm, stats
+
+
+def _schur_group_softsort_search(
+    weight: Any,
+    hessian: Any,
+    *,
+    base_perm: Any,
+    steps: int,
+    seed: int,
+    lr: float,
+    tau_start: float,
+    tau_end: float,
+    window_blocks: int,
+    windows_per_step: int,
+    window_sampler: str,
+    bad_group_topk: int,
+    bad_group_power: float,
+    softmin_tau: float,
+    sinkhorn_iters: int,
+    prune_n: int,
+    prune_m: int,
+    damp: float,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    columns = int(weight.shape[1])
+    block_size = int(prune_m)
+    block_count = columns // block_size
+    usable = block_count * block_size
+    steps = int(max(steps, 0))
+    window_blocks = int(max(1, window_blocks))
+    windows_per_step = int(max(1, windows_per_step))
+    if usable <= 0 or steps <= 0:
+        return base_perm, {
+            "swap_trials": int(steps * windows_per_step),
+            "swap_accepted": 0,
+            "swap_accept_rate": 0.0,
+            "swap_score_mode": "direct_schur_block_gram_softsort",
+        }
+
+    weight_cpu = weight.detach().to(device="cpu", dtype=torch_module.float32)
+    hessian_cpu = hessian.detach().to(device="cpu", dtype=torch_module.float32)
+    perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
+    tail = perm0[usable:].clone()
+    keep_idx, pruned_idx = _nm_candidate_indices(
+        prune_n=int(prune_n),
+        prune_m=block_size,
+        torch_module=torch_module,
+    )
+
+    initial_block_scores = _hard_perm_schur_group_scores(
+        weight_cpu,
+        hessian_cpu,
+        perm0,
+        block_count=block_count,
+        block_size=block_size,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=float(damp),
+        torch_module=torch_module,
+    )
+    initial_score = float(initial_block_scores.sum().item())
+
+    # Use a small monotone score span so argsort reproduces base_perm but Adam can
+    # still cross neighboring ranks during a short experimental run.
+    rank_values = torch_module.linspace(1.0, 0.0, columns, dtype=torch_module.float32)
+    scores = torch_module.empty(columns, dtype=torch_module.float32, device="cpu")
+    scores[perm0] = rank_values
+    scores.requires_grad_(True)
+
+    optimizer = torch_module.optim.Adam([scores], lr=float(lr))
+    generator = torch_module.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    sampler = _normalize_softsort_window_sampler(window_sampler)
+    usable_window_blocks = min(window_blocks, block_count)
+    window_size = usable_window_blocks * block_size
+    loss_trace: list[float] = []
+    started = time.perf_counter()
+
+    for step in range(steps):
+        if steps <= 1:
+            tau = float(tau_end)
+        else:
+            ratio = float(step) / float(max(steps - 1, 1))
+            tau = float(tau_start) * ((float(tau_end) / max(float(tau_start), 1.0e-12)) ** ratio)
+        tau = max(float(tau), 1.0e-6)
+        current_order = torch_module.argsort(scores.detach(), descending=True)
+        step_loss = None
+        for _ in range(windows_per_step):
+            start_block = _sample_softsort_window_start(
+                initial_block_scores,
+                block_count=block_count,
+                window_blocks=usable_window_blocks,
+                sampler=sampler,
+                topk=bad_group_topk,
+                power=bad_group_power,
+                generator=generator,
+                torch_module=torch_module,
+            )
+            start = int(start_block) * block_size
+            cols = current_order[start : start + window_size]
+            local_scores = scores.index_select(0, cols)
+            P = _softsort_matrix(
+                local_scores,
+                tau=tau,
+                sinkhorn_iters=sinkhorn_iters,
+                torch_module=torch_module,
+            )
+            W_window = weight_cpu.index_select(1, cols)
+            H_window = hessian_cpu.index_select(0, cols).index_select(1, cols)
+            W_soft = W_window.matmul(P.t())
+            H_soft = P.matmul(H_window).matmul(P.t())
+            window_loss = torch_module.zeros((), dtype=torch_module.float32, device="cpu")
+            for block in range(usable_window_blocks):
+                left = block * block_size
+                right = left + block_size
+                window_loss = window_loss + _schur_block_gram_score_tensor(
+                    W_soft[:, left:right],
+                    H_soft[left:right, left:right],
+                    keep_idx=keep_idx,
+                    pruned_idx=pruned_idx,
+                    damp=float(damp),
+                    softmin_tau=float(softmin_tau),
+                    torch_module=torch_module,
+                )
+            window_loss = window_loss / float(max(usable_window_blocks, 1))
+            step_loss = window_loss if step_loss is None else step_loss + window_loss
+        assert step_loss is not None
+        step_loss = step_loss / float(windows_per_step)
+        optimizer.zero_grad(set_to_none=True)
+        step_loss.backward()
+        optimizer.step()
+        loss_trace.append(float(step_loss.detach().item()))
+
+    final_order = torch_module.argsort(scores.detach(), descending=True)
+    if int(tail.numel()) > 0:
+        usable_set = set(int(x) for x in perm0[:usable].tolist())
+        head_values = [int(x) for x in final_order.tolist() if int(x) in usable_set][:usable]
+        head_set = set(head_values)
+        tail_values = [int(x) for x in final_order.tolist() if int(x) not in head_set]
+        final_perm = torch_module.tensor(
+            head_values + tail_values,
+            dtype=torch_module.long,
+            device="cpu",
+        )
+    else:
+        final_perm = final_order
+
+    final_block_scores = _hard_perm_schur_group_scores(
+        weight_cpu,
+        hessian_cpu,
+        final_perm,
+        block_count=block_count,
+        block_size=block_size,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=float(damp),
+        torch_module=torch_module,
+    )
+    final_score = float(final_block_scores.sum().item())
+    changed_frac = float((final_perm[:usable] != perm0[:usable]).float().mean().item())
+    displacement = (
+        torch_module.argsort(final_perm[:usable])
+        - torch_module.argsort(perm0[:usable])
+    ).float().abs()
+    stats = {
+        "swap_trials": int(steps * windows_per_step),
+        "swap_evaluated": int(steps * windows_per_step),
+        "swap_accepted": int((final_perm[:usable] != perm0[:usable]).sum().item()),
+        "swap_accept_rate": float(changed_frac),
+        "swap_skipped_same_block": 0,
+        "swap_score_mode": "direct_schur_block_gram_softsort",
+        "swap_sampler": str(sampler),
+        "swap_bad_group_topk": int(bad_group_topk),
+        "swap_bad_group_power": float(bad_group_power),
+        "swap_beam_size": 1,
+        "swap_initial_score": float(initial_score),
+        "swap_final_score": float(final_score),
+        "swap_score_gain_sum": float(initial_score - final_score),
+        "softsort_steps": int(steps),
+        "softsort_lr": float(lr),
+        "softsort_tau_start": float(tau_start),
+        "softsort_tau_end": float(tau_end),
+        "softsort_window_blocks": int(usable_window_blocks),
+        "softsort_windows_per_step": int(windows_per_step),
+        "softsort_softmin_tau": float(softmin_tau),
+        "softsort_sinkhorn_iters": int(sinkhorn_iters),
+        "softsort_initial_loss": float(loss_trace[0]) if loss_trace else None,
+        "softsort_final_loss": float(loss_trace[-1]) if loss_trace else None,
+        "softsort_changed_frac": float(changed_frac),
+        "softsort_mean_abs_rank_displacement": float(displacement.mean().item()),
+        "softsort_p95_abs_rank_displacement": float(torch_module.quantile(displacement, 0.95).item()),
+        "softsort_seconds": float(time.perf_counter() - started),
+    }
+    return final_perm.to(device=base_perm.device), stats
+
+
+def _normalize_softsort_window_sampler(raw: str) -> str:
+    sampler = str(raw or "bad_group").lower()
+    if sampler in {"uniform", "uniform_positions", "random", "random_positions"}:
+        return "uniform"
+    if sampler in {"bad_group", "bad_groups", "bad_block", "bad_blocks", "score_weighted"}:
+        return "bad_group"
+    raise ValueError(f"Unsupported SoftSort window_sampler: {sampler!r}")
+
+
+def _softsort_matrix(
+    scores: Any,
+    *,
+    tau: float,
+    sinkhorn_iters: int,
+    torch_module: Any,
+) -> Any:
+    sorted_values = torch_module.sort(scores, descending=True).values.detach()
+    distances = (sorted_values[:, None] - scores[None, :]).abs()
+    P = torch_module.nn.functional.softmax(-distances / max(float(tau), 1.0e-6), dim=-1)
+    for _ in range(max(0, int(sinkhorn_iters))):
+        P = P / P.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+        P = P / P.sum(dim=-2, keepdim=True).clamp_min(1.0e-12)
+    return P / P.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+
+
+def _schur_block_gram_score_tensor(
+    W: Any,
+    H: Any,
+    *,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    softmin_tau: float,
+    torch_module: Any,
+) -> Any:
+    gram = W.t().matmul(W)
+    kernels = _schur_candidate_kernels(
+        H,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=damp,
+        torch_module=torch_module,
+    )
+    pruned_gram = _candidate_subblocks_local(gram, pruned_idx, pruned_idx)
+    candidate_scores = (kernels * pruned_gram).sum(dim=(-1, -2))
+    if float(softmin_tau) > 0.0:
+        tau = max(float(softmin_tau), 1.0e-12)
+        return -tau * torch_module.logsumexp(-candidate_scores / tau, dim=0)
+    return candidate_scores.min()
+
+
+def _hard_perm_schur_group_scores(
+    weight: Any,
+    hessian: Any,
+    perm: Any,
+    *,
+    block_count: int,
+    block_size: int,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    scores = torch_module.empty(int(block_count), dtype=torch_module.float64, device="cpu")
+    score_cache: dict[tuple[int, ...], float] = {}
+    for block in range(int(block_count)):
+        start = block * block_size
+        cols = perm[start : start + block_size]
+        key = tuple(sorted(int(col) for col in cols.detach().cpu().tolist()))
+        cached = score_cache.get(key)
+        if cached is None:
+            cached = _schur_block_gram_score(
+                weight,
+                hessian,
+                cols,
+                keep_idx=keep_idx,
+                pruned_idx=pruned_idx,
+                damp=float(damp),
+                torch_module=torch_module,
+            )
+            score_cache[key] = float(cached)
+        scores[block] = float(cached)
+    return scores
+
+
+def _sample_softsort_window_start(
+    block_scores: Any,
+    *,
+    block_count: int,
+    window_blocks: int,
+    sampler: str,
+    topk: int,
+    power: float,
+    generator: Any,
+    torch_module: Any,
+) -> int:
+    max_start = max(0, int(block_count) - int(window_blocks))
+    if max_start <= 0:
+        return 0
+    if sampler == "uniform":
+        return int(torch_module.randint(0, max_start + 1, (), generator=generator).item())
+
+    scores = block_scores.detach().to(device="cpu", dtype=torch_module.float64)
+    if int(topk) > 0 and int(topk) < int(block_count):
+        values, blocks = torch_module.topk(scores, int(topk), largest=True)
+    else:
+        values = scores
+        blocks = torch_module.arange(int(block_count), dtype=torch_module.long, device="cpu")
+    weights = (values - values.min()).clamp_min(0.0)
+    if float(power) != 1.0:
+        weights = weights.pow(float(power))
+    weights = weights + 1.0e-12
+    if not bool(torch_module.isfinite(weights).all()) or float(weights.sum().item()) <= 0.0:
+        anchor = int(torch_module.randint(0, int(block_count), (), generator=generator).item())
+    else:
+        sampled = torch_module.multinomial(weights, 1, generator=generator)
+        anchor = int(blocks[int(sampled.item())].item())
+    offset = int(torch_module.randint(0, int(window_blocks), (), generator=generator).item())
+    return max(0, min(max_start, anchor - offset))
 
 
 def _sample_bad_group_swap_positions(
