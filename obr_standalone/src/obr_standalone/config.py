@@ -99,6 +99,8 @@ class BackendConfig:
     eoq_discrete_polish_mode: str = "none"
     eoq_discrete_polish_rounds: int = 0
     eoq_discrete_polish_budget_frac: float = 0.001
+    eoq_discrete_polish_scale_refit_sweeps: Optional[int] = None
+    eoq_discrete_polish_eps: float = 1e-12
     eoq_discrete_polish_accept: bool = True
     eoq_discrete_support_target_mode: str = "postquant_block8"
     eoq_inactive_target: str = "raw"

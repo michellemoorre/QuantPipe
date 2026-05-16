@@ -576,6 +576,47 @@ def test_discrete_support70_polish_keeps_four_per_eight_and_nonzero_codes():
     assert torch.isfinite(polished).all()
 
 
+def test_discrete_support70_polish_can_skip_scale_refit():
+    torch.manual_seed(32)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+    before = float(_h_loss(W, quantized, H).item())
+
+    polished_mask, polished, polished_codes, polished_scales, after, stats = _discrete_polish(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="support70",
+        rounds=1,
+        row_batch_size=1,
+        budget_frac=0.5,
+        scale_refit_sweeps=0,
+        support_target_mode="postquant_block8",
+        accept_if_improves=True,
+        eps=1e-12,
+    )
+
+    assert after <= before + 1e-6
+    assert stats["discrete_polish_scale_refit_sweeps"] == 0
+    assert torch.equal(polished_scales, scales)
+    assert torch.equal(
+        polished_mask.reshape(2, 2, 8).sum(dim=-1),
+        torch.full((2, 2), 4),
+    )
+    assert not bool((polished_codes[polished_mask] == 0).any())
+    assert torch.isfinite(polished).all()
+
+
 def test_mirror_teacher_preserves_model_when_gains_are_flat():
     torch.manual_seed(13)
     logits = torch.randn(2, 3, 70)

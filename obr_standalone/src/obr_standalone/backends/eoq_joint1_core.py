@@ -1599,6 +1599,7 @@ def _discrete_polish(
     scale_refit_sweeps: int,
     support_target_mode: str,
     accept_if_improves: bool,
+    eps: float = 1e-12,
     bits: int = 4,
     qep_term: torch.Tensor | None = None,
     qep_alpha: float = 0.0,
@@ -1618,6 +1619,8 @@ def _discrete_polish(
         "discrete_polish_mode": normalized_mode,
         "discrete_polish_rounds": int(max(0, rounds)),
         "discrete_polish_budget_frac": float(budget_frac),
+        "discrete_polish_scale_refit_sweeps": int(scale_refit_sweeps),
+        "discrete_polish_eps": float(eps),
         "discrete_polish_accept": bool(accept_if_improves),
         "discrete_polish_attempted_rounds": 0,
         "discrete_polish_accepted_rounds": 0,
@@ -1668,6 +1671,7 @@ def _discrete_polish(
                 support_target_mode=support_target_mode,
                 current_loss=current_loss,
                 accept_if_improves=accept_if_improves,
+                eps=float(eps),
                 bits=bits,
                 qep_term=qep_term,
                 qep_alpha=qep_alpha,
@@ -1996,6 +2000,17 @@ def run_eoq_joint1_tensors(
     discrete_polish_budget_frac = float(
         getattr(backend_config, "eoq_discrete_polish_budget_frac", 0.001)
     )
+    discrete_polish_scale_refit_sweeps_raw = getattr(
+        backend_config,
+        "eoq_discrete_polish_scale_refit_sweeps",
+        None,
+    )
+    discrete_polish_scale_refit_sweeps = (
+        scale_refit_sweeps
+        if discrete_polish_scale_refit_sweeps_raw is None
+        else int(discrete_polish_scale_refit_sweeps_raw)
+    )
+    discrete_polish_eps = float(getattr(backend_config, "eoq_discrete_polish_eps", 1e-12))
     discrete_polish_accept = bool(getattr(backend_config, "eoq_discrete_polish_accept", True))
     discrete_support_target_mode = _normalize_oracle_target_mode(
         getattr(backend_config, "eoq_discrete_support_target_mode", "postquant_block8")
@@ -2549,9 +2564,10 @@ def run_eoq_joint1_tensors(
         rounds=discrete_polish_rounds,
         row_batch_size=discrete_diagnostics_row_batch_size,
         budget_frac=discrete_polish_budget_frac,
-        scale_refit_sweeps=scale_refit_sweeps,
+        scale_refit_sweeps=discrete_polish_scale_refit_sweeps,
         support_target_mode=discrete_support_target_mode,
         accept_if_improves=discrete_polish_accept,
+        eps=discrete_polish_eps,
         bits=bits,
         qep_term=qep_term,
         qep_alpha=qep_scale,
