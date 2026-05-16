@@ -823,6 +823,9 @@ def _build_permutation(
                 beam_size=int(cfg.get("beam_size", 4)),
                 score_mode=str(cfg.get("score_mode", "schur_block_gram")),
                 score_rows=int(cfg.get("score_rows", 0)),
+                swap_sampler=str(cfg.get("swap_sampler", cfg.get("sampler", "uniform"))),
+                bad_group_topk=int(cfg.get("bad_group_topk", cfg.get("topk", 0))),
+                bad_group_power=float(cfg.get("bad_group_power", 1.0)),
                 prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
                 prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
                 damp=float(cfg.get("score_damp", 1.0e-4)),
@@ -881,6 +884,9 @@ def _build_permutation(
             expand_all=bool(cfg.get("expand_all", False)),
             score_mode=str(cfg.get("score_mode", "schur_block_gram")),
             score_rows=int(cfg.get("score_rows", 0)),
+            swap_sampler=str(cfg.get("swap_sampler", cfg.get("sampler", "uniform"))),
+            bad_group_topk=int(cfg.get("bad_group_topk", cfg.get("topk", 0))),
+            bad_group_power=float(cfg.get("bad_group_power", 1.0)),
             prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
             prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
             damp=float(cfg.get("score_damp", 1.0e-4)),
@@ -1366,6 +1372,9 @@ def _wanda_schur_beam_swap_search(
     beam_size: int,
     score_mode: str,
     score_rows: int,
+    swap_sampler: str,
+    bad_group_topk: int,
+    bad_group_power: float,
     prune_n: int,
     prune_m: int,
     damp: float,
@@ -1389,6 +1398,15 @@ def _wanda_schur_beam_swap_search(
 
     weight_cpu = weight.detach().to(device="cpu", dtype=torch_module.float32)
     hessian_cpu = hessian.detach().to(device="cpu", dtype=torch_module.float32)
+    swap_sampler = str(swap_sampler or "uniform").lower()
+    if swap_sampler in {"uniform", "uniform_positions", "random", "random_positions"}:
+        swap_sampler = "uniform"
+    elif swap_sampler in {"bad_group", "bad_groups", "bad_block", "bad_blocks", "score_weighted"}:
+        swap_sampler = "bad_group"
+    else:
+        raise ValueError(f"Unsupported Schur swap_sampler: {swap_sampler!r}")
+    bad_group_topk = int(max(0, bad_group_topk))
+    bad_group_power = float(bad_group_power)
     score_mode = str(score_mode).lower()
     if score_mode in {"schur_row_sample", "schur_rows", "schur_rowwise"}:
         row_count = int(weight_cpu.shape[0])
@@ -1457,13 +1475,30 @@ def _wanda_schur_beam_swap_search(
     ]
     generator = torch_module.Generator(device="cpu")
     generator.manual_seed(int(seed))
-    pairs = torch_module.randint(0, usable, (trials, 2), generator=generator)
+    pairs = (
+        torch_module.randint(0, usable, (trials, 2), generator=generator)
+        if swap_sampler == "uniform"
+        else None
+    )
     accepted = 0
     evaluated = 0
     skipped_same_block = 0
 
-    for trial, pair in enumerate(pairs.tolist()):
-        left, right = int(pair[0]), int(pair[1])
+    for trial in range(trials):
+        if pairs is None:
+            sample_state = states[trial % len(states)]
+            left, right = _sample_bad_group_swap_positions(
+                sample_state["block_scores"],
+                block_size=block_size,
+                block_count=block_count,
+                topk=bad_group_topk,
+                power=bad_group_power,
+                generator=generator,
+                torch_module=torch_module,
+            )
+        else:
+            pair = pairs[trial]
+            left, right = int(pair[0]), int(pair[1])
         if left == right:
             continue
         left_block = left // block_size
@@ -1521,6 +1556,9 @@ def _wanda_schur_beam_swap_search(
         "swap_skipped_same_block": int(skipped_same_block),
         "swap_score_mode": str(score_mode),
         "swap_score_rows": int(weight_score.shape[0]) if score_mode == "schur_row_sample" else 0,
+        "swap_sampler": str(swap_sampler),
+        "swap_bad_group_topk": int(bad_group_topk),
+        "swap_bad_group_power": float(bad_group_power),
         "swap_beam_size": int(beam_size),
         "swap_expand_all": bool(expand_all),
         "swap_initial_score": float(initial_total),
@@ -1542,6 +1580,9 @@ def _schur_group_beam_swap_search(
     expand_all: bool,
     score_mode: str,
     score_rows: int,
+    swap_sampler: str,
+    bad_group_topk: int,
+    bad_group_power: float,
     prune_n: int,
     prune_m: int,
     damp: float,
@@ -1556,6 +1597,9 @@ def _schur_group_beam_swap_search(
         beam_size=beam_size,
         score_mode=score_mode,
         score_rows=score_rows,
+        swap_sampler=swap_sampler,
+        bad_group_topk=bad_group_topk,
+        bad_group_power=bad_group_power,
         prune_n=prune_n,
         prune_m=prune_m,
         damp=damp,
@@ -1566,6 +1610,43 @@ def _schur_group_beam_swap_search(
     stats["swap_score_mode"] = f"direct_{stats.get('swap_score_mode', score_mode)}"
     stats["swap_teacher"] = "schur_group_cost"
     return perm, stats
+
+
+def _sample_bad_group_swap_positions(
+    block_scores: Any,
+    *,
+    block_size: int,
+    block_count: int,
+    topk: int,
+    power: float,
+    generator: Any,
+    torch_module: Any,
+) -> tuple[int, int]:
+    if block_count <= 1:
+        return 0, 0
+    scores = block_scores.detach().to(device="cpu", dtype=torch_module.float64)
+    if int(topk) > 0 and int(topk) < block_count:
+        values, blocks = torch_module.topk(scores, int(topk), largest=True)
+    else:
+        values = scores
+        blocks = torch_module.arange(block_count, dtype=torch_module.long, device="cpu")
+
+    weights = (values - values.min()).clamp_min(0.0)
+    if float(power) != 1.0:
+        weights = weights.pow(float(power))
+    weights = weights + 1.0e-12
+    if not bool(torch_module.isfinite(weights).all()) or float(weights.sum().item()) <= 0.0:
+        left_block = int(torch_module.randint(0, block_count, (), generator=generator).item())
+    else:
+        sampled = torch_module.multinomial(weights, 1, generator=generator)
+        left_block = int(blocks[int(sampled.item())].item())
+
+    right_block = int(torch_module.randint(0, block_count - 1, (), generator=generator).item())
+    if right_block >= left_block:
+        right_block += 1
+    left_offset = int(torch_module.randint(0, block_size, (), generator=generator).item())
+    right_offset = int(torch_module.randint(0, block_size, (), generator=generator).item())
+    return left_block * block_size + left_offset, right_block * block_size + right_offset
 
 
 def _nm_candidate_indices(
@@ -1879,6 +1960,10 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
         inv = dict(variant.get("invariance") or {})
         comp = dict(variant.get("compressed_vs_dense") or {})
         projection = dict(variant.get("wanda_projection") or {})
+        score_label = str(projection.get("swap_score_mode") or "")
+        sampler_label = str(projection.get("swap_sampler") or "")
+        if sampler_label and sampler_label != "uniform":
+            score_label = f"{score_label}/{sampler_label}" if score_label else sampler_label
         lines.append(
             "| "
             f"{variant['layer_index']} | "
@@ -1888,7 +1973,7 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
             f"{_fmt(projection.get('exact_group_frac'))} | "
             f"{_fmt(projection.get('abs_dev_p99'))} | "
             f"{projection.get('swap_accepted', '')} | "
-            f"{projection.get('swap_score_mode', '')} | "
+            f"{score_label} | "
             f"{_fmt(projection.get('swap_score_gain_sum'))} | "
             f"{_fmt(inv.get('max_abs'))} | "
             f"{_fmt(inv.get('relative_mse'))} | "
