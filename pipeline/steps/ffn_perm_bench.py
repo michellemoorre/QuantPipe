@@ -922,6 +922,7 @@ def _build_permutation(
             lr=float(cfg.get("lr", 0.05)),
             tau_start=float(cfg.get("tau_start", cfg.get("tau", 1.0))),
             tau_end=float(cfg.get("tau_end", cfg.get("tau", 0.25))),
+            score_span=float(cfg.get("score_span", 1.0)),
             window_blocks=int(cfg.get("window_blocks", 8)),
             windows_per_step=int(cfg.get("windows_per_step", 2)),
             window_sampler=str(cfg.get("window_sampler", cfg.get("sampler", "bad_group"))),
@@ -1664,6 +1665,7 @@ def _schur_group_softsort_search(
     lr: float,
     tau_start: float,
     tau_end: float,
+    score_span: float,
     window_blocks: int,
     windows_per_step: int,
     window_sampler: str,
@@ -1716,7 +1718,12 @@ def _schur_group_softsort_search(
 
     # Use a small monotone score span so argsort reproduces base_perm but Adam can
     # still cross neighboring ranks during a short experimental run.
-    rank_values = torch_module.linspace(1.0, 0.0, columns, dtype=torch_module.float32)
+    rank_values = torch_module.linspace(
+        float(score_span),
+        0.0,
+        columns,
+        dtype=torch_module.float32,
+    )
     scores = torch_module.empty(columns, dtype=torch_module.float32, device="cpu")
     scores[perm0] = rank_values
     scores.requires_grad_(True)
@@ -1834,6 +1841,7 @@ def _schur_group_softsort_search(
         "softsort_lr": float(lr),
         "softsort_tau_start": float(tau_start),
         "softsort_tau_end": float(tau_end),
+        "softsort_score_span": float(score_span),
         "softsort_window_blocks": int(usable_window_blocks),
         "softsort_windows_per_step": int(windows_per_step),
         "softsort_softmin_tau": float(softmin_tau),
