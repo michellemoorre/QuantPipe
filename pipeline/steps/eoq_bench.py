@@ -95,6 +95,7 @@ def eoq_bench_step(context: RunContext, config: dict[str, Any], artifacts: StepA
         raise ValueError("step: eoq_bench is H-loss-only and requires compression.qep_alpha=0.0.")
     execution = _resolve_execution_options(config, layer_runner_options_cls=LayerRunnerOptions)
     input_dump = _resolve_input_dump_config(config.get("input_dump"))
+    local_output_proxy = _resolve_local_output_proxy_config(config.get("local_output_proxy"))
     variants = _resolve_variants(config.get("variants"), backend_config_cls=BackendConfig)
 
     calibration_batches, snapshot = load_token_batches(
@@ -220,6 +221,7 @@ def eoq_bench_step(context: RunContext, config: dict[str, Any], artifacts: StepA
                     variants=variants,
                     bundles_dir=bundles_dir,
                     input_dump=input_dump,
+                    local_output_proxy=local_output_proxy,
                     wrapper_cls=OBRWrapper,
                     resolve_module=resolve_module,
                     configure_weight_quantizer=configure_weight_quantizer,
@@ -278,6 +280,7 @@ def eoq_bench_step(context: RunContext, config: dict[str, Any], artifacts: StepA
         },
         "selection_guard": selection_guard,
         "input_dump": input_dump,
+        "local_output_proxy": local_output_proxy,
         "materialized": False,
     }
     if schedule_meta is not None:
@@ -304,6 +307,17 @@ def _resolve_input_dump_config(raw: Any) -> dict[str, Any]:
         "enabled": bool(cfg.get("enabled", True)),
         "max_tokens_per_module": int(cfg.get("max_tokens_per_module", 4096)),
         "dtype": str(cfg.get("dtype", "float16")),
+    }
+
+
+def _resolve_local_output_proxy_config(raw: Any) -> dict[str, Any]:
+    cfg = dict(raw or {})
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "max_tokens_per_module": int(cfg.get("max_tokens_per_module", 4096)),
+        "dtype": str(cfg.get("dtype", "float16")),
+        "batch_tokens": int(cfg.get("batch_tokens", 256)),
+        "temperature": float(cfg.get("temperature", 1.0)),
     }
 
 
@@ -381,6 +395,7 @@ def _collect_and_bench_group(
     variants: list[dict[str, Any]],
     bundles_dir: Path,
     input_dump: dict[str, Any],
+    local_output_proxy: dict[str, Any],
     wrapper_cls: Any,
     resolve_module: Any,
     configure_weight_quantizer: Any,
@@ -412,6 +427,7 @@ def _collect_and_bench_group(
             input_chunks=input_chunks,
             input_stats=input_stats,
             input_dump=input_dump,
+            local_output_proxy=local_output_proxy,
             torch_module=torch_module,
         )
         wrappers[name].add_batch(
@@ -529,6 +545,16 @@ def _collect_and_bench_group(
                 runner_kwargs["quality_config"] = dict(variant.get("quality") or {})
             result = runner(**runner_kwargs)
             sync_device(torch_module.device(device))
+            stats = dict(result.stats)
+            stats.update(
+                _local_output_proxy_metrics(
+                    input_activations,
+                    reference_weight=W,
+                    candidate_weight=result.weight,
+                    config=local_output_proxy,
+                    torch_module=torch_module,
+                )
+            )
             row = _result_row(
                 layer_index=layer_index,
                 module=full_name,
@@ -537,7 +563,7 @@ def _collect_and_bench_group(
                 bundle_path=bundle_path,
                 nsamples=int(wrapper.nsamples),
                 shape=list(W.shape),
-                stats=result.stats,
+                stats=stats,
                 method_s=time.perf_counter() - variant_start,
             )
             if result.stats.get("loss_initial_exact_nonzero_refit") is not None:
@@ -611,6 +637,7 @@ def _update_input_dump(
     input_chunks: dict[str, list[Any]],
     input_stats: dict[str, dict[str, float]],
     input_dump: dict[str, Any],
+    local_output_proxy: dict[str, Any],
     torch_module: Any,
 ) -> None:
     flat = inp
@@ -626,14 +653,20 @@ def _update_input_dump(
     stats["norm_sq_sum"] += float((norms * norms).sum().item())
     stats["norm_max"] = max(float(stats["norm_max"]), float(norms.max().item()))
 
-    if not bool(input_dump["enabled"]):
+    dump_enabled = bool(input_dump["enabled"])
+    local_enabled = bool(local_output_proxy["enabled"])
+    if not dump_enabled and not local_enabled:
         return
-    max_tokens = max(0, int(input_dump["max_tokens_per_module"]))
+    max_tokens = max(
+        max(0, int(input_dump["max_tokens_per_module"])) if dump_enabled else 0,
+        max(0, int(local_output_proxy["max_tokens_per_module"])) if local_enabled else 0,
+    )
     captured = sum(int(chunk.shape[0]) for chunk in input_chunks[name])
     remaining = max_tokens - captured
     if remaining <= 0:
         return
-    dtype = _input_dump_dtype(input_dump["dtype"], torch_module)
+    dtype_name = local_output_proxy["dtype"] if local_enabled else input_dump["dtype"]
+    dtype = _input_dump_dtype(dtype_name, torch_module)
     input_chunks[name].append(flat[:remaining].detach().to(device="cpu", dtype=dtype).clone())
 
 
@@ -652,6 +685,79 @@ def _stack_input_chunks(chunks: list[Any], torch_module: Any) -> Any:
     if not chunks:
         return None
     return torch_module.cat(chunks, dim=0).contiguous()
+
+
+def _local_output_proxy_metrics(
+    input_activations: Any,
+    *,
+    reference_weight: Any,
+    candidate_weight: Any,
+    config: dict[str, Any],
+    torch_module: Any,
+) -> dict[str, Any]:
+    empty = {
+        "local_output_proxy_enabled": bool(config.get("enabled", False)),
+        "local_output_tokens": 0,
+        "local_output_temperature": _scalar_or_none(config.get("temperature", 1.0)),
+        "local_output_kl_mean": None,
+        "local_output_kl_p95": None,
+        "local_output_kl_max": None,
+        "local_output_top1_agree": None,
+        "local_output_mse_mean": None,
+        "local_output_rel_mse": None,
+        "local_output_proxy_s": 0.0,
+    }
+    if not bool(config.get("enabled", False)) or input_activations is None:
+        return empty
+
+    started = time.perf_counter()
+    device = reference_weight.device
+    ref_w = reference_weight.detach().to(device=device, dtype=torch_module.float32)
+    cand_w = candidate_weight.detach().to(device=device, dtype=torch_module.float32)
+    batch_tokens = max(1, int(config.get("batch_tokens", 256)))
+    temperature = max(float(config.get("temperature", 1.0)), 1e-6)
+    kl_values = []
+    top1_matches = 0
+    token_count = 0
+    diff_sq_sum = 0.0
+    ref_sq_sum = 0.0
+
+    with torch_module.no_grad():
+        total = int(input_activations.shape[0])
+        for start in range(0, total, batch_tokens):
+            end = min(start + batch_tokens, total)
+            x = input_activations[start:end].to(device=device, dtype=torch_module.float32)
+            ref = x.matmul(ref_w.t())
+            cand = x.matmul(cand_w.t())
+            ref_probs = torch_module.nn.functional.softmax(ref / temperature, dim=-1)
+            cand_log_probs = torch_module.nn.functional.log_softmax(cand / temperature, dim=-1)
+            kl = torch_module.nn.functional.kl_div(
+                cand_log_probs,
+                ref_probs,
+                reduction="none",
+            ).sum(dim=-1)
+            diff = cand - ref
+            kl_values.append(kl.detach().cpu())
+            top1_matches += int((cand.argmax(dim=-1) == ref.argmax(dim=-1)).sum().item())
+            token_count += int(end - start)
+            diff_sq_sum += float(diff.pow(2).sum().item())
+            ref_sq_sum += float(ref.pow(2).sum().item())
+
+    if token_count == 0:
+        return empty
+    kl_all = torch_module.cat(kl_values).float()
+    return {
+        "local_output_proxy_enabled": True,
+        "local_output_tokens": int(token_count),
+        "local_output_temperature": float(temperature),
+        "local_output_kl_mean": float(kl_all.mean().item()),
+        "local_output_kl_p95": float(torch_module.quantile(kl_all, 0.95).item()),
+        "local_output_kl_max": float(kl_all.max().item()),
+        "local_output_top1_agree": float(top1_matches / max(token_count, 1)),
+        "local_output_mse_mean": float(diff_sq_sum / max(token_count, 1)),
+        "local_output_rel_mse": float(diff_sq_sum / max(ref_sq_sum, 1e-12)),
+        "local_output_proxy_s": time.perf_counter() - started,
+    }
 
 
 def _finalize_input_summary(stats: dict[str, float]) -> dict[str, float]:
@@ -712,6 +818,16 @@ def _result_row(
         "pcg_iters": int(stats.get("pcg_iters") or 0),
         "objective": str(stats.get("objective") or ""),
         "mask_parameterization": str(stats.get("mask_parameterization") or ""),
+        "local_output_proxy_enabled": bool(stats.get("local_output_proxy_enabled") or False),
+        "local_output_tokens": int(stats.get("local_output_tokens") or 0),
+        "local_output_temperature": _scalar_or_none(stats.get("local_output_temperature")),
+        "local_output_kl_mean": _scalar_or_none(stats.get("local_output_kl_mean")),
+        "local_output_kl_p95": _scalar_or_none(stats.get("local_output_kl_p95")),
+        "local_output_kl_max": _scalar_or_none(stats.get("local_output_kl_max")),
+        "local_output_top1_agree": _scalar_or_none(stats.get("local_output_top1_agree")),
+        "local_output_mse_mean": _scalar_or_none(stats.get("local_output_mse_mean")),
+        "local_output_rel_mse": _scalar_or_none(stats.get("local_output_rel_mse")),
+        "local_output_proxy_s": _scalar_or_none(stats.get("local_output_proxy_s")),
         "quality_use_adaround": bool(stats.get("quality_use_adaround") or False),
         "quality_top_c": int(stats.get("quality_top_c") or 0),
         "quality_selected_rank": int(stats.get("quality_selected_rank") or 0),
@@ -1040,6 +1156,35 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['active_zero_count']} | "
             f"{_fmt(row['total_s'])} |"
         )
+    local_rows = [row for row in rows if bool(row.get("local_output_proxy_enabled"))]
+    if local_rows:
+        lines.extend(
+            [
+                "",
+                "## Local Output Proxy",
+                "",
+                "| layer | module | variant | tokens | temp | local KL | local KL p95 | local KL max | local top1 | rel MSE | proxy s |",
+                "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(
+            local_rows,
+            key=lambda item: (int(item["layer_index"]), str(item["variant"])),
+        ):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['relative_name']} | "
+                f"{row['variant']} | "
+                f"{row['local_output_tokens']} | "
+                f"{_fmt(row['local_output_temperature'])} | "
+                f"{_fmt(row['local_output_kl_mean'])} | "
+                f"{_fmt(row['local_output_kl_p95'])} | "
+                f"{_fmt(row['local_output_kl_max'])} | "
+                f"{_fmt(row['local_output_top1_agree'])} | "
+                f"{_fmt(row['local_output_rel_mse'])} | "
+                f"{_fmt(row['local_output_proxy_s'])} |"
+            )
     quality_rows = [row for row in rows if str(row.get("engine")) == "eoq_quality"]
     if quality_rows:
         lines.extend(

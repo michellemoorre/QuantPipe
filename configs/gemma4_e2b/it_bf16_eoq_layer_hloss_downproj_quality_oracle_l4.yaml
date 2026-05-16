@@ -175,6 +175,12 @@ eoq_bench:
       enabled: false
       max_tokens_per_module: 0
       dtype: float16
+    local_output_proxy:
+      enabled: true
+      max_tokens_per_module: 4096
+      dtype: float16
+      batch_tokens: 256
+      temperature: 1.0
     execution:
       groups: [3]
       cache_device: cpu
