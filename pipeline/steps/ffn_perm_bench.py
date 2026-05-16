@@ -804,6 +804,8 @@ def _build_permutation(
                 trials=int(cfg.get("trials", 5000)),
                 seed=int(cfg.get("seed", 0)),
                 beam_size=int(cfg.get("beam_size", 4)),
+                score_mode=str(cfg.get("score_mode", "schur_block_gram")),
+                score_rows=int(cfg.get("score_rows", 0)),
                 prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
                 prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
                 damp=float(cfg.get("score_damp", 1.0e-4)),
@@ -1072,6 +1074,8 @@ def _wanda_schur_beam_swap_search(
     trials: int,
     seed: int,
     beam_size: int,
+    score_mode: str,
+    score_rows: int,
     prune_n: int,
     prune_m: int,
     damp: float,
@@ -1088,12 +1092,28 @@ def _wanda_schur_beam_swap_search(
             "swap_trials": trials,
             "swap_accepted": 0,
             "swap_accept_rate": 0.0,
-            "swap_score_mode": "schur_block_gram",
+            "swap_score_mode": str(score_mode),
             "swap_beam_size": beam_size,
         }
 
     weight_cpu = weight.detach().to(device="cpu", dtype=torch_module.float32)
     hessian_cpu = hessian.detach().to(device="cpu", dtype=torch_module.float32)
+    score_mode = str(score_mode).lower()
+    if score_mode in {"schur_row_sample", "schur_rows", "schur_rowwise"}:
+        row_count = int(weight_cpu.shape[0])
+        if int(score_rows) > 0 and int(score_rows) < row_count:
+            row_generator = torch_module.Generator(device="cpu")
+            row_generator.manual_seed(int(seed) + 9973)
+            row_idx = torch_module.randperm(row_count, generator=row_generator)[: int(score_rows)]
+            weight_score = weight_cpu.index_select(0, row_idx)
+        else:
+            weight_score = weight_cpu
+        score_mode = "schur_row_sample"
+    elif score_mode in {"schur_block_gram", "schur_gram", "schur"}:
+        weight_score = weight_cpu
+        score_mode = "schur_block_gram"
+    else:
+        raise ValueError(f"Unsupported Wanda Schur beam score_mode: {score_mode!r}")
     perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
     keep_idx, pruned_idx = _nm_candidate_indices(
         prune_n=int(prune_n),
@@ -1104,8 +1124,18 @@ def _wanda_schur_beam_swap_search(
     def block_score(perm_cpu: Any, block: int) -> float:
         start = int(block) * block_size
         cols = perm_cpu[start : start + block_size]
+        if score_mode == "schur_row_sample":
+            return _schur_block_row_sample_score(
+                weight_score,
+                hessian_cpu,
+                cols,
+                keep_idx=keep_idx,
+                pruned_idx=pruned_idx,
+                damp=float(damp),
+                torch_module=torch_module,
+            )
         return _schur_block_gram_score(
-            weight_cpu,
+            weight_score,
             hessian_cpu,
             cols,
             keep_idx=keep_idx,
@@ -1185,7 +1215,8 @@ def _wanda_schur_beam_swap_search(
         "swap_accepted": int(accepted),
         "swap_accept_rate": float(accepted / max(evaluated, 1)),
         "swap_skipped_same_block": int(skipped_same_block),
-        "swap_score_mode": "schur_block_gram",
+        "swap_score_mode": str(score_mode),
+        "swap_score_rows": int(weight_score.shape[0]) if score_mode == "schur_row_sample" else 0,
         "swap_beam_size": int(beam_size),
         "swap_initial_score": float(initial_total),
         "swap_final_score": float(final_score),
@@ -1226,8 +1257,57 @@ def _schur_block_gram_score(
     W = weight.index_select(1, cols)
     gram = W.t().matmul(W)
     H = hessian.index_select(0, cols).index_select(1, cols)
-    H = 0.5 * (H + H.t())
+    kernels = _schur_candidate_kernels(
+        H,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=damp,
+        torch_module=torch_module,
+    )
+    pruned_gram = _candidate_subblocks_local(gram, pruned_idx, pruned_idx)
+    scores = (kernels * pruned_gram).sum(dim=(-1, -2))
+    return float(scores.min().item())
 
+
+def _schur_block_row_sample_score(
+    weight: Any,
+    hessian: Any,
+    cols: Any,
+    *,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    torch_module: Any,
+) -> float:
+    W = weight.index_select(1, cols)
+    H = hessian.index_select(0, cols).index_select(1, cols)
+    kernels = _schur_candidate_kernels(
+        H,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=damp,
+        torch_module=torch_module,
+    )
+    candidate_count = int(pruned_idx.shape[0])
+    rows = int(W.shape[0])
+    gathered = torch_module.gather(
+        W.unsqueeze(0).expand(candidate_count, -1, -1),
+        -1,
+        pruned_idx[:, None, :].expand(-1, rows, -1),
+    )
+    scores = torch_module.einsum("cri,cij,crj->cr", gathered, kernels, gathered)
+    return float(scores.min(dim=0).values.sum().item())
+
+
+def _schur_candidate_kernels(
+    H: Any,
+    *,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    H = 0.5 * (H + H.t())
     retained = _candidate_subblocks_local(H, keep_idx, keep_idx)
     pruned = _candidate_subblocks_local(H, pruned_idx, pruned_idx)
     cross = _candidate_subblocks_local(H, pruned_idx, keep_idx)
@@ -1235,11 +1315,7 @@ def _schur_block_gram_score(
     retained = retained + float(damp) * eye
     solved = torch_module.linalg.solve(retained, cross.transpose(-1, -2))
     kernels = pruned - cross @ solved
-    kernels = 0.5 * (kernels + kernels.transpose(-1, -2))
-
-    pruned_gram = _candidate_subblocks_local(gram, pruned_idx, pruned_idx)
-    scores = (kernels * pruned_gram).sum(dim=(-1, -2))
-    return float(scores.min().item())
+    return 0.5 * (kernels + kernels.transpose(-1, -2))
 
 
 def _candidate_subblocks_local(block: Any, row_idx: Any, col_idx: Any) -> Any:

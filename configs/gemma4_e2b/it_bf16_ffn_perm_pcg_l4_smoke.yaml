@@ -75,6 +75,16 @@ ffn_perm_bench:
         seed: 321
         beam_size: 4
         score_damp: 0.0001
+      - name: wanda_unstruct_schur_rows2k
+        kind: wanda_unstructured_schur_beam_search
+        init: balanced
+        block_size: 8
+        trials: 2000
+        seed: 777
+        beam_size: 4
+        score_mode: schur_row_sample
+        score_rows: 256
+        score_damp: 0.0001
       - name: down_norm_desc
         kind: down_col_norm_desc
       - name: down_norm_balanced
