@@ -937,6 +937,50 @@ def _build_permutation(
         )
         context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
         return perm.to(device=down.weight.device)
+    if kind in {
+        "schur_group_transport",
+        "schur_group_transport_search",
+        "direct_schur_group_transport",
+        "direct_schur_group_transport_search",
+    }:
+        down_weight = context.get("down_weight")
+        down_hessian = context.get("down_hessian")
+        if down_weight is None or down_hessian is None:
+            raise RuntimeError(f"Permutation kind {kind!r} requires down_proj Hessian context.")
+        base = _initial_schur_group_permutation(
+            cfg,
+            size=size,
+            up=up,
+            gate=gate,
+            down=down,
+            torch_module=torch_module,
+            context=context,
+        )
+        perm, stats = _schur_group_transport_search(
+            down_weight,
+            down_hessian,
+            base_perm=base,
+            steps=int(cfg.get("steps", 128)),
+            seed=int(cfg.get("seed", 0)),
+            lr=float(cfg.get("lr", 0.05)),
+            tau_start=float(cfg.get("tau_start", cfg.get("tau", 1.0))),
+            tau_end=float(cfg.get("tau_end", cfg.get("tau", 0.25))),
+            init_logit_gap=float(cfg.get("init_logit_gap", 4.0)),
+            window_blocks=int(cfg.get("window_blocks", 8)),
+            windows_per_step=int(cfg.get("windows_per_step", 4)),
+            window_sampler=str(cfg.get("window_sampler", cfg.get("sampler", "bad_group"))),
+            bad_group_topk=int(cfg.get("bad_group_topk", cfg.get("topk", 128))),
+            bad_group_power=float(cfg.get("bad_group_power", 1.0)),
+            sinkhorn_iters=int(cfg.get("sinkhorn_iters", 20)),
+            hard_topk=int(cfg.get("hard_topk", 16)),
+            normalize_pair_cost=bool(cfg.get("normalize_pair_cost", True)),
+            prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
+            prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
+            damp=float(cfg.get("score_damp", 1.0e-4)),
+            torch_module=torch_module,
+        )
+        context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
+        return perm.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
 
 
@@ -1863,6 +1907,318 @@ def _normalize_softsort_window_sampler(raw: str) -> str:
     if sampler in {"bad_group", "bad_groups", "bad_block", "bad_blocks", "score_weighted"}:
         return "bad_group"
     raise ValueError(f"Unsupported SoftSort window_sampler: {sampler!r}")
+
+
+def _schur_group_transport_search(
+    weight: Any,
+    hessian: Any,
+    *,
+    base_perm: Any,
+    steps: int,
+    seed: int,
+    lr: float,
+    tau_start: float,
+    tau_end: float,
+    init_logit_gap: float,
+    window_blocks: int,
+    windows_per_step: int,
+    window_sampler: str,
+    bad_group_topk: int,
+    bad_group_power: float,
+    sinkhorn_iters: int,
+    hard_topk: int,
+    normalize_pair_cost: bool,
+    prune_n: int,
+    prune_m: int,
+    damp: float,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    columns = int(weight.shape[1])
+    block_size = int(prune_m)
+    block_count = columns // block_size
+    usable = block_count * block_size
+    steps = int(max(steps, 0))
+    window_blocks = int(max(1, window_blocks))
+    windows_per_step = int(max(1, windows_per_step))
+    if usable <= 0 or steps <= 0:
+        return base_perm, {
+            "swap_trials": int(steps * windows_per_step),
+            "swap_accepted": 0,
+            "swap_accept_rate": 0.0,
+            "swap_score_mode": "direct_schur_transport_pair",
+        }
+
+    weight_cpu = weight.detach().to(device="cpu", dtype=torch_module.float32)
+    hessian_cpu = hessian.detach().to(device="cpu", dtype=torch_module.float32)
+    perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
+    keep_idx, pruned_idx = _nm_candidate_indices(
+        prune_n=int(prune_n),
+        prune_m=block_size,
+        torch_module=torch_module,
+    )
+    initial_block_scores = _hard_perm_schur_group_scores(
+        weight_cpu,
+        hessian_cpu,
+        perm0,
+        block_count=block_count,
+        block_size=block_size,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=float(damp),
+        torch_module=torch_module,
+    )
+    initial_score = float(initial_block_scores.sum().item())
+
+    logits = torch_module.zeros((columns, block_count), dtype=torch_module.float32, device="cpu")
+    for block in range(block_count):
+        start = block * block_size
+        cols = perm0[start : start + block_size]
+        logits[cols, block] = float(init_logit_gap)
+    logits.requires_grad_(True)
+
+    optimizer = torch_module.optim.Adam([logits], lr=float(lr))
+    generator = torch_module.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    sampler = _normalize_softsort_window_sampler(window_sampler)
+    usable_window_blocks = min(window_blocks, block_count)
+    loss_trace: list[float] = []
+    started = time.perf_counter()
+
+    for step in range(steps):
+        if steps <= 1:
+            tau = float(tau_end)
+        else:
+            ratio = float(step) / float(max(steps - 1, 1))
+            tau = float(tau_start) * ((float(tau_end) / max(float(tau_start), 1.0e-12)) ** ratio)
+        tau = max(float(tau), 1.0e-6)
+        step_loss = None
+        for _ in range(windows_per_step):
+            start_block = _sample_softsort_window_start(
+                initial_block_scores,
+                block_count=block_count,
+                window_blocks=usable_window_blocks,
+                sampler=sampler,
+                topk=bad_group_topk,
+                power=bad_group_power,
+                generator=generator,
+                torch_module=torch_module,
+            )
+            start = int(start_block) * block_size
+            cols = perm0[start : start + usable_window_blocks * block_size]
+            groups = torch_module.arange(
+                int(start_block),
+                int(start_block) + usable_window_blocks,
+                dtype=torch_module.long,
+                device="cpu",
+            )
+            local_logits = logits.index_select(0, cols).index_select(1, groups)
+            assignment = _capacity_sinkhorn(
+                local_logits / tau,
+                capacity=float(block_size),
+                iterations=int(sinkhorn_iters),
+                torch_module=torch_module,
+            )
+            window_loss = _transport_pair_window_loss(
+                weight_cpu,
+                hessian_cpu,
+                cols,
+                assignment,
+                normalize_pair_cost=bool(normalize_pair_cost),
+                torch_module=torch_module,
+            )
+            step_loss = window_loss if step_loss is None else step_loss + window_loss
+        assert step_loss is not None
+        step_loss = step_loss / float(windows_per_step)
+        optimizer.zero_grad(set_to_none=True)
+        step_loss.backward()
+        optimizer.step()
+        loss_trace.append(float(step_loss.detach().item()))
+
+    final_perm = _capacity_round_assignment(
+        logits.detach(),
+        base_perm=perm0,
+        usable=usable,
+        block_count=block_count,
+        block_size=block_size,
+        hard_topk=int(hard_topk),
+        torch_module=torch_module,
+    )
+    final_block_scores = _hard_perm_schur_group_scores(
+        weight_cpu,
+        hessian_cpu,
+        final_perm,
+        block_count=block_count,
+        block_size=block_size,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=float(damp),
+        torch_module=torch_module,
+    )
+    final_score = float(final_block_scores.sum().item())
+    base_group, final_group = _column_group_assignments(
+        perm0,
+        final_perm,
+        columns=columns,
+        usable=usable,
+        block_size=block_size,
+        torch_module=torch_module,
+    )
+    usable_cols = perm0[:usable]
+    moved = base_group.index_select(0, usable_cols) != final_group.index_select(0, usable_cols)
+    moved_frac = float(moved.float().mean().item())
+    position_changed_frac = float((final_perm[:usable] != perm0[:usable]).float().mean().item())
+    stats = {
+        "swap_trials": int(steps * windows_per_step),
+        "swap_evaluated": int(steps * windows_per_step),
+        "swap_accepted": int(moved.sum().item()),
+        "swap_accept_rate": float(moved_frac),
+        "swap_skipped_same_block": 0,
+        "swap_score_mode": "direct_schur_transport_pair",
+        "swap_sampler": str(sampler),
+        "swap_bad_group_topk": int(bad_group_topk),
+        "swap_bad_group_power": float(bad_group_power),
+        "swap_beam_size": 1,
+        "swap_initial_score": float(initial_score),
+        "swap_final_score": float(final_score),
+        "swap_score_gain_sum": float(initial_score - final_score),
+        "transport_steps": int(steps),
+        "transport_lr": float(lr),
+        "transport_tau_start": float(tau_start),
+        "transport_tau_end": float(tau_end),
+        "transport_init_logit_gap": float(init_logit_gap),
+        "transport_window_blocks": int(usable_window_blocks),
+        "transport_windows_per_step": int(windows_per_step),
+        "transport_sinkhorn_iters": int(sinkhorn_iters),
+        "transport_hard_topk": int(hard_topk),
+        "transport_normalize_pair_cost": bool(normalize_pair_cost),
+        "transport_initial_loss": float(loss_trace[0]) if loss_trace else None,
+        "transport_final_loss": float(loss_trace[-1]) if loss_trace else None,
+        "transport_moved_group_frac": float(moved_frac),
+        "transport_position_changed_frac": float(position_changed_frac),
+        "transport_seconds": float(time.perf_counter() - started),
+    }
+    return final_perm.to(device=base_perm.device), stats
+
+
+def _capacity_sinkhorn(
+    logits: Any,
+    *,
+    capacity: float,
+    iterations: int,
+    torch_module: Any,
+) -> Any:
+    scaled = logits - logits.max()
+    assignment = torch_module.exp(scaled).clamp_min(1.0e-12)
+    for _ in range(max(1, int(iterations))):
+        assignment = assignment / assignment.sum(dim=1, keepdim=True).clamp_min(1.0e-12)
+        assignment = assignment * (
+            float(capacity) / assignment.sum(dim=0, keepdim=True).clamp_min(1.0e-12)
+        )
+    assignment = assignment / assignment.sum(dim=1, keepdim=True).clamp_min(1.0e-12)
+    assignment = assignment * (
+        float(capacity) / assignment.sum(dim=0, keepdim=True).clamp_min(1.0e-12)
+    )
+    return assignment
+
+
+def _transport_pair_window_loss(
+    weight: Any,
+    hessian: Any,
+    cols: Any,
+    assignment: Any,
+    *,
+    normalize_pair_cost: bool,
+    torch_module: Any,
+) -> Any:
+    W = weight.index_select(1, cols)
+    H = hessian.index_select(0, cols).index_select(1, cols)
+    pair_cost = W.t().matmul(W) * H
+    pair_cost = 0.5 * (pair_cost + pair_cost.t())
+    if bool(normalize_pair_cost):
+        pair_cost = pair_cost / pair_cost.abs().mean().clamp_min(1.0e-12)
+    return 0.5 * (assignment * pair_cost.matmul(assignment)).sum() / float(assignment.shape[1])
+
+
+def _capacity_round_assignment(
+    logits: Any,
+    *,
+    base_perm: Any,
+    usable: int,
+    block_count: int,
+    block_size: int,
+    hard_topk: int,
+    torch_module: Any,
+) -> Any:
+    usable_cols = [int(col) for col in base_perm[:usable].detach().cpu().tolist()]
+    tail = [int(col) for col in base_perm[usable:].detach().cpu().tolist()]
+    local_scores = logits.index_select(
+        0,
+        torch_module.tensor(usable_cols, dtype=torch_module.long, device="cpu"),
+    )
+    topk = max(1, min(int(hard_topk), int(block_count)))
+    top_values, top_groups = torch_module.topk(local_scores, topk, dim=1, largest=True)
+    candidates: list[tuple[float, int, int]] = []
+    for local_index, col in enumerate(usable_cols):
+        for rank in range(topk):
+            candidates.append(
+                (
+                    float(top_values[local_index, rank].item()),
+                    int(col),
+                    int(top_groups[local_index, rank].item()),
+                )
+            )
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    groups: list[list[int]] = [[] for _ in range(int(block_count))]
+    assigned: set[int] = set()
+    for _, col, group in candidates:
+        if col in assigned or len(groups[group]) >= block_size:
+            continue
+        groups[group].append(col)
+        assigned.add(col)
+
+    open_groups = [group for group in range(int(block_count)) if len(groups[group]) < block_size]
+    for position, col in enumerate(usable_cols):
+        if col in assigned:
+            continue
+        base_group = int(position) // int(block_size)
+        if len(groups[base_group]) < block_size:
+            target = base_group
+        else:
+            while open_groups and len(groups[open_groups[0]]) >= block_size:
+                open_groups.pop(0)
+            if not open_groups:
+                raise RuntimeError("Capacity rounding failed: no open groups left.")
+            target = int(open_groups[0])
+        groups[target].append(col)
+        assigned.add(col)
+
+    flat: list[int] = []
+    for group in groups:
+        if len(group) != block_size:
+            raise RuntimeError(
+                f"Capacity rounding produced group with {len(group)} columns; expected {block_size}."
+            )
+        flat.extend(group)
+    return torch_module.tensor(flat + tail, dtype=torch_module.long, device="cpu")
+
+
+def _column_group_assignments(
+    base_perm: Any,
+    final_perm: Any,
+    *,
+    columns: int,
+    usable: int,
+    block_size: int,
+    torch_module: Any,
+) -> tuple[Any, Any]:
+    base_group = torch_module.full((int(columns),), -1, dtype=torch_module.long, device="cpu")
+    final_group = torch_module.full((int(columns),), -1, dtype=torch_module.long, device="cpu")
+    for pos, col in enumerate(base_perm[:usable].detach().cpu().tolist()):
+        base_group[int(col)] = int(pos) // int(block_size)
+    for pos, col in enumerate(final_perm[:usable].detach().cpu().tolist()):
+        final_group[int(col)] = int(pos) // int(block_size)
+    return base_group, final_group
 
 
 def _softsort_matrix(
