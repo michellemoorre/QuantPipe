@@ -6,6 +6,7 @@ import json
 import math
 import time
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -429,6 +430,21 @@ def _bench_layer_permutations(
                         "wanda_projection_swap_accept_rate": _scalar_or_none(
                             projection.get("swap_accept_rate")
                         ),
+                        "wanda_projection_swap_score_mode": projection.get(
+                            "swap_score_mode"
+                        ),
+                        "wanda_projection_swap_beam_size": int(
+                            projection.get("swap_beam_size") or 0
+                        ),
+                        "wanda_projection_swap_initial_score": _scalar_or_none(
+                            projection.get("swap_initial_score")
+                        ),
+                        "wanda_projection_swap_final_score": _scalar_or_none(
+                            projection.get("swap_final_score")
+                        ),
+                        "wanda_projection_swap_score_gain_sum": _scalar_or_none(
+                            projection.get("swap_score_gain_sum")
+                        ),
                     }
                 )
             rows.extend(variant_rows)
@@ -745,6 +761,10 @@ def _build_permutation(
         "wanda_unstructured_swaps",
         "wanda_unstruct_swap_hillclimb",
         "wanda_unstruct_swaps",
+        "wanda_unstructured_schur_beam_search",
+        "wanda_unstructured_schur_beam",
+        "wanda_unstruct_schur_beam_search",
+        "wanda_unstruct_schur_beam",
     }:
         keep_mask = context.get("down_wanda_keep_mask")
         keep_rate = context.get("down_wanda_keep_rate")
@@ -770,13 +790,33 @@ def _build_permutation(
             )
         else:
             raise ValueError(f"Unsupported Wanda swap init: {init!r}")
-        perm, stats = _wanda_projection_swap_hillclimb(
-            keep_mask,
-            base_perm=base,
-            trials=int(cfg.get("trials", 20000)),
-            seed=int(cfg.get("seed", 0)),
-            torch_module=torch_module,
-        )
+        if "schur" in kind:
+            down_weight = context.get("down_weight")
+            down_hessian = context.get("down_hessian")
+            if down_weight is None or down_hessian is None:
+                raise RuntimeError(
+                    f"Permutation kind {kind!r} requires down_proj Hessian context."
+                )
+            perm, stats = _wanda_schur_beam_swap_search(
+                down_weight,
+                down_hessian,
+                base_perm=base,
+                trials=int(cfg.get("trials", 5000)),
+                seed=int(cfg.get("seed", 0)),
+                beam_size=int(cfg.get("beam_size", 4)),
+                prune_n=int(cfg.get("prune_n", context.get("prune_n", 4))),
+                prune_m=int(cfg.get("prune_m", context.get("prune_m", 8))),
+                damp=float(cfg.get("score_damp", 1.0e-4)),
+                torch_module=torch_module,
+            )
+        else:
+            perm, stats = _wanda_projection_swap_hillclimb(
+                keep_mask,
+                base_perm=base,
+                trials=int(cfg.get("trials", 20000)),
+                seed=int(cfg.get("seed", 0)),
+                torch_module=torch_module,
+            )
         context.setdefault("swap_stats_by_name", {})[str(cfg["name"])] = stats
         return perm.to(device=down.weight.device)
     raise ValueError(f"Unsupported FFN permutation kind: {kind!r}")
@@ -808,21 +848,24 @@ def _build_permutation_context(
 ) -> dict[str, Any]:
     kinds = {str(item.get("kind") or "").lower() for item in permutations}
     needs_wanda = any(kind.startswith("wanda_unstruct") for kind in kinds)
+    needs_down_hessian = any("schur" in kind for kind in kinds)
     if not needs_wanda:
         return {}
 
-    scaler_row = _collect_down_scaler_row(
+    down_stats = _collect_down_statistics(
         layer=layer,
         layer_index=layer_index,
         samples=samples,
         decoder_parent=decoder_parent,
         device=device,
+        include_hessian=needs_down_hessian,
         wrapper_cls=wrapper_cls,
         resolve_module=resolve_module,
         forward_layer_sample=forward_layer_sample,
         sync_device=sync_device,
         torch_module=torch_module,
     )
+    scaler_row = down_stats["scaler_row"]
     down = resolve_module(layer, "mlp.down_proj")
     sparsity_ratio = getattr(standalone_config.compression, "sparsity_ratio", None)
     if sparsity_ratio is None:
@@ -833,21 +876,32 @@ def _build_permutation_context(
         sparsity_ratio=float(sparsity_ratio),
         torch_module=torch_module,
     )
-    return {
+    context = {
         "down_wanda_scaler_row": scaler_row.detach(),
         "down_wanda_keep_mask": keep_mask.detach(),
         "down_wanda_keep_rate": keep_rate.detach(),
         "down_wanda_sparsity_ratio": float(sparsity_ratio),
+        "prune_n": int(getattr(standalone_config.compression, "prune_n", 4)),
+        "prune_m": int(getattr(standalone_config.compression, "prune_m", 8)),
     }
+    if needs_down_hessian:
+        context.update(
+            {
+                "down_weight": down.weight.detach().float().cpu(),
+                "down_hessian": down_stats["hessian"],
+            }
+        )
+    return context
 
 
-def _collect_down_scaler_row(
+def _collect_down_statistics(
     *,
     layer: Any,
     layer_index: int,
     samples: list[Any],
     decoder_parent: Any,
     device: str,
+    include_hessian: bool,
     wrapper_cls: Any,
     resolve_module: Any,
     forward_layer_sample: Any,
@@ -881,7 +935,10 @@ def _collect_down_scaler_row(
                     device=device,
                 )
         sync_device(torch_module.device(device))
-        return wrapper.scaler_row.detach().clone()
+        stats = {"scaler_row": wrapper.scaler_row.detach().clone()}
+        if include_hessian:
+            stats["hessian"] = wrapper.H.detach().float().cpu().clone()
+        return stats
     finally:
         handle.remove()
         wrapper.free()
@@ -1005,6 +1062,188 @@ def _wanda_projection_swap_hillclimb(
         "swap_final_exact_group_frac": float(final_exact),
     }
     return perm_cpu.to(device=base_perm.device), stats
+
+
+def _wanda_schur_beam_swap_search(
+    weight: Any,
+    hessian: Any,
+    *,
+    base_perm: Any,
+    trials: int,
+    seed: int,
+    beam_size: int,
+    prune_n: int,
+    prune_m: int,
+    damp: float,
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    columns = int(weight.shape[1])
+    block_size = int(prune_m)
+    block_count = columns // block_size
+    usable = block_count * block_size
+    beam_size = max(1, int(beam_size))
+    trials = int(max(trials, 0))
+    if usable <= 0 or trials <= 0:
+        return base_perm, {
+            "swap_trials": trials,
+            "swap_accepted": 0,
+            "swap_accept_rate": 0.0,
+            "swap_score_mode": "schur_block_gram",
+            "swap_beam_size": beam_size,
+        }
+
+    weight_cpu = weight.detach().to(device="cpu", dtype=torch_module.float32)
+    hessian_cpu = hessian.detach().to(device="cpu", dtype=torch_module.float32)
+    perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
+    keep_idx, pruned_idx = _nm_candidate_indices(
+        prune_n=int(prune_n),
+        prune_m=block_size,
+        torch_module=torch_module,
+    )
+
+    def block_score(perm_cpu: Any, block: int) -> float:
+        start = int(block) * block_size
+        cols = perm_cpu[start : start + block_size]
+        return _schur_block_gram_score(
+            weight_cpu,
+            hessian_cpu,
+            cols,
+            keep_idx=keep_idx,
+            pruned_idx=pruned_idx,
+            damp=float(damp),
+            torch_module=torch_module,
+        )
+
+    initial_scores = torch_module.empty(block_count, dtype=torch_module.float64)
+    for block in range(block_count):
+        initial_scores[block] = block_score(perm0, block)
+    initial_total = float(initial_scores.sum().item())
+
+    states: list[dict[str, Any]] = [
+        {
+            "score": initial_total,
+            "perm": perm0,
+            "block_scores": initial_scores,
+        }
+    ]
+    generator = torch_module.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    pairs = torch_module.randint(0, usable, (trials, 2), generator=generator)
+    accepted = 0
+    evaluated = 0
+    skipped_same_block = 0
+
+    for trial, pair in enumerate(pairs.tolist()):
+        left, right = int(pair[0]), int(pair[1])
+        if left == right:
+            continue
+        left_block = left // block_size
+        right_block = right // block_size
+        if left_block == right_block:
+            skipped_same_block += 1
+            continue
+
+        parent_index = trial % len(states)
+        parent = states[parent_index]
+        perm_cpu = parent["perm"]
+        block_scores = parent["block_scores"]
+        old_local = float(block_scores[left_block].item() + block_scores[right_block].item())
+
+        candidate_perm = perm_cpu.clone()
+        left_col = int(candidate_perm[left].item())
+        right_col = int(candidate_perm[right].item())
+        candidate_perm[left] = right_col
+        candidate_perm[right] = left_col
+        new_left = block_score(candidate_perm, left_block)
+        new_right = block_score(candidate_perm, right_block)
+        new_score = float(parent["score"] - old_local + new_left + new_right)
+        evaluated += 1
+
+        if new_score >= float(parent["score"]) - 1.0e-12:
+            continue
+
+        candidate_scores = block_scores.clone()
+        candidate_scores[left_block] = new_left
+        candidate_scores[right_block] = new_right
+        states.append(
+            {
+                "score": new_score,
+                "perm": candidate_perm,
+                "block_scores": candidate_scores,
+            }
+        )
+        states.sort(key=lambda item: float(item["score"]))
+        if len(states) > beam_size:
+            states = states[:beam_size]
+        accepted += 1
+
+    best = min(states, key=lambda item: float(item["score"]))
+    final_score = float(best["score"])
+    stats = {
+        "swap_trials": int(trials),
+        "swap_evaluated": int(evaluated),
+        "swap_accepted": int(accepted),
+        "swap_accept_rate": float(accepted / max(evaluated, 1)),
+        "swap_skipped_same_block": int(skipped_same_block),
+        "swap_score_mode": "schur_block_gram",
+        "swap_beam_size": int(beam_size),
+        "swap_initial_score": float(initial_total),
+        "swap_final_score": float(final_score),
+        "swap_score_gain_sum": float(initial_total - final_score),
+    }
+    return best["perm"].to(device=base_perm.device), stats
+
+
+def _nm_candidate_indices(
+    *,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> tuple[Any, Any]:
+    prune_n = int(prune_n)
+    prune_m = int(prune_m)
+    keep_count = prune_m - prune_n
+    if prune_n <= 0 or keep_count <= 0:
+        raise ValueError(f"Expected 0 < prune_n < prune_m, got {prune_n}:{prune_m}")
+    choices = list(combinations(range(prune_m), keep_count))
+    keep_idx = torch_module.tensor(choices, dtype=torch_module.long, device="cpu")
+    all_cols = set(range(prune_m))
+    pruned = [sorted(all_cols - set(choice)) for choice in choices]
+    pruned_idx = torch_module.tensor(pruned, dtype=torch_module.long, device="cpu")
+    return keep_idx, pruned_idx
+
+
+def _schur_block_gram_score(
+    weight: Any,
+    hessian: Any,
+    cols: Any,
+    *,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    torch_module: Any,
+) -> float:
+    W = weight.index_select(1, cols)
+    gram = W.t().matmul(W)
+    H = hessian.index_select(0, cols).index_select(1, cols)
+    H = 0.5 * (H + H.t())
+
+    retained = _candidate_subblocks_local(H, keep_idx, keep_idx)
+    pruned = _candidate_subblocks_local(H, pruned_idx, pruned_idx)
+    cross = _candidate_subblocks_local(H, pruned_idx, keep_idx)
+    eye = torch_module.eye(int(keep_idx.shape[1]), dtype=H.dtype, device=H.device)
+    retained = retained + float(damp) * eye
+    solved = torch_module.linalg.solve(retained, cross.transpose(-1, -2))
+    kernels = pruned - cross @ solved
+    kernels = 0.5 * (kernels + kernels.transpose(-1, -2))
+
+    pruned_gram = _candidate_subblocks_local(gram, pruned_idx, pruned_idx)
+    scores = (kernels * pruned_gram).sum(dim=(-1, -2))
+    return float(scores.min().item())
+
+
+def _candidate_subblocks_local(block: Any, row_idx: Any, col_idx: Any) -> Any:
+    return block[row_idx.unsqueeze(-1), col_idx.unsqueeze(-2)]
 
 
 def _balanced_order(order: Any, *, block_size: int, torch_module: Any) -> Any:
@@ -1214,8 +1453,8 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
         "",
         "## Variant Output Proxy",
         "",
-        "| layer | permutation | Wanda proj dev | Wanda exact | swaps | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| layer | permutation | Wanda proj dev | Wanda exact | swaps | score mode | score gain | inv max abs | inv rel mse | compressed KL | compressed rel MSE | compressed top1 | collect s | solve s |",
+        "|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for variant in sorted(variants, key=lambda item: (int(item["layer_index"]), str(item["permutation"]))):
         inv = dict(variant.get("invariance") or {})
@@ -1228,6 +1467,8 @@ def _summary_markdown(rows: list[dict[str, Any]], variants: list[dict[str, Any]]
             f"{_fmt(projection.get('abs_dev_mean'))} | "
             f"{_fmt(projection.get('exact_group_frac'))} | "
             f"{projection.get('swap_accepted', '')} | "
+            f"{projection.get('swap_score_mode', '')} | "
+            f"{_fmt(projection.get('swap_score_gain_sum'))} | "
             f"{_fmt(inv.get('max_abs'))} | "
             f"{_fmt(inv.get('relative_mse'))} | "
             f"{_fmt(comp.get('kl_mean'))} | "
