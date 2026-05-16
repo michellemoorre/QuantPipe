@@ -282,6 +282,7 @@ def _build_gptq_config(
     quant_cfg["gptq"] = gptq_cfg
     if schedule_override is not None:
         quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
+        _apply_schedule_default_to_weights(quant_cfg, schedule_override)
     quant_cfg["data"] = _data_config(variant=variant, view_dir=view_dir, ctx_len=ctx_len)
     cfg["quantize"] = {quant_key: quant_cfg}
 
@@ -371,6 +372,7 @@ def _build_obr_config(
     quant_cfg["gptq"] = gptq_cfg
     if schedule_override is not None:
         quant_cfg["weight_schedule"] = copy.deepcopy(schedule_override)
+        _apply_schedule_default_to_weights(quant_cfg, schedule_override)
     quant_cfg["data"] = copy.deepcopy(data_cfg)
     if obr_target_profile != "base":
         _apply_obr_target_profile(
@@ -434,6 +436,20 @@ def _relax_weight_schedule_matches(schedule_cfg: dict[str, Any]) -> dict[str, An
             match["allow_missing"] = True
             group["match"] = match
     return schedule
+
+
+def _apply_schedule_default_to_weights(
+    quant_cfg: dict[str, Any],
+    schedule_cfg: dict[str, Any],
+) -> None:
+    default_weights = ((schedule_cfg.get("default") or {}).get("weights") or {})
+    if not isinstance(default_weights, dict):
+        return
+    weights_cfg = dict(quant_cfg.get("weights") or {})
+    for key in ("type", "n_bit", "symmetric", "granularity"):
+        if key in default_weights:
+            weights_cfg[key] = copy.deepcopy(default_weights[key])
+    quant_cfg["weights"] = weights_cfg
 
 
 def _apply_obr_target_profile(
