@@ -1,0 +1,151 @@
+run:
+  name: gemma4_e2b_it_bf16_eoq_layer_hloss_downproj_discrete_polish
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: eoq_bench
+    name: eoq_hloss_downproj_l4_l12_l20_discrete_polish
+    use: downproj_l4_l12_l20
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+eoq_bench:
+  downproj_l4_l12_l20:
+    include_module_patterns:
+      - "model.language_model.layers.4.mlp.down_proj"
+      - "model.language_model.layers.12.mlp.down_proj"
+      - "model.language_model.layers.20.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    require_selected_module_count: 3
+    data:
+      dataset: text
+      split: train
+      data_files:
+        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
+      n_samples: 141
+      seq_len: 5120
+      sample_mode: joined_chunks
+      format: plain
+    compression:
+      w_bits: 4
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 21
+      profile_stdout: true
+    backend:
+      name: eoq_joint1
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+      eoq_steps: 256
+      eoq_lr_mask: 0.0
+      eoq_lr_scale: 0.01
+      eoq_tau_start: 0.3
+      eoq_tau_end: 0.05
+      eoq_row_batch_size: 512
+      eoq_scale_refit_sweeps: 4
+      eoq_init_logit_gap: 2.0
+      eoq_logit_noise: 0.0
+      eoq_grad_clip: 1.0
+      eoq_trace_interval: 32
+      eoq_trace_hard_eval: true
+      eoq_finalize_best_trace: true
+      eoq_objective: reconstruction
+      eoq_mask_parameterization: coord
+      eoq_oracle_diagnostics: false
+      eoq_postquant_diagnostics: true
+      eoq_discrete_diagnostics: true
+      eoq_discrete_diagnostics_row_batch_size: 64
+      eoq_discrete_support_target_mode: postquant_block8
+      eoq_discrete_polish_mode: none
+      eoq_discrete_polish_rounds: 0
+      eoq_discrete_polish_budget_frac: 0.001
+      eoq_discrete_polish_accept: true
+    variants:
+      - name: pcg_s0
+        backend:
+          eoq_steps: 0
+          eoq_lr_mask: 0.0
+          eoq_lr_scale: 0.0
+          eoq_trace_interval: 0
+          eoq_trace_hard_eval: false
+          eoq_finalize_best_trace: false
+          eoq_logit_noise: 0.0
+        compute_exact_baseline: true
+      - name: coord_scale_s256
+        backend: {}
+        compute_exact_baseline: false
+      - name: code_block_b0005_r2
+        backend:
+          eoq_discrete_polish_mode: code_block
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.0005
+        compute_exact_baseline: false
+      - name: code_block_b002_r2
+        backend:
+          eoq_discrete_polish_mode: code_block
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.002
+        compute_exact_baseline: false
+      - name: support70_b0005_r2
+        backend:
+          eoq_discrete_polish_mode: support70
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.0005
+        compute_exact_baseline: false
+      - name: support70_b002_r2
+        backend:
+          eoq_discrete_polish_mode: support70
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.002
+        compute_exact_baseline: false
+      - name: code_then_support_b001_r2
+        backend:
+          eoq_discrete_polish_mode: code_then_support
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.001
+        compute_exact_baseline: false
+      - name: support_then_code_b001_r2
+        backend:
+          eoq_discrete_polish_mode: support_then_code
+          eoq_discrete_polish_rounds: 2
+          eoq_discrete_polish_budget_frac: 0.001
+        compute_exact_baseline: false
+    input_dump:
+      enabled: true
+      max_tokens_per_module: 4096
+      dtype: float16
+    execution:
+      groups: [3]
+      cache_device: cpu
+      profile_stdout: true

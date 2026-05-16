@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, product
 from typing import Any
 
 import torch
@@ -302,6 +302,21 @@ def _normalize_postquant_polish_mode(mode: str) -> str:
     }:
         return "postquant_block8_same_mask"
     raise ValueError(f"Unsupported EOQ postquant polish mode: {mode!r}")
+
+
+def _normalize_discrete_polish_mode(mode: str) -> str:
+    normalized = str(mode).lower()
+    if normalized in {"none", "off", "false", "0"}:
+        return "none"
+    if normalized in {"code", "codes", "code_block", "block_code", "fixed_mask_code"}:
+        return "code_block"
+    if normalized in {"support", "support70", "mask", "mask70", "local_support70"}:
+        return "support70"
+    if normalized in {"code_then_support", "codes_then_support", "code_support"}:
+        return "code_then_support"
+    if normalized in {"support_then_code", "support_code"}:
+        return "support_then_code"
+    raise ValueError(f"Unsupported EOQ discrete polish mode: {mode!r}")
 
 
 @torch.no_grad()
@@ -698,6 +713,20 @@ def _nearest_nonzero_codes(values: torch.Tensor) -> torch.Tensor:
     return codes[nearest]
 
 
+def _nonzero_codebook(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    return torch.tensor(_NONZERO_INT4_CODES, device=device, dtype=dtype)
+
+
+def _nonzero_code_indices(codes: torch.Tensor) -> torch.Tensor:
+    rounded = codes.round().to(dtype=torch.long)
+    indices = torch.where(rounded < 0, rounded + 7, rounded + 6)
+    return indices.clamp(min=0, max=len(_NONZERO_INT4_CODES) - 1)
+
+
+def _code_neighbor_offsets(device: torch.device) -> torch.Tensor:
+    return torch.tensor(list(product((-1, 0, 1), repeat=4)), device=device, dtype=torch.long)
+
+
 def _soft_nonzero_codes(values: torch.Tensor, tau: float) -> torch.Tensor:
     codes = torch.tensor(_NONZERO_INT4_CODES, device=values.device, dtype=values.dtype)
     logits = -((values.unsqueeze(-1) - codes) ** 2) / (2.0 * max(float(tau), 1e-6) ** 2)
@@ -944,6 +973,576 @@ def _postquant_same_mask_polish(
 
 
 @torch.no_grad()
+def _postquant_pre_refit_state(
+    W: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    target = mask.to(dtype=W.dtype) * (W + delta)
+    return _quantize_nonzero(target, mask, scales, group_size)
+
+
+@torch.no_grad()
+def _scale_kkt_diagnostics(
+    residual: torch.Tensor,
+    mask: torch.Tensor,
+    codes: torch.Tensor,
+    *,
+    group_size: int,
+) -> dict[str, float]:
+    rows, columns = residual.shape
+    groups = columns // group_size
+    mask_f = mask.to(dtype=residual.dtype)
+    active_residual = residual * mask_f
+    active_norm = torch.linalg.vector_norm(active_residual).clamp_min(
+        torch.finfo(torch.float32).eps
+    )
+    grouped_residual = residual.reshape(rows, groups, group_size)
+    grouped_codes = (codes.to(dtype=residual.dtype) * mask_f).reshape(rows, groups, group_size)
+    dot = (grouped_residual * grouped_codes).sum(dim=-1)
+    denom = (grouped_codes * grouped_codes).sum(dim=-1).clamp_min(1e-12)
+    projection_norm = torch.sqrt((dot * dot / denom).sum())
+    return {
+        "scale_foc_rms": float(torch.sqrt((dot * dot).mean()).item()),
+        "scale_foc_max_abs": float(dot.abs().max().item()),
+        "scale_projection_ratio_to_active": float((projection_norm / active_norm).item()),
+    }
+
+
+@torch.no_grad()
+def _active_code_kkt_diagnostics(
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    residual: torch.Tensor,
+    group_size: int,
+    *,
+    eps: float = 1e-12,
+) -> dict[str, float]:
+    codebook = _nonzero_codebook(codes.device, codes.dtype)
+    active = mask.bool()
+    if not bool(active.any().item()):
+        return {
+            "active_code_improvable_frac": 0.0,
+            "active_code_best_gain_sum": 0.0,
+            "active_code_adjacent_gain_sum": 0.0,
+            "active_code_saturation_frac": 0.0,
+            "active_code_margin_median": 0.0,
+            "active_code_gain_p99": 0.0,
+        }
+    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
+    current_codes = codes.to(dtype=scale_expanded.dtype)
+    deltas = scale_expanded.unsqueeze(-1) * (codebook.reshape(1, 1, -1) - current_codes.unsqueeze(-1))
+    h_diag = H.diagonal().to(device=codes.device, dtype=scale_expanded.dtype).reshape(1, -1)
+    delta_loss = residual.to(dtype=scale_expanded.dtype).unsqueeze(-1) * deltas
+    delta_loss = delta_loss + 0.5 * h_diag.unsqueeze(-1) * deltas * deltas
+    current_idx = _nonzero_code_indices(codes)
+    delta_loss.scatter_(-1, current_idx.unsqueeze(-1), 0.0)
+    best_delta = delta_loss.min(dim=-1).values[active]
+    best_gain = torch.clamp(-best_delta, min=0.0)
+
+    previous_idx = (current_idx - 1).clamp_min(0)
+    next_idx = (current_idx + 1).clamp_max(len(_NONZERO_INT4_CODES) - 1)
+    adjacent_idx = torch.stack((previous_idx, next_idx), dim=-1)
+    adjacent_delta = delta_loss.gather(-1, adjacent_idx).min(dim=-1).values[active]
+    adjacent_gain = torch.clamp(-adjacent_delta, min=0.0)
+    active_codes = current_codes[active]
+    return {
+        "active_code_improvable_frac": float((best_delta < -float(eps)).float().mean().item()),
+        "active_code_best_gain_sum": float(best_gain.sum().item()),
+        "active_code_adjacent_gain_sum": float(adjacent_gain.sum().item()),
+        "active_code_saturation_frac": float((active_codes.abs() == 7).float().mean().item()),
+        "active_code_margin_median": float(torch.quantile(best_delta.float(), 0.50).item()),
+        "active_code_gain_p99": float(torch.quantile(best_gain.float(), 0.99).item()),
+    }
+
+
+@torch.no_grad()
+def _fixed_mask_block_code_candidates(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    row_batch_size: int,
+    h_blocks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    block = 8
+    rows, columns = W.shape
+    groups = columns // block
+    if h_blocks is None:
+        h_blocks = torch.stack(
+            [H[start : start + block, start : start + block] for start in range(0, columns, block)],
+            dim=0,
+        ).to(device=W.device, dtype=torch.float32)
+    else:
+        h_blocks = h_blocks.to(device=W.device, dtype=torch.float32)
+    offsets = _code_neighbor_offsets(W.device)
+    codebook = _nonzero_codebook(W.device, W.dtype)
+    best_delta = torch.empty((rows, groups), device=W.device, dtype=torch.float32)
+    best_codes = torch.empty((rows, groups, block), device=W.device, dtype=W.dtype)
+    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    batch_size = max(1, int(row_batch_size))
+    for start in range(0, rows, batch_size):
+        end = min(start + batch_size, rows)
+        mask_g = mask[start:end].reshape(end - start, groups, block).bool()
+        codes_g = codes[start:end].reshape(end - start, groups, block).to(dtype=W.dtype)
+        scales_g = scale_expanded[start:end].reshape(end - start, groups, block)
+        residual_g = residual[start:end].reshape(end - start, groups, block)
+        active_rank = mask_g.long().cumsum(dim=-1).sub(1).clamp(min=0, max=3)
+        flat_rank = active_rank.reshape(-1)
+        offset_by_coord = offsets[:, flat_rank]
+        offset_by_coord = offset_by_coord.t().reshape(end - start, groups, block, -1)
+        offset_by_coord = offset_by_coord.permute(0, 1, 3, 2)
+        offset_by_coord = torch.where(mask_g.unsqueeze(2), offset_by_coord, 0)
+        current_idx = _nonzero_code_indices(codes_g)
+        candidate_idx = (current_idx.unsqueeze(2) + offset_by_coord).clamp(
+            min=0,
+            max=len(_NONZERO_INT4_CODES) - 1,
+        )
+        candidate_codes = codebook[candidate_idx] * mask_g.unsqueeze(2).to(dtype=W.dtype)
+        d = (candidate_codes - codes_g.unsqueeze(2)) * scales_g.unsqueeze(2)
+        linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
+        quadratic = torch.einsum("bgse,gef,bgsf->bgs", d.float(), h_blocks, d.float())
+        delta_loss = linear.float() + 0.5 * quadratic
+        batch_best_delta, batch_best_idx = delta_loss.min(dim=-1)
+        gather_idx = batch_best_idx.reshape(end - start, groups, 1, 1).expand(-1, -1, 1, block)
+        batch_best_codes = candidate_codes.gather(2, gather_idx).squeeze(2)
+        best_delta[start:end] = batch_best_delta
+        best_codes[start:end] = batch_best_codes
+    return best_delta, best_codes
+
+
+@torch.no_grad()
+def _support70_candidates(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    row_batch_size: int,
+    target_mode: str,
+    h_blocks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    block = 8
+    rows, columns = W.shape
+    groups = columns // block
+    patterns = _subset_patterns(W.device, W.dtype, block=block)
+    if h_blocks is None:
+        h_blocks = torch.stack(
+            [H[start : start + block, start : start + block] for start in range(0, columns, block)],
+            dim=0,
+        ).to(device=W.device, dtype=W.dtype)
+    else:
+        h_blocks = h_blocks.to(device=W.device, dtype=W.dtype)
+    best_delta = torch.empty((rows, groups), device=W.device, dtype=torch.float32)
+    best_mask = torch.empty((rows, groups, block), device=W.device, dtype=torch.bool)
+    best_codes = torch.empty((rows, groups, block), device=W.device, dtype=W.dtype)
+    batch_size = max(1, int(row_batch_size))
+    for start in range(0, rows, batch_size):
+        end = min(start + batch_size, rows)
+        q_swap, _q_candidate, residual = _oracle_candidate_values(
+            W[start:end],
+            H,
+            mask[start:end],
+            delta[start:end],
+            quantized[start:end],
+            scales[start:end],
+            group_size,
+            target_mode=target_mode,
+            h_blocks=h_blocks,
+        )
+        delta_loss, _linear = _oracle_delta_from_values(
+            q_swap,
+            quantized[start:end].to(dtype=W.dtype),
+            residual,
+            h_blocks,
+            patterns,
+        )
+        current_indices = _subset_indices_from_mask(mask[start:end], block=block)
+        delta_loss.scatter_(-1, current_indices.unsqueeze(-1), 0.0)
+        batch_best_delta, batch_best_idx = delta_loss.min(dim=-1)
+        batch_best_mask = patterns[batch_best_idx.reshape(-1)].reshape(end - start, groups, block)
+        q_values = q_swap.reshape(end - start, groups, block)
+        scale_values = _expand_group_values(scales[start:end], group_size).reshape(
+            end - start,
+            groups,
+            block,
+        )
+        batch_best_codes = _nearest_nonzero_codes(q_values / scale_values)
+        batch_best_codes = batch_best_codes * batch_best_mask.to(dtype=W.dtype)
+        best_delta[start:end] = batch_best_delta.float()
+        best_mask[start:end] = batch_best_mask.bool()
+        best_codes[start:end] = batch_best_codes
+    return best_delta, best_mask, best_codes
+
+
+@torch.no_grad()
+def _discrete_stationarity_diagnostics(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    row_batch_size: int,
+    reference_zero_loss: float,
+    support_target_mode: str,
+    eps: float = 1e-12,
+    prefix: str = "",
+) -> dict[str, float]:
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    h_blocks = torch.stack(
+        [H[start : start + 8, start : start + 8] for start in range(0, W.shape[1], 8)],
+        dim=0,
+    ).to(device=W.device, dtype=torch.float32)
+    stats: dict[str, float] = {}
+    stats.update(_scale_kkt_diagnostics(residual, mask, codes, group_size=group_size))
+    stats.update(
+        _active_code_kkt_diagnostics(
+            H,
+            mask,
+            codes,
+            scales,
+            residual,
+            group_size,
+            eps=eps,
+        )
+    )
+    block_delta, _block_codes = _fixed_mask_block_code_candidates(
+        W,
+        H,
+        mask,
+        quantized,
+        codes,
+        scales,
+        group_size,
+        row_batch_size=row_batch_size,
+        h_blocks=h_blocks,
+    )
+    block_gain = torch.clamp(-block_delta, min=0.0)
+    stats.update(
+        {
+            "fixed_mask_block_code_improvable_frac": float(
+                (block_delta < -float(eps)).float().mean().item()
+            ),
+            "fixed_mask_block_code_gain_sum": float(block_gain.sum().item()),
+            "fixed_mask_block_code_gain_norm": _normalized_loss(
+                float(block_gain.sum().item()),
+                reference_zero_loss,
+            ),
+            "fixed_mask_block_code_gain_p99": float(torch.quantile(block_gain.float(), 0.99).item()),
+        }
+    )
+    support_delta, _support_mask, _support_codes = _support70_candidates(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        scales,
+        group_size,
+        row_batch_size=row_batch_size,
+        target_mode=support_target_mode,
+        h_blocks=h_blocks.to(dtype=W.dtype),
+    )
+    support_gain = torch.clamp(-support_delta, min=0.0)
+    stats.update(
+        {
+            "support70_improvable_group_frac": float(
+                (support_delta < -float(eps)).float().mean().item()
+            ),
+            "support70_best_gain_sum": float(support_gain.sum().item()),
+            "support70_best_gain_norm": _normalized_loss(
+                float(support_gain.sum().item()),
+                reference_zero_loss,
+            ),
+            "support70_best_gain_p99": float(torch.quantile(support_gain.float(), 0.99).item()),
+        }
+    )
+    if prefix:
+        return {f"{prefix}{key}": value for key, value in stats.items()}
+    return stats
+
+
+def _select_positive_blocks(delta: torch.Tensor, budget_frac: float, eps: float) -> torch.Tensor:
+    gain = torch.clamp(-delta.reshape(-1), min=0.0)
+    positive = gain > float(eps)
+    count = int(positive.sum().item())
+    if count <= 0:
+        return torch.empty(0, device=delta.device, dtype=torch.long)
+    budget = max(1, int(delta.numel() * max(0.0, float(budget_frac))))
+    budget = min(budget, count)
+    return torch.topk(gain, k=budget, largest=True).indices
+
+
+@torch.no_grad()
+def _apply_block_updates(
+    mask: torch.Tensor,
+    codes: torch.Tensor,
+    selected_flat: torch.Tensor,
+    candidate_mask_g: torch.Tensor | None,
+    candidate_codes_g: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    block = candidate_codes_g.shape[-1]
+    rows, groups, _block = candidate_codes_g.shape
+    del rows, _block
+    proposed_mask = mask.detach().bool().clone()
+    proposed_codes = codes.detach().clone()
+    if selected_flat.numel() == 0:
+        return proposed_mask, proposed_codes
+    row_idx = torch.div(selected_flat, groups, rounding_mode="floor")
+    group_idx = selected_flat - row_idx * groups
+    proposed_codes_g = proposed_codes.reshape(proposed_codes.shape[0], groups, block)
+    proposed_codes_g[row_idx, group_idx] = candidate_codes_g[row_idx, group_idx]
+    if candidate_mask_g is not None:
+        proposed_mask_g = proposed_mask.reshape(proposed_mask.shape[0], groups, block)
+        proposed_mask_g[row_idx, group_idx] = candidate_mask_g[row_idx, group_idx]
+    return proposed_mask, proposed_codes
+
+
+@torch.no_grad()
+def _discrete_polish_once(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    mode: str,
+    delta: torch.Tensor,
+    row_batch_size: int,
+    budget_frac: float,
+    scale_refit_sweeps: int,
+    support_target_mode: str,
+    current_loss: float,
+    accept_if_improves: bool,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, float | int]]:
+    h_blocks = torch.stack(
+        [H[start : start + 8, start : start + 8] for start in range(0, W.shape[1], 8)],
+        dim=0,
+    ).to(device=W.device, dtype=torch.float32)
+    if mode == "code_block":
+        delta_table, candidate_codes = _fixed_mask_block_code_candidates(
+            W,
+            H,
+            mask,
+            quantized,
+            codes,
+            scales,
+            group_size,
+            row_batch_size=row_batch_size,
+            h_blocks=h_blocks,
+        )
+        candidate_mask = None
+    elif mode == "support70":
+        delta_table, candidate_mask, candidate_codes = _support70_candidates(
+            W,
+            H,
+            mask,
+            delta,
+            quantized,
+            scales,
+            group_size,
+            row_batch_size=row_batch_size,
+            target_mode=support_target_mode,
+            h_blocks=h_blocks.to(dtype=W.dtype),
+        )
+    else:
+        raise ValueError(f"Unsupported discrete polish submode: {mode!r}")
+
+    selected = _select_positive_blocks(delta_table, budget_frac, eps)
+    initial_selected = int(selected.numel())
+    if initial_selected == 0:
+        return mask, quantized, codes, scales, current_loss, {
+            f"discrete_{mode}_candidate_blocks": 0,
+            f"discrete_{mode}_accepted_blocks": 0,
+            f"discrete_{mode}_backoff_steps": 0,
+        }
+
+    backoff_steps = 0
+    while selected.numel() > 0:
+        proposed_mask, proposed_codes = _apply_block_updates(
+            mask,
+            codes,
+            selected,
+            candidate_mask,
+            candidate_codes,
+        )
+        proposed_scales, proposed_quantized = _scale_refit(
+            W,
+            H,
+            proposed_mask,
+            proposed_codes,
+            scales,
+            group_size,
+            sweeps=scale_refit_sweeps,
+        )
+        proposed_loss = float(_h_loss(W, proposed_quantized, H).item())
+        if (not accept_if_improves) or proposed_loss <= current_loss + 1e-8:
+            return (
+                proposed_mask,
+                proposed_quantized,
+                proposed_codes,
+                proposed_scales,
+                proposed_loss,
+                {
+                    f"discrete_{mode}_candidate_blocks": initial_selected,
+                    f"discrete_{mode}_accepted_blocks": int(selected.numel()),
+                    f"discrete_{mode}_backoff_steps": backoff_steps,
+                },
+            )
+        backoff_steps += 1
+        selected = selected[: max(0, int(selected.numel()) // 2)]
+
+    return mask, quantized, codes, scales, current_loss, {
+        f"discrete_{mode}_candidate_blocks": initial_selected,
+        f"discrete_{mode}_accepted_blocks": 0,
+        f"discrete_{mode}_backoff_steps": backoff_steps,
+    }
+
+
+@torch.no_grad()
+def _discrete_polish(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    mode: str,
+    rounds: int,
+    row_batch_size: int,
+    budget_frac: float,
+    scale_refit_sweeps: int,
+    support_target_mode: str,
+    accept_if_improves: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, Any]]:
+    normalized_mode = _normalize_discrete_polish_mode(mode)
+    current_mask = mask.detach().bool().clone()
+    current_quantized = quantized.detach().clone()
+    current_codes = codes.detach().clone()
+    current_scales = scales.detach().clone()
+    initial_mask = current_mask.detach().clone()
+    initial_codes = current_codes.detach().clone()
+    initial_loss = float(_h_loss(W, current_quantized, H).item())
+    current_loss = initial_loss
+    stats: dict[str, Any] = {
+        "discrete_polish_mode": normalized_mode,
+        "discrete_polish_rounds": int(max(0, rounds)),
+        "discrete_polish_budget_frac": float(budget_frac),
+        "discrete_polish_accept": bool(accept_if_improves),
+        "discrete_polish_attempted_rounds": 0,
+        "discrete_polish_accepted_rounds": 0,
+        "discrete_polish_accepted_blocks": 0,
+        "discrete_polish_loss_before": initial_loss,
+        "discrete_polish_loss_after": initial_loss,
+        "discrete_polish_gain_sum": 0.0,
+        "discrete_polish_relative_gain": 0.0,
+        "discrete_polish_mask_changed_frac": 0.0,
+        "discrete_polish_active_code_changed_frac": 0.0,
+    }
+    if normalized_mode == "none" or int(rounds) <= 0:
+        return current_mask, current_quantized, current_codes, current_scales, current_loss, stats
+
+    submodes = {
+        "code_block": ("code_block",),
+        "support70": ("support70",),
+        "code_then_support": ("code_block", "support70"),
+        "support_then_code": ("support70", "code_block"),
+    }[normalized_mode]
+    per_mode_stats: dict[str, float | int] = {}
+    for _round in range(int(rounds)):
+        accepted_this_round = 0
+        for submode in submodes:
+            stats["discrete_polish_attempted_rounds"] = int(
+                stats["discrete_polish_attempted_rounds"]
+            ) + 1
+            (
+                proposed_mask,
+                proposed_quantized,
+                proposed_codes,
+                proposed_scales,
+                proposed_loss,
+                sub_stats,
+            ) = _discrete_polish_once(
+                W,
+                H,
+                current_mask,
+                current_quantized,
+                current_codes,
+                current_scales,
+                group_size,
+                mode=submode,
+                delta=delta,
+                row_batch_size=row_batch_size,
+                budget_frac=budget_frac,
+                scale_refit_sweeps=scale_refit_sweeps,
+                support_target_mode=support_target_mode,
+                current_loss=current_loss,
+                accept_if_improves=accept_if_improves,
+            )
+            per_mode_stats.update(sub_stats)
+            accepted_blocks = int(sub_stats.get(f"discrete_{submode}_accepted_blocks", 0))
+            if accepted_blocks > 0:
+                current_mask = proposed_mask.detach().bool().clone()
+                current_quantized = proposed_quantized.detach().clone()
+                current_codes = proposed_codes.detach().clone()
+                current_scales = proposed_scales.detach().clone()
+                current_loss = float(proposed_loss)
+                accepted_this_round += 1
+                stats["discrete_polish_accepted_blocks"] = int(
+                    stats["discrete_polish_accepted_blocks"]
+                ) + accepted_blocks
+        if accepted_this_round == 0:
+            break
+        stats["discrete_polish_accepted_rounds"] = int(stats["discrete_polish_accepted_rounds"]) + 1
+
+    active = current_mask.bool()
+    if bool(active.any().item()):
+        active_code_changed_frac = float(
+            (current_codes[active] != initial_codes[active]).float().mean().item()
+        )
+    else:
+        active_code_changed_frac = 0.0
+    gain = initial_loss - current_loss
+    stats.update(per_mode_stats)
+    stats.update(
+        {
+            "discrete_polish_loss_after": current_loss,
+            "discrete_polish_gain_sum": float(gain),
+            "discrete_polish_relative_gain": float(
+                gain / max(initial_loss, torch.finfo(torch.float32).eps)
+            ),
+            "discrete_polish_mask_changed_frac": float(
+                (current_mask != initial_mask).float().mean().item()
+            ),
+            "discrete_polish_active_code_changed_frac": active_code_changed_frac,
+        }
+    )
+    return current_mask, current_quantized, current_codes, current_scales, current_loss, stats
+
+
+@torch.no_grad()
 def _evaluate_mask(
     W: torch.Tensor,
     H: torch.Tensor,
@@ -1180,6 +1779,21 @@ def run_eoq_joint1_tensors(
     postquant_polish_steps = int(getattr(backend_config, "eoq_postquant_polish_steps", 0))
     postquant_polish_accept = bool(
         getattr(backend_config, "eoq_postquant_polish_accept", True)
+    )
+    discrete_diagnostics = bool(getattr(backend_config, "eoq_discrete_diagnostics", False))
+    discrete_diagnostics_row_batch_size = int(
+        getattr(backend_config, "eoq_discrete_diagnostics_row_batch_size", 64)
+    )
+    discrete_polish_mode = _normalize_discrete_polish_mode(
+        getattr(backend_config, "eoq_discrete_polish_mode", "none")
+    )
+    discrete_polish_rounds = int(getattr(backend_config, "eoq_discrete_polish_rounds", 0))
+    discrete_polish_budget_frac = float(
+        getattr(backend_config, "eoq_discrete_polish_budget_frac", 0.001)
+    )
+    discrete_polish_accept = bool(getattr(backend_config, "eoq_discrete_polish_accept", True))
+    discrete_support_target_mode = _normalize_oracle_target_mode(
+        getattr(backend_config, "eoq_discrete_support_target_mode", "postquant_block8")
     )
 
     mask_start = time.perf_counter()
@@ -1624,8 +2238,97 @@ def run_eoq_joint1_tensors(
     )
     polish_s = time.perf_counter() - polish_start
 
+    discrete_pre_refit_stats: dict[str, float] = {}
+    if discrete_diagnostics:
+        pre_refit_q, pre_refit_codes = _postquant_pre_refit_state(
+            W,
+            best_mask,
+            final_delta,
+            best_scales,
+            group_size,
+        )
+        pre_refit_loss = float(_h_loss(W, pre_refit_q, H).item())
+        discrete_pre_refit_stats = {
+            "pre_refit_loss": pre_refit_loss,
+            "pre_refit_loss_norm": _normalized_loss(pre_refit_loss, reference_zero_loss),
+        }
+        discrete_pre_refit_stats.update(
+            _discrete_stationarity_diagnostics(
+                W,
+                H,
+                best_mask,
+                final_delta,
+                pre_refit_q,
+                pre_refit_codes,
+                best_scales,
+                group_size,
+                row_batch_size=discrete_diagnostics_row_batch_size,
+                reference_zero_loss=reference_zero_loss,
+                support_target_mode=discrete_support_target_mode,
+                prefix="pre_refit_",
+            )
+        )
+
+    discrete_start = time.perf_counter()
+    (
+        best_mask,
+        final_quantized,
+        final_codes,
+        final_scales,
+        final_loss,
+        discrete_polish_stats,
+    ) = _discrete_polish(
+        W,
+        H,
+        best_mask,
+        final_delta,
+        final_quantized,
+        final_codes,
+        final_scales,
+        group_size,
+        mode=discrete_polish_mode,
+        rounds=discrete_polish_rounds,
+        row_batch_size=discrete_diagnostics_row_batch_size,
+        budget_frac=discrete_polish_budget_frac,
+        scale_refit_sweeps=scale_refit_sweeps,
+        support_target_mode=discrete_support_target_mode,
+        accept_if_improves=discrete_polish_accept,
+    )
+    discrete_s = time.perf_counter() - discrete_start
+    if bool((best_mask != initial_mask).any().item()) and discrete_polish_mode != "none":
+        final_delta = _pcg_delta(
+            W,
+            H,
+            best_mask,
+            pcg_iters=pcg_iters,
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=row_batch_size,
+        )
+
+    discrete_stats: dict[str, float] = {}
+    if discrete_diagnostics or discrete_polish_mode != "none":
+        discrete_stats = _discrete_stationarity_diagnostics(
+            W,
+            H,
+            best_mask,
+            final_delta,
+            final_quantized,
+            final_codes,
+            final_scales,
+            group_size,
+            row_batch_size=discrete_diagnostics_row_batch_size,
+            reference_zero_loss=reference_zero_loss,
+            support_target_mode=discrete_support_target_mode,
+        )
+
     postquant_residual_stats: dict[str, float] = {}
-    if postquant_diagnostics or postquant_polish_mode != "none" or oracle_diagnostics:
+    if (
+        postquant_diagnostics
+        or postquant_polish_mode != "none"
+        or discrete_diagnostics
+        or discrete_polish_mode != "none"
+        or oracle_diagnostics
+    ):
         postquant_residual_stats = _postquant_residual_diagnostics(
             W,
             H,
@@ -1721,6 +2424,9 @@ def run_eoq_joint1_tensors(
         "oracle_teacher_mode": oracle_teacher_mode,
         "oracle_diagnostics": oracle_diagnostics,
         "postquant_diagnostics": postquant_diagnostics,
+        "discrete_diagnostics": discrete_diagnostics,
+        "discrete_diagnostics_row_batch_size": discrete_diagnostics_row_batch_size,
+        "discrete_support_target_mode": discrete_support_target_mode,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (
             float(mask_trace[-1]["inactive_code_saturation_rate"]) if mask_trace else None
@@ -1745,10 +2451,14 @@ def run_eoq_joint1_tensors(
             "train_s": train_s,
             "final_pcg_refit_s": final_s,
             "postquant_polish_s": polish_s,
+            "discrete_polish_s": discrete_s,
             "total_s": time.perf_counter() - started,
         },
     }
     stats.update(postquant_polish_stats)
+    stats.update(discrete_polish_stats)
+    stats.update(discrete_pre_refit_stats)
+    stats.update(discrete_stats)
     stats.update(postquant_residual_stats)
     stats.update(oracle_stats)
     if debug_sync and torch.cuda.is_available():

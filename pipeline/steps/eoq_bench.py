@@ -727,6 +727,69 @@ def _result_row(
         "postquant_polish_scale_rel_change": _scalar_or_none(
             stats.get("postquant_polish_scale_rel_change")
         ),
+        "discrete_diagnostics": bool(stats.get("discrete_diagnostics") or False),
+        "discrete_support_target_mode": str(stats.get("discrete_support_target_mode") or ""),
+        "pre_refit_loss_norm": _scalar_or_none(stats.get("pre_refit_loss_norm")),
+        "pre_refit_scale_projection_ratio_to_active": _scalar_or_none(
+            stats.get("pre_refit_scale_projection_ratio_to_active")
+        ),
+        "pre_refit_fixed_mask_block_code_gain_norm": _scalar_or_none(
+            stats.get("pre_refit_fixed_mask_block_code_gain_norm")
+        ),
+        "pre_refit_support70_best_gain_norm": _scalar_or_none(
+            stats.get("pre_refit_support70_best_gain_norm")
+        ),
+        "scale_projection_ratio_to_active": _scalar_or_none(
+            stats.get("scale_projection_ratio_to_active")
+        ),
+        "scale_foc_rms": _scalar_or_none(stats.get("scale_foc_rms")),
+        "scale_foc_max_abs": _scalar_or_none(stats.get("scale_foc_max_abs")),
+        "active_code_improvable_frac": _scalar_or_none(
+            stats.get("active_code_improvable_frac")
+        ),
+        "active_code_best_gain_norm": _scalar_or_none(
+            _normalize_sum(stats.get("active_code_best_gain_sum"), stats.get("loss_reference_zero"))
+        ),
+        "active_code_adjacent_gain_norm": _scalar_or_none(
+            _normalize_sum(
+                stats.get("active_code_adjacent_gain_sum"),
+                stats.get("loss_reference_zero"),
+            )
+        ),
+        "active_code_saturation_frac": _scalar_or_none(
+            stats.get("active_code_saturation_frac")
+        ),
+        "active_code_margin_median": _scalar_or_none(stats.get("active_code_margin_median")),
+        "fixed_mask_block_code_improvable_frac": _scalar_or_none(
+            stats.get("fixed_mask_block_code_improvable_frac")
+        ),
+        "fixed_mask_block_code_gain_norm": _scalar_or_none(
+            stats.get("fixed_mask_block_code_gain_norm")
+        ),
+        "support70_improvable_group_frac": _scalar_or_none(
+            stats.get("support70_improvable_group_frac")
+        ),
+        "support70_best_gain_norm": _scalar_or_none(stats.get("support70_best_gain_norm")),
+        "discrete_polish_mode": str(stats.get("discrete_polish_mode") or ""),
+        "discrete_polish_rounds": int(stats.get("discrete_polish_rounds") or 0),
+        "discrete_polish_budget_frac": _scalar_or_none(
+            stats.get("discrete_polish_budget_frac")
+        ),
+        "discrete_polish_accepted_rounds": int(
+            stats.get("discrete_polish_accepted_rounds") or 0
+        ),
+        "discrete_polish_accepted_blocks": int(
+            stats.get("discrete_polish_accepted_blocks") or 0
+        ),
+        "discrete_polish_relative_gain": _scalar_or_none(
+            stats.get("discrete_polish_relative_gain")
+        ),
+        "discrete_polish_mask_changed_frac": _scalar_or_none(
+            stats.get("discrete_polish_mask_changed_frac")
+        ),
+        "discrete_polish_active_code_changed_frac": _scalar_or_none(
+            stats.get("discrete_polish_active_code_changed_frac")
+        ),
         "oracle_improvable_group_frac": _scalar_or_none(
             stats.get("oracle_improvable_group_frac")
         ),
@@ -793,6 +856,7 @@ def _result_row(
         "train_s": _scalar_or_none(timing.get("train_s")),
         "final_pcg_refit_s": _scalar_or_none(timing.get("final_pcg_refit_s")),
         "postquant_polish_s": _scalar_or_none(timing.get("postquant_polish_s")),
+        "discrete_polish_s": _scalar_or_none(timing.get("discrete_polish_s")),
         "total_s": _scalar_or_none(timing.get("total_s")),
         "trace_points": int(len(mask_trace)),
         "last_trace_step": _scalar_or_none(last_trace.get("step")),
@@ -884,6 +948,12 @@ def _scalar_or_none(value: Any) -> float | None:
     return float(value)
 
 
+def _normalize_sum(value: Any, reference: Any) -> float | None:
+    if value is None or reference is None:
+        return None
+    return float(value) / max(float(reference), 1e-12)
+
+
 def _safe_artifact_name(name: str) -> str:
     return "".join(char if char.isalnum() else "_" for char in name)
 
@@ -960,6 +1030,45 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 f"{_fmt(row['postquant_active_residual_ratio'])} | "
                 f"{_fmt(row['postquant_mismatch_ratio'])} | "
                 f"{_fmt(row['postquant_polish_s'])} |"
+            )
+    discrete_rows = [
+        row
+        for row in rows
+        if bool(row.get("discrete_diagnostics"))
+        or str(row.get("discrete_polish_mode") or "none") != "none"
+    ]
+    if discrete_rows:
+        lines.extend(
+            [
+                "",
+                "## Discrete KKT And Polish Diagnostics",
+                "",
+                "| layer | variant | pre norm | scale proj | code gain | code improv | block gain | block improv | support gain | support improv | polish | blocks | polish gain | mask changed | code changed | discrete s |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(
+            discrete_rows,
+            key=lambda item: (int(item["layer_index"]), str(item["variant"])),
+        ):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['variant']} | "
+                f"{_fmt(row['pre_refit_loss_norm'])} | "
+                f"{_fmt(row['scale_projection_ratio_to_active'])} | "
+                f"{_fmt(row['active_code_best_gain_norm'])} | "
+                f"{_fmt(row['active_code_improvable_frac'])} | "
+                f"{_fmt(row['fixed_mask_block_code_gain_norm'])} | "
+                f"{_fmt(row['fixed_mask_block_code_improvable_frac'])} | "
+                f"{_fmt(row['support70_best_gain_norm'])} | "
+                f"{_fmt(row['support70_improvable_group_frac'])} | "
+                f"{row['discrete_polish_mode']} | "
+                f"{row['discrete_polish_accepted_blocks']} | "
+                f"{_fmt(row['discrete_polish_relative_gain'])} | "
+                f"{_fmt(row['discrete_polish_mask_changed_frac'])} | "
+                f"{_fmt(row['discrete_polish_active_code_changed_frac'])} | "
+                f"{_fmt(row['discrete_polish_s'])} |"
             )
     traced_rows = [row for row in rows if int(row.get("trace_points") or 0) > 0]
     if traced_rows:

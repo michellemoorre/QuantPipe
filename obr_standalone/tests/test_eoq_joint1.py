@@ -15,6 +15,8 @@ from obr_standalone.backends.eoq_joint1 import (
     _topk_mask,
 )
 from obr_standalone.backends.eoq_joint1_core import (
+    _discrete_polish,
+    _discrete_stationarity_diagnostics,
     _oracle_delta_loss_table,
     _oracle_subset_diagnostics,
     _oracle_teacher_distribution,
@@ -465,6 +467,114 @@ def test_postquant_block8_polish_matches_diag_polish_for_diagonal_hessian():
     assert abs(block8[3] - diag[3]) <= 1e-5
 
 
+def test_discrete_stationarity_diagnostics_report_kkt_metrics():
+    torch.manual_seed(19)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+    reference = float(_h_loss(W, torch.zeros_like(W), H).item())
+
+    stats = _discrete_stationarity_diagnostics(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        row_batch_size=1,
+        reference_zero_loss=reference,
+        support_target_mode="postquant_block8",
+    )
+
+    assert 0.0 <= stats["scale_projection_ratio_to_active"]
+    assert 0.0 <= stats["active_code_improvable_frac"] <= 1.0
+    assert 0.0 <= stats["fixed_mask_block_code_improvable_frac"] <= 1.0
+    assert 0.0 <= stats["support70_improvable_group_frac"] <= 1.0
+    assert stats["active_code_best_gain_norm"] >= 0.0
+    assert stats["fixed_mask_block_code_gain_norm"] >= 0.0
+    assert stats["support70_best_gain_norm"] >= 0.0
+
+
+def test_discrete_code_block_polish_does_not_increase_h_loss_when_accepted():
+    torch.manual_seed(20)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+    before = float(_h_loss(W, quantized, H).item())
+
+    _mask, polished, polished_codes, _scales, after, stats = _discrete_polish(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="code_block",
+        rounds=1,
+        row_batch_size=1,
+        budget_frac=1.0,
+        scale_refit_sweeps=1,
+        support_target_mode="postquant_block8",
+        accept_if_improves=True,
+    )
+
+    assert after <= before + 1e-6
+    assert stats["discrete_polish_accepted_blocks"] >= 0
+    assert not bool((polished_codes[_mask] == 0).any())
+    assert torch.isfinite(polished).all()
+
+
+def test_discrete_support70_polish_keeps_four_per_eight_and_nonzero_codes():
+    torch.manual_seed(21)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+    before = float(_h_loss(W, quantized, H).item())
+
+    polished_mask, polished, polished_codes, _scales, after, stats = _discrete_polish(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="support70",
+        rounds=1,
+        row_batch_size=1,
+        budget_frac=1.0,
+        scale_refit_sweeps=1,
+        support_target_mode="postquant_block8",
+        accept_if_improves=True,
+    )
+
+    assert after <= before + 1e-6
+    assert torch.equal(
+        polished_mask.reshape(2, 2, 8).sum(dim=-1),
+        torch.full((2, 2), 4),
+    )
+    assert not bool((polished_codes[polished_mask] == 0).any())
+    assert stats["discrete_polish_mode"] == "support70"
+    assert torch.isfinite(polished).all()
+
+
 def test_mirror_teacher_preserves_model_when_gains_are_flat():
     torch.manual_seed(13)
     logits = torch.randn(2, 3, 70)
@@ -622,6 +732,42 @@ def test_tensor_core_runs_with_postquant_polish_and_diagnostics():
     assert result.stats["postquant_polish_accepted_steps"] in {0, 1}
     assert result.stats["postquant_active_residual_ratio"] >= 0.0
     assert result.stats["postquant_mismatch_ratio"] >= 0.0
+    assert result.stats["active_zero_count"] == 0
+    assert torch.isfinite(result.weight).all()
+
+
+def test_tensor_core_runs_with_discrete_diagnostics_and_polish():
+    torch.manual_seed(22)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=0,
+        eoq_logit_noise=0.0,
+        eoq_discrete_diagnostics=True,
+        eoq_discrete_diagnostics_row_batch_size=1,
+        eoq_discrete_polish_mode="code_then_support",
+        eoq_discrete_polish_rounds=1,
+        eoq_discrete_polish_budget_frac=0.25,
+        eoq_discrete_polish_accept=True,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=8,
+        compute_exact_baseline=False,
+    )
+
+    assert result.stats["discrete_diagnostics"] is True
+    assert result.stats["discrete_polish_mode"] == "code_then_support"
+    assert result.stats["active_code_best_gain_norm"] >= 0.0
+    assert result.stats["fixed_mask_block_code_gain_norm"] >= 0.0
+    assert result.stats["support70_best_gain_norm"] >= 0.0
     assert result.stats["active_zero_count"] == 0
     assert torch.isfinite(result.weight).all()
 

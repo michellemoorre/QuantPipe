@@ -94,6 +94,13 @@ class BackendConfig:
     eoq_postquant_polish_mode: str = "none"
     eoq_postquant_polish_steps: int = 0
     eoq_postquant_polish_accept: bool = True
+    eoq_discrete_diagnostics: bool = False
+    eoq_discrete_diagnostics_row_batch_size: int = 64
+    eoq_discrete_polish_mode: str = "none"
+    eoq_discrete_polish_rounds: int = 0
+    eoq_discrete_polish_budget_frac: float = 0.001
+    eoq_discrete_polish_accept: bool = True
+    eoq_discrete_support_target_mode: str = "postquant_block8"
     eoq_inactive_target: str = "raw"
     eoq_compute_exact_baseline: bool = False
     kfac_g_mode: str = "identity"
