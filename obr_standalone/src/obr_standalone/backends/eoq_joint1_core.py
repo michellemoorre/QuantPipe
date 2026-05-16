@@ -282,6 +282,28 @@ def _normalize_oracle_teacher_mode(mode: str) -> str:
     raise ValueError(f"Unsupported EOQ oracle teacher mode: {mode!r}")
 
 
+def _normalize_postquant_polish_mode(mode: str) -> str:
+    normalized = str(mode).lower()
+    if normalized in {"none", "off", "false", "0"}:
+        return "none"
+    if normalized in {
+        "diag",
+        "postquant_diag",
+        "diag_same_mask",
+        "postquant_diag_same_mask",
+    }:
+        return "postquant_diag_same_mask"
+    if normalized in {
+        "block8",
+        "block_8",
+        "postquant_block8",
+        "block8_same_mask",
+        "postquant_block8_same_mask",
+    }:
+        return "postquant_block8_same_mask"
+    raise ValueError(f"Unsupported EOQ postquant polish mode: {mode!r}")
+
+
 @torch.no_grad()
 def _oracle_candidate_values(
     W: torch.Tensor,
@@ -754,6 +776,174 @@ def _scale_refit(
 
 
 @torch.no_grad()
+def _postquant_newton_target(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    quantized: torch.Tensor,
+    *,
+    mode: str,
+    h_blocks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    normalized_mode = _normalize_postquant_polish_mode(mode)
+    if normalized_mode == "none":
+        raise ValueError("Postquant Newton target requires a non-none polish mode.")
+    rows, columns = W.shape
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    q_current = quantized.to(dtype=W.dtype)
+    if normalized_mode == "postquant_diag_same_mask":
+        h_diag = H.diagonal().to(device=W.device, dtype=W.dtype).clamp_min(1e-8)
+        return q_current - residual / h_diag.reshape(1, columns), residual
+
+    block = 8
+    if columns % block != 0:
+        raise ValueError("Block8 postquant polish requires columns divisible by 8.")
+    groups = columns // block
+    if h_blocks is None:
+        h = torch.stack(
+            [H[start : start + block, start : start + block] for start in range(0, columns, block)],
+            dim=0,
+        ).to(device=W.device, dtype=torch.float32)
+    else:
+        h = h_blocks.to(device=W.device, dtype=torch.float32)
+    diag = torch.diagonal(h, dim1=-2, dim2=-1)
+    damp = diag.mean(dim=-1).clamp_min(1e-8) * 1e-8
+    eye = torch.eye(block, device=W.device, dtype=torch.float32).reshape(1, block, block)
+    h = h + damp.reshape(groups, 1, 1) * eye
+    residual_g = residual.reshape(rows, groups, block).float()
+    q_current_g = q_current.reshape(rows, groups, block).float()
+    correction = torch.linalg.solve(
+        h.unsqueeze(0),
+        residual_g.unsqueeze(-1),
+    ).squeeze(-1)
+    return (q_current_g - correction).reshape(rows, columns).to(dtype=W.dtype), residual
+
+
+@torch.no_grad()
+def _postquant_residual_diagnostics(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+) -> dict[str, float]:
+    mask_f = mask.to(device=W.device, dtype=torch.float32)
+    h = H.float()
+    e_cont = mask_f * delta.float() - (1.0 - mask_f) * W.float()
+    r_cont_active = e_cont.matmul(h) * mask_f
+    r_full = (quantized.float() - W.float()).matmul(h)
+    r_quant_active = r_full * mask_f
+    full_norm = torch.linalg.vector_norm(r_full).clamp_min(torch.finfo(torch.float32).eps)
+    cont_norm = torch.linalg.vector_norm(r_cont_active)
+    quant_active_norm = torch.linalg.vector_norm(r_quant_active)
+    mismatch_norm = torch.linalg.vector_norm(r_quant_active - r_cont_active)
+    return {
+        "postquant_residual_full_norm": float(full_norm.item()),
+        "postquant_obr_foc_norm": float(cont_norm.item()),
+        "postquant_active_residual_norm": float(quant_active_norm.item()),
+        "postquant_obr_foc_ratio": float((cont_norm / full_norm).item()),
+        "postquant_active_residual_ratio": float((quant_active_norm / full_norm).item()),
+        "postquant_mismatch_ratio": float((mismatch_norm / full_norm).item()),
+    }
+
+
+@torch.no_grad()
+def _postquant_same_mask_polish(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    quantized: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    mode: str,
+    steps: int,
+    scale_refit_sweeps: int,
+    accept_if_improves: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, dict[str, Any]]:
+    normalized_mode = _normalize_postquant_polish_mode(mode)
+    current_quantized = quantized.detach().clone()
+    current_codes = codes.detach().clone()
+    current_scales = scales.detach().clone().clamp_min(1e-8)
+    initial_codes = current_codes.detach().clone()
+    initial_scales = current_scales.detach().clone()
+    initial_loss = float(_h_loss(W, current_quantized, H).item())
+    current_loss = initial_loss
+    stats: dict[str, Any] = {
+        "postquant_polish_mode": normalized_mode,
+        "postquant_polish_steps": int(max(0, steps)),
+        "postquant_polish_accept": bool(accept_if_improves),
+        "postquant_polish_attempted_steps": 0,
+        "postquant_polish_accepted_steps": 0,
+        "postquant_polish_loss_before": initial_loss,
+        "postquant_polish_loss_after": initial_loss,
+        "postquant_polish_gain_sum": 0.0,
+        "postquant_polish_relative_gain": 0.0,
+        "postquant_polish_active_code_changed_frac": 0.0,
+        "postquant_polish_scale_rel_change": 0.0,
+    }
+    if normalized_mode == "none" or int(steps) <= 0:
+        return current_quantized, current_codes, current_scales, current_loss, stats
+
+    h_blocks = None
+    if normalized_mode == "postquant_block8_same_mask":
+        h_blocks = torch.stack(
+            [H[start : start + 8, start : start + 8] for start in range(0, W.shape[1], 8)],
+            dim=0,
+        ).to(device=W.device, dtype=torch.float32)
+    mask_f = mask.to(dtype=W.dtype)
+    for _step in range(int(steps)):
+        stats["postquant_polish_attempted_steps"] = int(stats["postquant_polish_attempted_steps"]) + 1
+        target, _residual = _postquant_newton_target(
+            W,
+            H,
+            current_quantized,
+            mode=normalized_mode,
+            h_blocks=h_blocks,
+        )
+        expanded_scales = _expand_group_values(current_scales, group_size).clamp_min(1e-8)
+        proposal_codes = _nearest_nonzero_codes(target / expanded_scales) * mask_f
+        proposal_scales, proposal_quantized = _scale_refit(
+            W,
+            H,
+            mask,
+            proposal_codes,
+            current_scales,
+            group_size,
+            sweeps=scale_refit_sweeps,
+        )
+        proposal_loss = float(_h_loss(W, proposal_quantized, H).item())
+        if accept_if_improves and proposal_loss > current_loss + 1e-8:
+            break
+        current_quantized = proposal_quantized.detach().clone()
+        current_codes = proposal_codes.detach().clone()
+        current_scales = proposal_scales.detach().clone()
+        current_loss = proposal_loss
+        stats["postquant_polish_accepted_steps"] = int(stats["postquant_polish_accepted_steps"]) + 1
+
+    active = mask.bool()
+    if bool(active.any().item()):
+        active_code_changed_frac = float(
+            (current_codes[active] != initial_codes[active]).float().mean().item()
+        )
+    else:
+        active_code_changed_frac = 0.0
+    gain = initial_loss - current_loss
+    stats.update(
+        {
+            "postquant_polish_loss_after": current_loss,
+            "postquant_polish_gain_sum": float(gain),
+            "postquant_polish_relative_gain": float(
+                gain / max(initial_loss, torch.finfo(torch.float32).eps)
+            ),
+            "postquant_polish_active_code_changed_frac": active_code_changed_frac,
+            "postquant_polish_scale_rel_change": _scale_rel_change(current_scales, initial_scales),
+        }
+    )
+    return current_quantized, current_codes, current_scales, current_loss, stats
+
+
+@torch.no_grad()
 def _evaluate_mask(
     W: torch.Tensor,
     H: torch.Tensor,
@@ -982,6 +1172,14 @@ def run_eoq_joint1_tensors(
     )
     oracle_teacher_mode = _normalize_oracle_teacher_mode(
         getattr(backend_config, "eoq_oracle_teacher_mode", "softmax")
+    )
+    postquant_diagnostics = bool(getattr(backend_config, "eoq_postquant_diagnostics", False))
+    postquant_polish_mode = _normalize_postquant_polish_mode(
+        getattr(backend_config, "eoq_postquant_polish_mode", "none")
+    )
+    postquant_polish_steps = int(getattr(backend_config, "eoq_postquant_polish_steps", 0))
+    postquant_polish_accept = bool(
+        getattr(backend_config, "eoq_postquant_polish_accept", True)
     )
 
     mask_start = time.perf_counter()
@@ -1408,6 +1606,34 @@ def run_eoq_joint1_tensors(
         )
         final_s = time.perf_counter() - final_start
 
+    polish_start = time.perf_counter()
+    final_quantized, final_codes, final_scales, final_loss, postquant_polish_stats = (
+        _postquant_same_mask_polish(
+            W,
+            H,
+            best_mask,
+            final_quantized,
+            final_codes,
+            final_scales,
+            group_size,
+            mode=postquant_polish_mode,
+            steps=postquant_polish_steps,
+            scale_refit_sweeps=scale_refit_sweeps,
+            accept_if_improves=postquant_polish_accept,
+        )
+    )
+    polish_s = time.perf_counter() - polish_start
+
+    postquant_residual_stats: dict[str, float] = {}
+    if postquant_diagnostics or postquant_polish_mode != "none" or oracle_diagnostics:
+        postquant_residual_stats = _postquant_residual_diagnostics(
+            W,
+            H,
+            best_mask,
+            final_delta,
+            final_quantized,
+        )
+
     oracle_stats: dict[str, float | int | None] = {}
     if oracle_diagnostics:
         oracle_start = time.perf_counter()
@@ -1494,6 +1720,7 @@ def run_eoq_joint1_tensors(
         "oracle_target_mode": oracle_target_mode,
         "oracle_teacher_mode": oracle_teacher_mode,
         "oracle_diagnostics": oracle_diagnostics,
+        "postquant_diagnostics": postquant_diagnostics,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (
             float(mask_trace[-1]["inactive_code_saturation_rate"]) if mask_trace else None
@@ -1517,9 +1744,12 @@ def run_eoq_joint1_tensors(
             "initial_exact_s": exact_s,
             "train_s": train_s,
             "final_pcg_refit_s": final_s,
+            "postquant_polish_s": polish_s,
             "total_s": time.perf_counter() - started,
         },
     }
+    stats.update(postquant_polish_stats)
+    stats.update(postquant_residual_stats)
     stats.update(oracle_stats)
     if debug_sync and torch.cuda.is_available():
         torch.cuda.synchronize()

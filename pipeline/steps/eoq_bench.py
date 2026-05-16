@@ -704,6 +704,29 @@ def _result_row(
         "oracle_target_mode": str(stats.get("oracle_target_mode") or ""),
         "oracle_teacher_mode": str(stats.get("oracle_teacher_mode") or ""),
         "oracle_diagnostics": bool(stats.get("oracle_diagnostics") or False),
+        "postquant_diagnostics": bool(stats.get("postquant_diagnostics") or False),
+        "postquant_obr_foc_ratio": _scalar_or_none(stats.get("postquant_obr_foc_ratio")),
+        "postquant_active_residual_ratio": _scalar_or_none(
+            stats.get("postquant_active_residual_ratio")
+        ),
+        "postquant_mismatch_ratio": _scalar_or_none(stats.get("postquant_mismatch_ratio")),
+        "postquant_polish_mode": str(stats.get("postquant_polish_mode") or ""),
+        "postquant_polish_steps": int(stats.get("postquant_polish_steps") or 0),
+        "postquant_polish_accepted_steps": int(
+            stats.get("postquant_polish_accepted_steps") or 0
+        ),
+        "postquant_polish_gain_sum": _scalar_or_none(
+            stats.get("postquant_polish_gain_sum")
+        ),
+        "postquant_polish_relative_gain": _scalar_or_none(
+            stats.get("postquant_polish_relative_gain")
+        ),
+        "postquant_polish_active_code_changed_frac": _scalar_or_none(
+            stats.get("postquant_polish_active_code_changed_frac")
+        ),
+        "postquant_polish_scale_rel_change": _scalar_or_none(
+            stats.get("postquant_polish_scale_rel_change")
+        ),
         "oracle_improvable_group_frac": _scalar_or_none(
             stats.get("oracle_improvable_group_frac")
         ),
@@ -769,6 +792,7 @@ def _result_row(
         "initial_exact_s": _scalar_or_none(timing.get("initial_exact_s")),
         "train_s": _scalar_or_none(timing.get("train_s")),
         "final_pcg_refit_s": _scalar_or_none(timing.get("final_pcg_refit_s")),
+        "postquant_polish_s": _scalar_or_none(timing.get("postquant_polish_s")),
         "total_s": _scalar_or_none(timing.get("total_s")),
         "trace_points": int(len(mask_trace)),
         "last_trace_step": _scalar_or_none(last_trace.get("step")),
@@ -903,6 +927,40 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['active_zero_count']} | "
             f"{_fmt(row['total_s'])} |"
         )
+    postquant_rows = [
+        row
+        for row in rows
+        if bool(row.get("postquant_diagnostics"))
+        or str(row.get("postquant_polish_mode") or "none") != "none"
+    ]
+    if postquant_rows:
+        lines.extend(
+            [
+                "",
+                "## Postquant Residual And Polish Diagnostics",
+                "",
+                "| layer | variant | polish | accepted | polish gain | code changed | scale change | OBR FOC ratio | active residual ratio | mismatch ratio | polish s |",
+                "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in sorted(
+            postquant_rows,
+            key=lambda item: (int(item["layer_index"]), str(item["variant"])),
+        ):
+            lines.append(
+                "| "
+                f"{row['layer_index']} | "
+                f"{row['variant']} | "
+                f"{row['postquant_polish_mode']} | "
+                f"{row['postquant_polish_accepted_steps']}/{row['postquant_polish_steps']} | "
+                f"{_fmt(row['postquant_polish_relative_gain'])} | "
+                f"{_fmt(row['postquant_polish_active_code_changed_frac'])} | "
+                f"{_fmt(row['postquant_polish_scale_rel_change'])} | "
+                f"{_fmt(row['postquant_obr_foc_ratio'])} | "
+                f"{_fmt(row['postquant_active_residual_ratio'])} | "
+                f"{_fmt(row['postquant_mismatch_ratio'])} | "
+                f"{_fmt(row['postquant_polish_s'])} |"
+            )
     traced_rows = [row for row in rows if int(row.get("trace_points") or 0) > 0]
     if traced_rows:
         lines.extend(

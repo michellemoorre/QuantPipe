@@ -18,6 +18,8 @@ from obr_standalone.backends.eoq_joint1_core import (
     _oracle_delta_loss_table,
     _oracle_subset_diagnostics,
     _oracle_teacher_distribution,
+    _postquant_residual_diagnostics,
+    _postquant_same_mask_polish,
     run_eoq_joint1_tensors,
 )
 from obr_standalone.config import BackendConfig
@@ -369,6 +371,100 @@ def test_block8_oracle_matches_diag_oracle_for_diagonal_hessian():
     assert diag_current_abs <= 1e-6
 
 
+def test_postquant_residual_diagnostics_are_finite():
+    torch.manual_seed(15)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.randn_like(W) * mask.to(dtype=W.dtype) * 0.01
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * (W + delta)
+    quantized, _codes = _quantize_nonzero(target, mask, scales, group_size=8)
+
+    stats = _postquant_residual_diagnostics(W, H, mask, delta, quantized)
+
+    for key in (
+        "postquant_residual_full_norm",
+        "postquant_obr_foc_ratio",
+        "postquant_active_residual_ratio",
+        "postquant_mismatch_ratio",
+    ):
+        assert torch.isfinite(torch.tensor(stats[key]))
+        assert stats[key] >= 0.0
+
+
+def test_postquant_same_mask_polish_does_not_increase_h_loss_when_accepted():
+    torch.manual_seed(16)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+    before = float(_h_loss(W, quantized, H).item())
+
+    polished, polished_codes, _polished_scales, after, stats = _postquant_same_mask_polish(
+        W,
+        H,
+        mask,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="postquant_diag_same_mask",
+        steps=1,
+        scale_refit_sweeps=2,
+        accept_if_improves=True,
+    )
+
+    assert after <= before + 1e-6
+    assert stats["postquant_polish_accepted_steps"] in {0, 1}
+    assert 0.0 <= stats["postquant_polish_active_code_changed_frac"] <= 1.0
+    assert not bool((polished_codes[mask] == 0).any())
+    assert torch.isfinite(polished).all()
+
+
+def test_postquant_block8_polish_matches_diag_polish_for_diagonal_hessian():
+    torch.manual_seed(17)
+    W = torch.randn(2, 16)
+    H = torch.diag(torch.linspace(0.5, 2.0, 16))
+    mask = _topk_mask(torch.randn(2, 16))
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, codes = _quantize_nonzero(target, mask, scales, group_size=8)
+
+    diag = _postquant_same_mask_polish(
+        W,
+        H,
+        mask,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="postquant_diag_same_mask",
+        steps=1,
+        scale_refit_sweeps=1,
+        accept_if_improves=True,
+    )
+    block8 = _postquant_same_mask_polish(
+        W,
+        H,
+        mask,
+        quantized,
+        codes,
+        scales,
+        group_size=8,
+        mode="postquant_block8_same_mask",
+        steps=1,
+        scale_refit_sweeps=1,
+        accept_if_improves=True,
+    )
+
+    torch.testing.assert_close(block8[0], diag[0], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(block8[1], diag[1], rtol=1e-5, atol=1e-5)
+    assert abs(block8[3] - diag[3]) <= 1e-5
+
+
 def test_mirror_teacher_preserves_model_when_gains_are_flat():
     torch.manual_seed(13)
     logits = torch.randn(2, 3, 70)
@@ -493,6 +589,40 @@ def test_tensor_core_runs_with_block8_mirror_oracle_distill():
     assert result.stats["oracle_swap_only_best_gain_norm"] is not None
     assert "oracle_teacher_kl_from_model" in last_trace
     assert "oracle_teacher_top1_changed_frac" in last_trace
+    assert torch.isfinite(result.weight).all()
+
+
+def test_tensor_core_runs_with_postquant_polish_and_diagnostics():
+    torch.manual_seed(18)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=0,
+        eoq_logit_noise=0.0,
+        eoq_postquant_diagnostics=True,
+        eoq_postquant_polish_mode="postquant_block8_same_mask",
+        eoq_postquant_polish_steps=1,
+        eoq_postquant_polish_accept=True,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=8,
+        compute_exact_baseline=False,
+    )
+
+    assert result.stats["postquant_diagnostics"] is True
+    assert result.stats["postquant_polish_mode"] == "postquant_block8_same_mask"
+    assert result.stats["postquant_polish_accepted_steps"] in {0, 1}
+    assert result.stats["postquant_active_residual_ratio"] >= 0.0
+    assert result.stats["postquant_mismatch_ratio"] >= 0.0
+    assert result.stats["active_zero_count"] == 0
     assert torch.isfinite(result.weight).all()
 
 

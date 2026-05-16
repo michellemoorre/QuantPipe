@@ -90,6 +90,10 @@ class BackendConfig:
     eoq_oracle_diagnostics: bool = False
     eoq_oracle_row_batch_size: int = 64
     eoq_oracle_eps: float = 1e-12
+    eoq_postquant_diagnostics: bool = False
+    eoq_postquant_polish_mode: str = "none"
+    eoq_postquant_polish_steps: int = 0
+    eoq_postquant_polish_accept: bool = True
     eoq_inactive_target: str = "raw"
     eoq_compute_exact_baseline: bool = False
     kfac_g_mode: str = "identity"
