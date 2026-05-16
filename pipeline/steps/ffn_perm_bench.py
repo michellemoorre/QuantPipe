@@ -488,6 +488,27 @@ def _bench_layer_permutations(
                         "d_transform_scale_max": _scalar_or_none(
                             projection.get("d_transform_scale_max")
                         ),
+                        "d_transform_learn_steps": int(
+                            projection.get("d_transform_learn_steps") or 0
+                        ),
+                        "d_transform_learn_loss_initial": _scalar_or_none(
+                            projection.get("d_transform_learn_loss_initial")
+                        ),
+                        "d_transform_learn_loss_final": _scalar_or_none(
+                            projection.get("d_transform_learn_loss_final")
+                        ),
+                        "d_transform_learn_down_loss_initial": _scalar_or_none(
+                            projection.get("d_transform_learn_down_loss_initial")
+                        ),
+                        "d_transform_learn_down_loss_final": _scalar_or_none(
+                            projection.get("d_transform_learn_down_loss_final")
+                        ),
+                        "d_transform_learn_up_loss_initial": _scalar_or_none(
+                            projection.get("d_transform_learn_up_loss_initial")
+                        ),
+                        "d_transform_learn_up_loss_final": _scalar_or_none(
+                            projection.get("d_transform_learn_up_loss_final")
+                        ),
                     }
                 )
             rows.extend(variant_rows)
@@ -1147,6 +1168,15 @@ def _build_d_transform_scale(
     down_weight = context.get("down_weight")
     if down_weight is None:
         raise RuntimeError("d_transform requires down_proj weight context.")
+
+    if kind in {"learned", "learned_quant", "learned_quant_proxy", "quant_proxy"}:
+        return _learn_d_transform_scale(
+            raw,
+            perm=perm,
+            context=context,
+            torch_module=torch_module,
+        )
+
     perm_cpu = perm.detach().to(device="cpu", dtype=torch_module.long)
     W = down_weight.detach().to(device="cpu", dtype=torch_module.float32).index_select(1, perm_cpu)
     score = W.pow(2).sum(dim=0).sqrt()
@@ -1226,6 +1256,316 @@ def _blockwise_median_reference(score: Any, *, block_size: int, torch_module: An
     return reference
 
 
+def _learn_d_transform_scale(
+    raw: dict[str, Any],
+    *,
+    perm: Any,
+    context: dict[str, Any],
+    torch_module: Any,
+) -> tuple[Any, dict[str, Any]]:
+    down_weight = context.get("down_weight")
+    up_weight = context.get("up_weight")
+    down_hessian = context.get("down_hessian")
+    if down_weight is None or up_weight is None or down_hessian is None:
+        raise RuntimeError("learned d_transform requires down_weight, up_weight, and down_hessian context.")
+
+    steps = int(raw.get("steps", 80))
+    lr = float(raw.get("lr", 0.03))
+    clip = float(raw.get("clip", raw.get("max", 2.0)))
+    group_size = int(raw.get("group_size", 64))
+    prune_n = int(raw.get("prune_n", context.get("prune_n", 4)))
+    prune_m = int(raw.get("prune_m", context.get("prune_m", 8)))
+    up_weight_factor = float(raw.get("up_weight", raw.get("lambda_up", 0.5)))
+    reg_weight = float(raw.get("reg", raw.get("log_d_reg", 0.005)))
+    if steps < 0:
+        raise ValueError(f"learned d_transform steps must be non-negative, got {steps}.")
+    if lr <= 0.0:
+        raise ValueError(f"learned d_transform lr must be positive, got {lr}.")
+    if clip <= 1.0:
+        raise ValueError(f"learned d_transform clip must be > 1, got {clip}.")
+    if group_size <= 0:
+        raise ValueError(f"learned d_transform group_size must be positive, got {group_size}.")
+
+    init_raw = raw.get("init")
+    if init_raw is None:
+        init_raw = {
+            "kind": "column_norm",
+            "beta": float(raw.get("init_beta", raw.get("beta", 0.75))),
+            "clip": clip,
+            "normalize": str(raw.get("init_normalize", raw.get("normalize", "g64"))),
+            "group_size": group_size,
+        }
+    elif not isinstance(init_raw, dict):
+        raise ValueError("learned d_transform init must be a mapping when provided.")
+    init_raw = dict(init_raw)
+    init_raw.setdefault("clip", clip)
+    init_raw.setdefault("group_size", group_size)
+    init_scale, init_stats = _build_d_transform_scale(
+        {"d_transform": init_raw},
+        perm=perm,
+        context=context,
+        torch_module=torch_module,
+    )
+    if init_scale is None:
+        init_scale = torch_module.ones(
+            int(perm.numel()),
+            dtype=torch_module.float32,
+            device="cpu",
+        )
+
+    learn_device = str(
+        raw.get(
+            "device",
+            "cuda" if getattr(torch_module, "cuda", None) is not None and torch_module.cuda.is_available() else "cpu",
+        )
+    )
+    perm_cpu = perm.detach().to(device="cpu", dtype=torch_module.long)
+    W_down = (
+        down_weight.detach()
+        .to(device="cpu", dtype=torch_module.float32)
+        .index_select(1, perm_cpu)
+        .to(device=learn_device)
+    )
+    W_up = (
+        up_weight.detach()
+        .to(device="cpu", dtype=torch_module.float32)
+        .index_select(0, perm_cpu)
+        .to(device=learn_device)
+    )
+    h_down_diag = (
+        down_hessian.detach()
+        .to(device="cpu", dtype=torch_module.float32)
+        .diagonal()
+        .index_select(0, perm_cpu)
+        .clamp_min(1.0e-8)
+        .to(device=learn_device)
+    )
+    h_down_diag = h_down_diag / h_down_diag.mean().clamp_min(1.0e-8)
+
+    max_log = float(math.log(clip))
+    init_log = init_scale.detach().to(device=learn_device, dtype=torch_module.float32).clamp(
+        1.0 / clip,
+        clip,
+    ).log()
+    init_unit = (init_log / max_log).clamp(-0.999, 0.999)
+    raw_param = torch_module.atanh(init_unit).detach().clone().requires_grad_(True)
+    optimizer = torch_module.optim.Adam([raw_param], lr=lr)
+
+    def current_log_d() -> Any:
+        return max_log * torch_module.tanh(raw_param)
+
+    with torch_module.enable_grad():
+        with torch_module.no_grad():
+            log_d0 = current_log_d()
+            down0 = _d_transform_down_proxy_loss(
+                W_down,
+                h_down_diag,
+                log_d0,
+                group_size=group_size,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                torch_module=torch_module,
+            ).detach().clamp_min(1.0e-12)
+            up0 = _d_transform_up_proxy_loss(
+                W_up,
+                log_d0,
+                group_size=group_size,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                torch_module=torch_module,
+            ).detach().clamp_min(1.0e-12)
+            total0 = 1.0 + up_weight_factor + reg_weight * float(
+                (log_d0 - init_log).pow(2).mean().item()
+            )
+
+        final_down = down0
+        final_up = up0
+        final_total = torch_module.tensor(float(total0), device=learn_device)
+        for _ in range(steps):
+            optimizer.zero_grad(set_to_none=True)
+            log_d = current_log_d()
+            down_loss = _d_transform_down_proxy_loss(
+                W_down,
+                h_down_diag,
+                log_d,
+                group_size=group_size,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                torch_module=torch_module,
+            )
+            up_loss = _d_transform_up_proxy_loss(
+                W_up,
+                log_d,
+                group_size=group_size,
+                prune_n=prune_n,
+                prune_m=prune_m,
+                torch_module=torch_module,
+            )
+            reg = (log_d - init_log).pow(2).mean()
+            loss = down_loss / down0 + up_weight_factor * (up_loss / up0) + reg_weight * reg
+            loss.backward()
+            optimizer.step()
+            final_down = down_loss.detach()
+            final_up = up_loss.detach()
+            final_total = loss.detach()
+
+    with torch_module.no_grad():
+        scale = current_log_d().detach().exp().to(device="cpu", dtype=torch_module.float32)
+    quantiles = torch_module.quantile(
+        scale,
+        torch_module.tensor([0.05, 0.50, 0.95], dtype=scale.dtype, device=scale.device),
+    )
+    stats = {
+        "d_transform_kind": "learned_quant_proxy",
+        "d_transform_beta": _scalar_or_none(init_stats.get("d_transform_beta")),
+        "d_transform_clip": float(clip),
+        "d_transform_normalize": f"learned_from_{init_stats.get('d_transform_normalize', 'custom')}",
+        "d_transform_group_size": int(group_size),
+        "d_transform_scale_min": float(scale.min().item()),
+        "d_transform_scale_p05": float(quantiles[0].item()),
+        "d_transform_scale_p50": float(quantiles[1].item()),
+        "d_transform_scale_p95": float(quantiles[2].item()),
+        "d_transform_scale_max": float(scale.max().item()),
+        "d_transform_scale_mean": float(scale.mean().item()),
+        "d_transform_learn_steps": int(steps),
+        "d_transform_learn_lr": float(lr),
+        "d_transform_learn_up_weight": float(up_weight_factor),
+        "d_transform_learn_reg": float(reg_weight),
+        "d_transform_learn_loss_initial": float(total0),
+        "d_transform_learn_loss_final": float(final_total.detach().cpu().item()),
+        "d_transform_learn_down_loss_initial": float(down0.detach().cpu().item()),
+        "d_transform_learn_down_loss_final": float(final_down.detach().cpu().item()),
+        "d_transform_learn_up_loss_initial": float(up0.detach().cpu().item()),
+        "d_transform_learn_up_loss_final": float(final_up.detach().cpu().item()),
+    }
+    return scale, stats
+
+
+def _d_transform_down_proxy_loss(
+    W_down: Any,
+    h_diag: Any,
+    log_d: Any,
+    *,
+    group_size: int,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    d = log_d.exp()
+    transformed = W_down / d.reshape(1, -1).clamp_min(1.0e-12)
+    col_weight = (h_diag * d.pow(2)).clamp_min(1.0e-8)
+    col_weight = col_weight / col_weight.mean().clamp_min(1.0e-8)
+    return _sparse_group_quant_diag_loss(
+        transformed,
+        col_weight,
+        group_size=group_size,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        torch_module=torch_module,
+    )
+
+
+def _d_transform_up_proxy_loss(
+    W_up: Any,
+    log_d: Any,
+    *,
+    group_size: int,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    transformed = W_up * log_d.exp().reshape(-1, 1)
+    return _sparse_group_quant_diag_loss(
+        transformed,
+        None,
+        group_size=group_size,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        torch_module=torch_module,
+    )
+
+
+def _sparse_group_quant_diag_loss(
+    W: Any,
+    col_weight: Any | None,
+    *,
+    group_size: int,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    if col_weight is None:
+        weight = 1.0
+    else:
+        weight = col_weight.reshape(1, -1).to(device=W.device, dtype=W.dtype)
+    masked = _proxy_nm_masked_weight(
+        W,
+        col_weight=col_weight,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        torch_module=torch_module,
+    )
+    quantized = _proxy_group_quantize(masked, group_size=group_size, torch_module=torch_module)
+    error = quantized - W
+    return (error.pow(2) * weight).mean()
+
+
+def _proxy_nm_masked_weight(
+    W: Any,
+    *,
+    col_weight: Any | None,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    if prune_n <= 0:
+        return torch_module.zeros_like(W)
+    if prune_m <= 0 or prune_n >= prune_m:
+        return W
+    rows, columns = int(W.shape[0]), int(W.shape[1])
+    usable = (columns // prune_m) * prune_m
+    if usable <= 0:
+        return W
+    if col_weight is None:
+        importance = W[:, :usable].abs()
+    else:
+        importance = W[:, :usable].abs() * col_weight[:usable].to(
+            device=W.device,
+            dtype=W.dtype,
+        ).sqrt().reshape(1, -1)
+    block_importance = importance.reshape(rows, usable // prune_m, prune_m)
+    keep = torch_module.topk(
+        block_importance,
+        k=min(prune_n, prune_m),
+        dim=-1,
+        largest=True,
+    ).indices
+    block_mask = torch_module.zeros_like(block_importance)
+    block_mask.scatter_(-1, keep, 1.0)
+    masked_main = W[:, :usable] * block_mask.reshape(rows, usable)
+    if usable < columns:
+        return torch_module.cat([masked_main, W[:, usable:]], dim=1)
+    return masked_main
+
+
+def _proxy_group_quantize(W: Any, *, group_size: int, torch_module: Any) -> Any:
+    rows, columns = int(W.shape[0]), int(W.shape[1])
+    usable = (columns // group_size) * group_size
+    if usable <= 0:
+        return W
+    qmax = 7.0
+    main = W[:, :usable].reshape(rows, usable // group_size, group_size)
+    scale = main.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / qmax
+    codes = torch_module.round(main / scale).clamp(-qmax, qmax).detach()
+    quantized_main = (scale * codes).reshape(rows, usable)
+    if usable < columns:
+        tail = W[:, usable:]
+        tail_scale = tail.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / qmax
+        tail_codes = torch_module.round(tail / tail_scale).clamp(-qmax, qmax).detach()
+        return torch_module.cat([quantized_main, tail_scale * tail_codes], dim=1)
+    return quantized_main
+
+
 def _build_permutation_context(
     *,
     layer: Any,
@@ -1262,6 +1602,7 @@ def _build_permutation_context(
         torch_module=torch_module,
     )
     down = resolve_module(layer, "mlp.down_proj")
+    up = resolve_module(layer, "mlp.up_proj")
     context = {
         "prune_n": int(getattr(standalone_config.compression, "prune_n", 4)),
         "prune_m": int(getattr(standalone_config.compression, "prune_m", 8)),
@@ -1289,6 +1630,7 @@ def _build_permutation_context(
         context.update(
             {
                 "down_weight": down.weight.detach().float().cpu(),
+                "up_weight": up.weight.detach().float().cpu(),
                 "down_hessian": down_stats["hessian"],
             }
         )
