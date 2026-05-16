@@ -1961,10 +1961,12 @@ def run_eoq_joint1_tensors(
         objective_mode = "reconstruction"
     if objective_mode in {"oracle", "oracle_ce", "oracle_distillation"}:
         objective_mode = "oracle_distill"
-    if objective_mode not in {"reconstruction", "oracle_distill"}:
+    if objective_mode in {"mirror", "oracle_mirror", "mirror_descent", "oracle_mirror_descent"}:
+        objective_mode = "oracle_mirror"
+    if objective_mode not in {"reconstruction", "oracle_distill", "oracle_mirror"}:
         raise ValueError(f"Unsupported EOQ objective: {objective_mode!r}")
-    if objective_mode == "oracle_distill" and mask_parameterization != "subset70":
-        raise ValueError("EOQ oracle_distill objective requires subset70 mask parameterization.")
+    if objective_mode in {"oracle_distill", "oracle_mirror"} and mask_parameterization != "subset70":
+        raise ValueError(f"EOQ {objective_mode} objective requires subset70 mask parameterization.")
     oracle_distill_tau_start = float(
         getattr(backend_config, "eoq_oracle_distill_tau_start", 0.1)
     )
@@ -1975,6 +1977,7 @@ def run_eoq_joint1_tensors(
     oracle_distill_scale_loss_weight = float(
         getattr(backend_config, "eoq_oracle_distill_scale_loss_weight", 0.0)
     )
+    oracle_mirror_eta_scale = float(getattr(backend_config, "eoq_oracle_mirror_eta_scale", 1.0))
     oracle_target_mode = _normalize_oracle_target_mode(
         getattr(backend_config, "eoq_oracle_target_mode", "raw")
     )
@@ -2099,7 +2102,7 @@ def run_eoq_joint1_tensors(
             )
         )
     oracle_h_blocks = None
-    if objective_mode == "oracle_distill":
+    if objective_mode in {"oracle_distill", "oracle_mirror"}:
         oracle_h_blocks = torch.stack(
             [H[start : start + 8, start : start + 8] for start in range(0, columns, 8)],
             dim=0,
@@ -2109,12 +2112,11 @@ def run_eoq_joint1_tensors(
         with torch.no_grad():
             logits.add_(noise * torch.randn_like(logits))
     log_scales = torch.nn.Parameter(initial_scales.clamp_min(1e-8).log())
-    optimizer = torch.optim.Adam(
-        [
-            {"params": [logits], "lr": float(backend_config.eoq_lr_mask)},
-            {"params": [log_scales], "lr": float(backend_config.eoq_lr_scale)},
-        ]
-    )
+    optimizer_params: list[dict[str, Any]] = []
+    if objective_mode != "oracle_mirror":
+        optimizer_params.append({"params": [logits], "lr": float(backend_config.eoq_lr_mask)})
+    optimizer_params.append({"params": [log_scales], "lr": float(backend_config.eoq_lr_scale)})
+    optimizer = torch.optim.Adam(optimizer_params)
 
     reference_zero_loss = float(_h_loss(W, torch.zeros_like(W), H).item())
 
@@ -2142,7 +2144,7 @@ def run_eoq_joint1_tensors(
         visited_rows[row_idx] = True
         batch_logits = logits[row_idx]
         training_stats: dict[str, float] = {}
-        if objective_mode == "oracle_distill":
+        if objective_mode in {"oracle_distill", "oracle_mirror"}:
             with torch.no_grad():
                 full_hard_mask = _subset_hard_mask(logits, subset_patterns).bool()
                 batch_delta = _pcg_delta(
@@ -2212,36 +2214,97 @@ def run_eoq_joint1_tensors(
                     step,
                     steps,
                 )
-                p_oracle, teacher_stats = _oracle_teacher_distribution(
-                    delta_loss,
-                    batch_logits.detach(),
-                    teacher_mode=oracle_teacher_mode,
-                    oracle_tau=oracle_tau,
-                    model_tau=oracle_distill_model_tau,
-                )
                 min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
-                oracle_entropy = -(p_oracle * p_oracle.clamp_min(1e-12).log()).sum(dim=-1)
-            log_probs = torch.log_softmax(
-                batch_logits / max(float(oracle_distill_model_tau), 1e-6),
-                dim=-1,
-            )
-            mask_loss = -(p_oracle * log_probs).sum(dim=-1).mean()
-            loss = mask_loss + oracle_distill_scale_loss_weight * scale_loss
             tau = float(oracle_tau)
-            training_stats = {
-                "oracle_distill_mask_loss": float(mask_loss.detach().item()),
-                "oracle_distill_scale_loss": float(scale_loss.detach().item()),
-                "oracle_distill_tau": float(oracle_tau),
-                "oracle_distill_entropy": float(oracle_entropy.mean().item()),
-                "oracle_distill_current_delta_abs_max": float(current_delta_abs_max),
-                "oracle_distill_improvable_group_frac": float(
-                    (min_delta < -float(oracle_eps)).float().mean().item()
-                ),
-                "oracle_distill_current_is_oracle_frac": float(
-                    (oracle_idx == current_idx).float().mean().item()
-                ),
-                **teacher_stats,
-            }
+            if objective_mode == "oracle_mirror":
+                with torch.no_grad():
+                    old_logits = batch_logits.detach()
+                    old_log_probs = torch.log_softmax(
+                        old_logits / max(float(oracle_distill_model_tau), 1e-6),
+                        dim=-1,
+                    )
+                    old_probs = old_log_probs.exp()
+                    gain = -delta_loss.detach()
+                    centered_gain = gain - gain.mean(dim=-1, keepdim=True)
+                    gain_std = gain.float().std(dim=-1, unbiased=False).clamp_min(1e-12)
+                    gain_norm = centered_gain / gain_std.unsqueeze(-1).to(dtype=gain.dtype)
+                    mirror_eta = float(oracle_mirror_eta_scale) / max(float(oracle_tau), 1e-12)
+                    mirror_update = mirror_eta * gain_norm.to(dtype=old_logits.dtype)
+                    updated_logits = old_logits + mirror_update
+                    logits.index_copy_(0, row_idx, updated_logits.to(dtype=logits.dtype))
+                    new_log_probs = torch.log_softmax(
+                        updated_logits / max(float(oracle_distill_model_tau), 1e-6),
+                        dim=-1,
+                    )
+                    new_probs = new_log_probs.exp()
+                    mirror_kl = (new_probs * (new_log_probs - old_log_probs)).sum(dim=-1)
+                    oracle_entropy = -(new_probs * new_log_probs).sum(dim=-1)
+                    teacher_stats = {
+                        "oracle_gain_std_mean": float(gain_std.mean().item()),
+                        "oracle_teacher_kl_from_model": float(mirror_kl.mean().item()),
+                        "oracle_teacher_top1_changed_frac": float(
+                            (new_probs.argmax(dim=-1) != old_probs.argmax(dim=-1))
+                            .float()
+                            .mean()
+                            .item()
+                        ),
+                    }
+                    update_norm = torch.linalg.vector_norm(mirror_update.float(), dim=-1)
+                    mirror_top1 = updated_logits.argmax(dim=-1)
+                loss = oracle_distill_scale_loss_weight * scale_loss
+                training_stats = {
+                    "oracle_mirror_eta": float(mirror_eta),
+                    "oracle_mirror_update_rms": float(
+                        mirror_update.float().pow(2).mean().sqrt().item()
+                    ),
+                    "oracle_mirror_update_norm_mean": float(update_norm.mean().item()),
+                    "oracle_mirror_update_norm_max": float(update_norm.max().item()),
+                    "oracle_mirror_top1_matches_oracle_frac": float(
+                        (mirror_top1 == oracle_idx).float().mean().item()
+                    ),
+                    "oracle_distill_mask_loss": 0.0,
+                    "oracle_distill_scale_loss": float(scale_loss.detach().item()),
+                    "oracle_distill_tau": float(oracle_tau),
+                    "oracle_distill_entropy": float(oracle_entropy.mean().item()),
+                    "oracle_distill_current_delta_abs_max": float(current_delta_abs_max),
+                    "oracle_distill_improvable_group_frac": float(
+                        (min_delta < -float(oracle_eps)).float().mean().item()
+                    ),
+                    "oracle_distill_current_is_oracle_frac": float(
+                        (oracle_idx == current_idx).float().mean().item()
+                    ),
+                    **teacher_stats,
+                }
+            else:
+                with torch.no_grad():
+                    p_oracle, teacher_stats = _oracle_teacher_distribution(
+                        delta_loss,
+                        batch_logits.detach(),
+                        teacher_mode=oracle_teacher_mode,
+                        oracle_tau=oracle_tau,
+                        model_tau=oracle_distill_model_tau,
+                    )
+                    oracle_entropy = -(p_oracle * p_oracle.clamp_min(1e-12).log()).sum(dim=-1)
+                log_probs = torch.log_softmax(
+                    batch_logits / max(float(oracle_distill_model_tau), 1e-6),
+                    dim=-1,
+                )
+                mask_loss = -(p_oracle * log_probs).sum(dim=-1).mean()
+                loss = mask_loss + oracle_distill_scale_loss_weight * scale_loss
+                training_stats = {
+                    "oracle_distill_mask_loss": float(mask_loss.detach().item()),
+                    "oracle_distill_scale_loss": float(scale_loss.detach().item()),
+                    "oracle_distill_tau": float(oracle_tau),
+                    "oracle_distill_entropy": float(oracle_entropy.mean().item()),
+                    "oracle_distill_current_delta_abs_max": float(current_delta_abs_max),
+                    "oracle_distill_improvable_group_frac": float(
+                        (min_delta < -float(oracle_eps)).float().mean().item()
+                    ),
+                    "oracle_distill_current_is_oracle_frac": float(
+                        (oracle_idx == current_idx).float().mean().item()
+                    ),
+                    **teacher_stats,
+                }
         else:
             if mask_parameterization == "subset70":
                 relaxed_mask, _hard_mask = _subset_ste_mask(
@@ -2700,16 +2763,19 @@ def run_eoq_joint1_tensors(
         "mask_parameterization": mask_parameterization,
         "subset_temperature": subset_temperature if mask_parameterization == "subset70" else None,
         "oracle_distill_tau_start": (
-            oracle_distill_tau_start if objective_mode == "oracle_distill" else None
+            oracle_distill_tau_start if objective_mode in {"oracle_distill", "oracle_mirror"} else None
         ),
         "oracle_distill_tau_end": (
-            oracle_distill_tau_end if objective_mode == "oracle_distill" else None
+            oracle_distill_tau_end if objective_mode in {"oracle_distill", "oracle_mirror"} else None
         ),
         "oracle_distill_model_tau": (
-            oracle_distill_model_tau if objective_mode == "oracle_distill" else None
+            oracle_distill_model_tau if objective_mode in {"oracle_distill", "oracle_mirror"} else None
         ),
         "oracle_distill_scale_loss_weight": (
-            oracle_distill_scale_loss_weight if objective_mode == "oracle_distill" else None
+            oracle_distill_scale_loss_weight if objective_mode in {"oracle_distill", "oracle_mirror"} else None
+        ),
+        "oracle_mirror_eta_scale": (
+            oracle_mirror_eta_scale if objective_mode == "oracle_mirror" else None
         ),
         "oracle_target_mode": oracle_target_mode,
         "oracle_teacher_mode": oracle_teacher_mode,

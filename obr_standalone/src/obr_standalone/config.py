@@ -85,6 +85,7 @@ class BackendConfig:
     eoq_oracle_distill_tau_end: float = 0.1
     eoq_oracle_distill_model_tau: float = 1.0
     eoq_oracle_distill_scale_loss_weight: float = 0.0
+    eoq_oracle_mirror_eta_scale: float = 1.0
     eoq_oracle_target_mode: str = "raw"
     eoq_oracle_teacher_mode: str = "softmax"
     eoq_oracle_diagnostics: bool = False

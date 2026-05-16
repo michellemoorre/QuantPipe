@@ -869,6 +869,7 @@ def _result_row(
         "oracle_distill_scale_loss_weight": _scalar_or_none(
             stats.get("oracle_distill_scale_loss_weight")
         ),
+        "oracle_mirror_eta_scale": _scalar_or_none(stats.get("oracle_mirror_eta_scale")),
         "oracle_target_mode": str(stats.get("oracle_target_mode") or ""),
         "oracle_teacher_mode": str(stats.get("oracle_teacher_mode") or ""),
         "oracle_diagnostics": bool(stats.get("oracle_diagnostics") or False),
@@ -1052,6 +1053,13 @@ def _result_row(
         ),
         "last_oracle_teacher_top1_changed_frac": _scalar_or_none(
             last_trace.get("oracle_teacher_top1_changed_frac")
+        ),
+        "last_oracle_mirror_eta": _scalar_or_none(last_trace.get("oracle_mirror_eta")),
+        "last_oracle_mirror_update_rms": _scalar_or_none(
+            last_trace.get("oracle_mirror_update_rms")
+        ),
+        "last_oracle_mirror_top1_matches_oracle_frac": _scalar_or_none(
+            last_trace.get("oracle_mirror_top1_matches_oracle_frac")
         ),
         "last_hard_loss_norm": _scalar_or_none(last_trace.get("hard_loss_norm")),
         "last_hard_gain_vs_initial_pcg": _scalar_or_none(
@@ -1307,8 +1315,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Final Trace Diagnostics",
                 "",
-                "| layer | variant | final step | trace step | hard norm | best trace step | best trace norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | teacher KL | teacher shift | gain std | sat | y rms | scale update | grad ratio |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | final step | trace step | hard norm | best trace step | best trace norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | teacher KL | teacher shift | gain std | mirror eta | mirror update | sat | y rms | scale update | grad ratio |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(traced_rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
@@ -1330,6 +1338,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 f"{_fmt(row['last_oracle_teacher_kl_from_model'])} | "
                 f"{_fmt(row['last_oracle_teacher_top1_changed_frac'])} | "
                 f"{_fmt(row['last_oracle_gain_std_mean'])} | "
+                f"{_fmt(row['last_oracle_mirror_eta'])} | "
+                f"{_fmt(row['last_oracle_mirror_update_rms'])} | "
                 f"{_fmt(row['last_inactive_code_saturation_rate'])} | "
                 f"{_fmt(row['last_inactive_y_add_rms'])} | "
                 f"{_fmt(row['last_scale_rel_update_vs_prev'])} | "
