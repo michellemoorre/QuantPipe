@@ -491,6 +491,12 @@ def _bench_layer_permutations(
                         "d_transform_learn_steps": int(
                             projection.get("d_transform_learn_steps") or 0
                         ),
+                        "d_transform_learn_down_proxy": projection.get(
+                            "d_transform_learn_down_proxy"
+                        ),
+                        "d_transform_learn_block_size": int(
+                            projection.get("d_transform_learn_block_size") or 0
+                        ),
                         "d_transform_learn_loss_initial": _scalar_or_none(
                             projection.get("d_transform_learn_loss_initial")
                         ),
@@ -1277,6 +1283,8 @@ def _learn_d_transform_scale(
     prune_m = int(raw.get("prune_m", context.get("prune_m", 8)))
     up_weight_factor = float(raw.get("up_weight", raw.get("lambda_up", 0.5)))
     reg_weight = float(raw.get("reg", raw.get("log_d_reg", 0.005)))
+    down_proxy = str(raw.get("down_proxy", raw.get("proxy", "diag"))).lower()
+    block_size = int(raw.get("block_size", group_size))
     if steps < 0:
         raise ValueError(f"learned d_transform steps must be non-negative, got {steps}.")
     if lr <= 0.0:
@@ -1285,6 +1293,10 @@ def _learn_d_transform_scale(
         raise ValueError(f"learned d_transform clip must be > 1, got {clip}.")
     if group_size <= 0:
         raise ValueError(f"learned d_transform group_size must be positive, got {group_size}.")
+    if block_size <= 0:
+        raise ValueError(f"learned d_transform block_size must be positive, got {block_size}.")
+    if down_proxy not in {"diag", "diagonal", "block", "block_diag", "block64"}:
+        raise ValueError(f"Unsupported learned d_transform down_proxy: {down_proxy!r}.")
 
     init_raw = raw.get("init")
     if init_raw is None:
@@ -1341,6 +1353,17 @@ def _learn_d_transform_scale(
         .to(device=learn_device)
     )
     h_down_diag = h_down_diag / h_down_diag.mean().clamp_min(1.0e-8)
+    H_down = None
+    if down_proxy in {"block", "block_diag", "block64"}:
+        H_down = (
+            down_hessian.detach()
+            .to(device="cpu", dtype=torch_module.float32)
+            .index_select(0, perm_cpu)
+            .index_select(1, perm_cpu)
+            .to(device=learn_device)
+        )
+        h_mean = H_down.diagonal().mean().clamp_min(1.0e-8)
+        H_down = H_down / h_mean
 
     max_log = float(math.log(clip))
     init_log = init_scale.detach().to(device=learn_device, dtype=torch_module.float32).clamp(
@@ -1361,6 +1384,9 @@ def _learn_d_transform_scale(
                 W_down,
                 h_down_diag,
                 log_d0,
+                H_down=H_down,
+                down_proxy=down_proxy,
+                block_size=block_size,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1388,6 +1414,9 @@ def _learn_d_transform_scale(
                 W_down,
                 h_down_diag,
                 log_d,
+                H_down=H_down,
+                down_proxy=down_proxy,
+                block_size=block_size,
                 group_size=group_size,
                 prune_n=prune_n,
                 prune_m=prune_m,
@@ -1430,8 +1459,12 @@ def _learn_d_transform_scale(
         "d_transform_learn_steps": int(steps),
         "d_transform_learn_lr": float(lr),
         "d_transform_learn_up_weight": float(up_weight_factor),
-        "d_transform_learn_reg": float(reg_weight),
-        "d_transform_learn_loss_initial": float(total0),
+                        "d_transform_learn_reg": float(reg_weight),
+                        "d_transform_learn_down_proxy": str(down_proxy),
+                        "d_transform_learn_block_size": int(block_size),
+                        "d_transform_learn_block_loss_initial": None,
+                        "d_transform_learn_block_loss_final": None,
+                        "d_transform_learn_loss_initial": float(total0),
         "d_transform_learn_loss_final": float(final_total.detach().cpu().item()),
         "d_transform_learn_down_loss_initial": float(down0.detach().cpu().item()),
         "d_transform_learn_down_loss_final": float(final_down.detach().cpu().item()),
@@ -1446,6 +1479,9 @@ def _d_transform_down_proxy_loss(
     h_diag: Any,
     log_d: Any,
     *,
+    H_down: Any | None = None,
+    down_proxy: str = "diag",
+    block_size: int = 64,
     group_size: int,
     prune_n: int,
     prune_m: int,
@@ -1455,6 +1491,20 @@ def _d_transform_down_proxy_loss(
     transformed = W_down / d.reshape(1, -1).clamp_min(1.0e-12)
     col_weight = (h_diag * d.pow(2)).clamp_min(1.0e-8)
     col_weight = col_weight / col_weight.mean().clamp_min(1.0e-8)
+    if down_proxy in {"block", "block_diag", "block64"}:
+        if H_down is None:
+            raise RuntimeError("block learned d_transform down proxy requires H_down.")
+        return _sparse_group_quant_block_loss(
+            transformed,
+            H_down,
+            d,
+            col_weight=col_weight,
+            block_size=block_size,
+            group_size=group_size,
+            prune_n=prune_n,
+            prune_m=prune_m,
+            torch_module=torch_module,
+        )
     return _sparse_group_quant_diag_loss(
         transformed,
         col_weight,
@@ -1508,6 +1558,42 @@ def _sparse_group_quant_diag_loss(
     quantized = _proxy_group_quantize(masked, group_size=group_size, torch_module=torch_module)
     error = quantized - W
     return (error.pow(2) * weight).mean()
+
+
+def _sparse_group_quant_block_loss(
+    W: Any,
+    H: Any,
+    d: Any,
+    *,
+    col_weight: Any,
+    block_size: int,
+    group_size: int,
+    prune_n: int,
+    prune_m: int,
+    torch_module: Any,
+) -> Any:
+    masked = _proxy_nm_masked_weight(
+        W,
+        col_weight=col_weight,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        torch_module=torch_module,
+    )
+    quantized = _proxy_group_quantize(masked, group_size=group_size, torch_module=torch_module)
+    error = quantized - W
+    rows, columns = int(error.shape[0]), int(error.shape[1])
+    terms = []
+    for start in range(0, columns, max(1, int(block_size))):
+        end = min(columns, start + max(1, int(block_size)))
+        err_block = error[:, start:end]
+        d_block = d[start:end].to(device=error.device, dtype=error.dtype)
+        h_block = H[start:end, start:end].to(device=error.device, dtype=error.dtype)
+        h_transformed = h_block * d_block.reshape(-1, 1) * d_block.reshape(1, -1)
+        term = (err_block.matmul(h_transformed) * err_block).sum()
+        terms.append(term)
+    if not terms:
+        return error.pow(2).mean()
+    return 0.5 * torch_module.stack(terms).sum() / float(max(1, rows * columns))
 
 
 def _proxy_nm_masked_weight(
