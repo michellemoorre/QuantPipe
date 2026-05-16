@@ -89,6 +89,7 @@ def optimal_eoq_joint1(
         "qep_alpha": qep_alpha,
     }
     _validate_config(wrapper, kwargs)
+    bits = int(getattr(wrapper.quantizer, "bits", 0))
     group_size = int(wrapper.quantizer.weight_groupsize)
 
     result = run_eoq_joint1_tensors(
