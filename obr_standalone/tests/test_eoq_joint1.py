@@ -14,7 +14,12 @@ from obr_standalone.backends.eoq_joint1 import (
     _subset_ste_mask,
     _topk_mask,
 )
-from obr_standalone.backends.eoq_joint1_core import _oracle_subset_diagnostics, run_eoq_joint1_tensors
+from obr_standalone.backends.eoq_joint1_core import (
+    _oracle_delta_loss_table,
+    _oracle_subset_diagnostics,
+    _oracle_teacher_distribution,
+    run_eoq_joint1_tensors,
+)
 from obr_standalone.config import BackendConfig
 from obr_standalone.backends._pcg_hvp_helpers import resolve_preconditioner_inv
 
@@ -289,6 +294,118 @@ def test_tensor_core_runs_with_oracle_diagnostics():
     assert result.stats["oracle_best_gain_norm"] is not None
 
 
+def test_oracle_target_modes_preserve_current_subset_invariant():
+    torch.manual_seed(11)
+    W = torch.randn(2, 16)
+    H = _spd_matrix(16)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, _codes = _quantize_nonzero(target, mask, scales, group_size=8)
+
+    for target_mode in ("raw", "postquant_diag", "postquant_block8"):
+        delta_loss, current_idx, current_delta_abs_max, _linear, recode_stats = (
+            _oracle_delta_loss_table(
+                W,
+                H,
+                mask,
+                delta,
+                quantized,
+                scales,
+                group_size=8,
+                target_mode=target_mode,
+                include_recode_stats=True,
+            )
+        )
+        min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
+
+        assert current_delta_abs_max <= 1e-6
+        assert not bool(((min_delta < -1e-12) & (oracle_idx == current_idx)).any())
+        assert recode_stats["oracle_swap_only_best_gain_sum"] >= 0.0
+        assert recode_stats["oracle_same_mask_recode_gain_sum"] >= 0.0
+        assert recode_stats["oracle_all_active_recode_best_gain_sum"] >= 0.0
+
+
+def test_block8_oracle_matches_diag_oracle_for_diagonal_hessian():
+    torch.manual_seed(12)
+    W = torch.randn(2, 16)
+    diag = torch.linspace(0.5, 2.0, 16)
+    H = torch.diag(diag)
+    mask = _topk_mask(torch.randn(2, 16))
+    delta = torch.zeros_like(W)
+    scales = torch.full((2, 2), 0.25)
+    target = mask.to(W.dtype) * W
+    quantized, _codes = _quantize_nonzero(target, mask, scales, group_size=8)
+
+    diag_loss, diag_current, diag_current_abs, _diag_linear, _diag_stats = (
+        _oracle_delta_loss_table(
+            W,
+            H,
+            mask,
+            delta,
+            quantized,
+            scales,
+            group_size=8,
+            target_mode="postquant_diag",
+        )
+    )
+    block_loss, block_current, block_current_abs, _block_linear, _block_stats = (
+        _oracle_delta_loss_table(
+            W,
+            H,
+            mask,
+            delta,
+            quantized,
+            scales,
+            group_size=8,
+            target_mode="postquant_block8",
+        )
+    )
+
+    torch.testing.assert_close(block_loss, diag_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(block_current.float(), diag_current.float())
+    assert block_current_abs <= 1e-6
+    assert diag_current_abs <= 1e-6
+
+
+def test_mirror_teacher_preserves_model_when_gains_are_flat():
+    torch.manual_seed(13)
+    logits = torch.randn(2, 3, 70)
+    delta_loss = torch.zeros_like(logits)
+
+    teacher, stats = _oracle_teacher_distribution(
+        delta_loss,
+        logits,
+        teacher_mode="mirror_normalized",
+        oracle_tau=0.2,
+        model_tau=1.0,
+    )
+    model_probs = torch.softmax(logits, dim=-1)
+
+    torch.testing.assert_close(teacher, model_probs, rtol=1e-5, atol=1e-5)
+    assert stats["oracle_teacher_kl_from_model"] <= 1e-6
+    assert stats["oracle_teacher_top1_changed_frac"] == 0.0
+
+
+def test_mirror_teacher_shifts_toward_high_gain_subset():
+    logits = torch.zeros(1, 1, 70)
+    delta_loss = torch.zeros_like(logits)
+    delta_loss[..., 7] = -10.0
+
+    teacher, stats = _oracle_teacher_distribution(
+        delta_loss,
+        logits,
+        teacher_mode="mirror_normalized",
+        oracle_tau=0.2,
+        model_tau=1.0,
+    )
+
+    assert int(teacher.argmax(dim=-1).item()) == 7
+    assert stats["oracle_teacher_kl_from_model"] > 0.0
+    assert stats["oracle_teacher_top1_changed_frac"] == 1.0
+
+
 def test_tensor_core_runs_with_oracle_distill_objective():
     torch.manual_seed(10)
     W = torch.randn(3, 16)
@@ -330,6 +447,52 @@ def test_tensor_core_runs_with_oracle_distill_objective():
         last_trace["oracle_distill_improvable_group_frac"]
         <= 1.0 - last_trace["oracle_distill_current_is_oracle_frac"] + 1e-6
     )
+    assert torch.isfinite(result.weight).all()
+
+
+def test_tensor_core_runs_with_block8_mirror_oracle_distill():
+    torch.manual_seed(14)
+    W = torch.randn(3, 16)
+    H = _spd_matrix(16)
+    scaler_row = torch.ones(16)
+    config = BackendConfig(
+        name="eoq_joint1",
+        pcg_iters=16,
+        eoq_steps=2,
+        eoq_row_batch_size=2,
+        eoq_mask_parameterization="subset70",
+        eoq_objective="oracle_distill",
+        eoq_lr_mask=0.02,
+        eoq_lr_scale=0.01,
+        eoq_init_logit_gap=2.0,
+        eoq_logit_noise=0.0,
+        eoq_trace_interval=1,
+        eoq_trace_hard_eval=True,
+        eoq_finalize_best_trace=True,
+        eoq_oracle_distill_tau_start=0.2,
+        eoq_oracle_distill_tau_end=0.2,
+        eoq_oracle_distill_scale_loss_weight=1.0,
+        eoq_oracle_target_mode="postquant_block8",
+        eoq_oracle_teacher_mode="mirror_normalized",
+        eoq_oracle_diagnostics=True,
+        eoq_oracle_row_batch_size=1,
+    )
+
+    result = run_eoq_joint1_tensors(
+        weight=W,
+        hessian=H,
+        scaler_row=scaler_row,
+        backend_config=config,
+        group_size=8,
+        compute_exact_baseline=False,
+    )
+
+    last_trace = result.stats["mask_trace"][-1]
+    assert result.stats["oracle_target_mode"] == "postquant_block8"
+    assert result.stats["oracle_teacher_mode"] == "mirror_normalized"
+    assert result.stats["oracle_swap_only_best_gain_norm"] is not None
+    assert "oracle_teacher_kl_from_model" in last_trace
+    assert "oracle_teacher_top1_changed_frac" in last_trace
     assert torch.isfinite(result.weight).all()
 
 

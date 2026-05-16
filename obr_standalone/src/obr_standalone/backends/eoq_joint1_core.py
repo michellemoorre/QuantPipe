@@ -262,6 +262,92 @@ def _empty_corr_accum() -> dict[str, float | int]:
     }
 
 
+def _normalize_oracle_target_mode(mode: str) -> str:
+    normalized = str(mode).lower()
+    if normalized in {"raw", "w", "old"}:
+        return "raw"
+    if normalized in {"postquant_diag", "diag", "newton_diag", "obr_add_diag"}:
+        return "postquant_diag"
+    if normalized in {"postquant_block8", "block8", "block_8", "newton_block8"}:
+        return "postquant_block8"
+    raise ValueError(f"Unsupported EOQ oracle target mode: {mode!r}")
+
+
+def _normalize_oracle_teacher_mode(mode: str) -> str:
+    normalized = str(mode).lower()
+    if normalized in {"softmax", "ce", "raw_softmax"}:
+        return "softmax"
+    if normalized in {"mirror_normalized", "mirror", "normalized_mirror"}:
+        return "mirror_normalized"
+    raise ValueError(f"Unsupported EOQ oracle teacher mode: {mode!r}")
+
+
+@torch.no_grad()
+def _oracle_candidate_values(
+    W: torch.Tensor,
+    H: torch.Tensor,
+    mask: torch.Tensor,
+    delta: torch.Tensor,
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    group_size: int,
+    *,
+    target_mode: str,
+    h_blocks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    block = 8
+    rows, columns = W.shape
+    groups = columns // block
+    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
+    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
+    q_current = quantized.to(dtype=W.dtype)
+
+    mode = _normalize_oracle_target_mode(target_mode)
+    if mode == "raw":
+        target = W + delta
+    elif mode == "postquant_diag":
+        h_diag = H.diagonal().to(device=W.device, dtype=W.dtype).clamp_min(1e-8)
+        target = q_current - residual / h_diag.reshape(1, columns)
+    else:
+        residual_g = residual.reshape(rows, groups, block).float()
+        q_current_g = q_current.reshape(rows, groups, block).float()
+        h = h_blocks.to(device=W.device, dtype=torch.float32)
+        diag = torch.diagonal(h, dim1=-2, dim2=-1)
+        damp = diag.mean(dim=-1).clamp_min(1e-8) * 1e-8
+        eye = torch.eye(block, device=W.device, dtype=torch.float32).reshape(1, block, block)
+        h = h + damp.reshape(groups, 1, 1) * eye
+        correction = torch.linalg.solve(
+            h.unsqueeze(0),
+            residual_g.unsqueeze(-1),
+        ).squeeze(-1)
+        target = (q_current_g - correction).reshape(rows, columns).to(dtype=W.dtype)
+
+    candidate_codes = _nearest_nonzero_codes(target / scale_expanded)
+    q_candidate = scale_expanded * candidate_codes
+    q_swap = torch.where(mask.bool(), q_current, q_candidate)
+    return q_swap, q_candidate, residual
+
+
+@torch.no_grad()
+def _oracle_delta_from_values(
+    q_values: torch.Tensor,
+    q_current: torch.Tensor,
+    residual: torch.Tensor,
+    h_blocks: torch.Tensor,
+    patterns: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    block = patterns.shape[1]
+    rows, columns = q_current.shape
+    groups = columns // block
+    q_candidates = q_values.reshape(rows, groups, block)
+    d = patterns.reshape(1, 1, patterns.shape[0], block) * q_candidates.unsqueeze(2)
+    d = d - q_current.reshape(rows, groups, block).unsqueeze(2)
+    residual_g = residual.reshape(rows, groups, block)
+    linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
+    quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
+    return linear + 0.5 * quadratic, linear
+
+
 @torch.no_grad()
 def _oracle_delta_loss_table(
     W: torch.Tensor,
@@ -274,7 +360,9 @@ def _oracle_delta_loss_table(
     *,
     patterns: torch.Tensor | None = None,
     h_blocks: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
+    target_mode: str = "raw",
+    include_recode_stats: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, dict[str, float]]:
     block = 8
     if int(group_size) % block != 0:
         raise ValueError("EOQ oracle delta table requires group_size divisible by 8.")
@@ -292,25 +380,82 @@ def _oracle_delta_loss_table(
     else:
         h_blocks = h_blocks.to(device=W.device, dtype=W.dtype)
 
-    scale_expanded = _expand_group_values(scales, group_size).clamp_min(1e-8)
-    candidate_codes = _nearest_nonzero_codes((W + delta) / scale_expanded)
-    q_candidate = scale_expanded * candidate_codes
-    q_full = torch.where(mask.bool(), quantized.to(dtype=W.dtype), q_candidate)
-
-    residual = (quantized.float() - W.float()).matmul(H.float()).to(dtype=W.dtype)
-    q_current = quantized.reshape(rows, groups, block).to(dtype=W.dtype)
-    q_candidates = q_full.reshape(rows, groups, block)
-    d = patterns.reshape(1, 1, patterns.shape[0], block) * q_candidates.unsqueeze(2)
-    d = d - q_current.unsqueeze(2)
-    residual_g = residual.reshape(rows, groups, block)
-    linear = (residual_g.unsqueeze(2) * d).sum(dim=-1)
-    quadratic = torch.einsum("bgse,gef,bgsf->bgs", d, h_blocks, d)
-    delta_loss = linear + 0.5 * quadratic
+    q_swap, q_candidate, residual = _oracle_candidate_values(
+        W,
+        H,
+        mask,
+        delta,
+        quantized,
+        scales,
+        group_size,
+        target_mode=target_mode,
+        h_blocks=h_blocks,
+    )
+    delta_loss, linear = _oracle_delta_from_values(
+        q_swap,
+        quantized.to(dtype=W.dtype),
+        residual,
+        h_blocks,
+        patterns,
+    )
     current_indices = _subset_indices_from_mask(mask, block=block)
     current_delta = delta_loss.gather(-1, current_indices.unsqueeze(-1)).squeeze(-1)
     current_delta_abs_max = float(current_delta.abs().max().item())
     delta_loss.scatter_(-1, current_indices.unsqueeze(-1), 0.0)
-    return delta_loss, current_indices, current_delta_abs_max, linear
+    recode_stats: dict[str, float] = {}
+    if include_recode_stats:
+        min_swap = torch.min(delta_loss, dim=-1).values
+        delta_recode, _linear_recode = _oracle_delta_from_values(
+            q_candidate,
+            quantized.to(dtype=W.dtype),
+            residual,
+            h_blocks,
+            patterns,
+        )
+        same_mask_delta = delta_recode.gather(-1, current_indices.unsqueeze(-1)).squeeze(-1)
+        min_recode = torch.min(delta_recode, dim=-1).values
+        recode_stats = {
+            "oracle_swap_only_best_gain_sum": float(torch.clamp(-min_swap, min=0.0).sum().item()),
+            "oracle_same_mask_recode_gain_sum": float(
+                torch.clamp(-same_mask_delta, min=0.0).sum().item()
+            ),
+            "oracle_all_active_recode_best_gain_sum": float(
+                torch.clamp(-min_recode, min=0.0).sum().item()
+            ),
+        }
+    return delta_loss, current_indices, current_delta_abs_max, linear, recode_stats
+
+
+@torch.no_grad()
+def _oracle_teacher_distribution(
+    delta_loss: torch.Tensor,
+    logits: torch.Tensor,
+    *,
+    teacher_mode: str,
+    oracle_tau: float,
+    model_tau: float,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    mode = _normalize_oracle_teacher_mode(teacher_mode)
+    tau = max(float(oracle_tau), 1e-12)
+    model_log_probs = torch.log_softmax(logits.detach() / max(float(model_tau), 1e-6), dim=-1)
+    model_probs = model_log_probs.exp()
+    gain = -delta_loss.detach()
+    gain_std = gain.float().std(dim=-1, unbiased=False)
+    if mode == "softmax":
+        p_teacher = torch.softmax(gain / tau, dim=-1)
+    else:
+        centered_gain = gain - gain.mean(dim=-1, keepdim=True)
+        gain_norm = centered_gain / gain_std.clamp_min(1e-12).unsqueeze(-1).to(dtype=gain.dtype)
+        p_teacher = torch.softmax(model_log_probs + gain_norm / tau, dim=-1)
+    teacher_log_probs = p_teacher.clamp_min(1e-12).log()
+    kl = (p_teacher * (teacher_log_probs - model_log_probs)).sum(dim=-1)
+    return p_teacher, {
+        "oracle_gain_std_mean": float(gain_std.mean().item()),
+        "oracle_teacher_kl_from_model": float(kl.mean().item()),
+        "oracle_teacher_top1_changed_frac": float(
+            (p_teacher.argmax(dim=-1) != model_probs.argmax(dim=-1)).float().mean().item()
+        ),
+    }
 
 
 @torch.no_grad()
@@ -329,6 +474,7 @@ def _oracle_subset_diagnostics(
     row_batch_size: int,
     eps: float,
     subset_temperature: float,
+    target_mode: str = "raw",
 ) -> dict[str, float | int | None]:
     block = 8
     if int(group_size) % block != 0:
@@ -351,23 +497,37 @@ def _oracle_subset_diagnostics(
     model_top1_matches = 0
     current_delta_abs_max = 0.0
     invariant_violations = 0
+    swap_only_gain_sum = 0.0
+    same_mask_recode_gain_sum = 0.0
+    all_active_recode_gain_sum = 0.0
     model_corr = _empty_corr_accum()
     linear_corr = _empty_corr_accum()
     for start in range(0, rows, batch_size):
         end = min(start + batch_size, rows)
         row_slice = slice(start, end)
-        delta_loss, current_idx, batch_current_delta_abs_max, linear = _oracle_delta_loss_table(
-            W[row_slice],
-            H,
-            mask[row_slice],
-            delta[row_slice],
-            quantized[row_slice],
-            scales[row_slice],
-            group_size,
-            patterns=patterns,
-            h_blocks=h_blocks,
+        delta_loss, current_idx, batch_current_delta_abs_max, linear, recode_stats = (
+            _oracle_delta_loss_table(
+                W[row_slice],
+                H,
+                mask[row_slice],
+                delta[row_slice],
+                quantized[row_slice],
+                scales[row_slice],
+                group_size,
+                patterns=patterns,
+                h_blocks=h_blocks,
+                target_mode=target_mode,
+                include_recode_stats=True,
+            )
         )
         current_delta_abs_max = max(current_delta_abs_max, batch_current_delta_abs_max)
+        swap_only_gain_sum += float(recode_stats.get("oracle_swap_only_best_gain_sum", 0.0))
+        same_mask_recode_gain_sum += float(
+            recode_stats.get("oracle_same_mask_recode_gain_sum", 0.0)
+        )
+        all_active_recode_gain_sum += float(
+            recode_stats.get("oracle_all_active_recode_best_gain_sum", 0.0)
+        )
         gain = -delta_loss
         min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
         best_gain = torch.clamp(-min_delta, min=0.0)
@@ -405,6 +565,9 @@ def _oracle_subset_diagnostics(
         "oracle_best_gain_median": float(torch.quantile(best_gain_all, 0.50).item()),
         "oracle_best_gain_p95": float(torch.quantile(best_gain_all, 0.95).item()),
         "oracle_best_gain_p99": float(torch.quantile(best_gain_all, 0.99).item()),
+        "oracle_swap_only_best_gain_sum": swap_only_gain_sum,
+        "oracle_same_mask_recode_gain_sum": same_mask_recode_gain_sum,
+        "oracle_all_active_recode_best_gain_sum": all_active_recode_gain_sum,
         "oracle_top1_subset_is_current_frac": float(top1_current / max(total_groups, 1)),
         "oracle_current_delta_abs_max": current_delta_abs_max,
         "oracle_invariant_violation_frac": float(invariant_violations / max(total_groups, 1)),
@@ -814,6 +977,12 @@ def run_eoq_joint1_tensors(
     oracle_distill_scale_loss_weight = float(
         getattr(backend_config, "eoq_oracle_distill_scale_loss_weight", 0.0)
     )
+    oracle_target_mode = _normalize_oracle_target_mode(
+        getattr(backend_config, "eoq_oracle_target_mode", "raw")
+    )
+    oracle_teacher_mode = _normalize_oracle_teacher_mode(
+        getattr(backend_config, "eoq_oracle_teacher_mode", "softmax")
+    )
 
     mask_start = time.perf_counter()
     initial_mask = initial_keep_mask(
@@ -967,16 +1136,19 @@ def run_eoq_joint1_tensors(
                     batch_hard,
                     scales.detach(),
                 )
-                delta_loss, current_idx, current_delta_abs_max, _linear = _oracle_delta_loss_table(
-                    W[row_idx],
-                    H,
-                    batch_hard,
-                    batch_delta,
-                    quantized.detach(),
-                    scale_groups.detach(),
-                    group_size,
-                    patterns=subset_patterns,
-                    h_blocks=oracle_h_blocks,
+                delta_loss, current_idx, current_delta_abs_max, _linear, _recode_stats = (
+                    _oracle_delta_loss_table(
+                        W[row_idx],
+                        H,
+                        batch_hard,
+                        batch_delta,
+                        quantized.detach(),
+                        scale_groups.detach(),
+                        group_size,
+                        patterns=subset_patterns,
+                        h_blocks=oracle_h_blocks,
+                        target_mode=oracle_target_mode,
+                    )
                 )
                 oracle_tau = _tau_at_step(
                     oracle_distill_tau_start,
@@ -984,9 +1156,12 @@ def run_eoq_joint1_tensors(
                     step,
                     steps,
                 )
-                p_oracle = torch.softmax(
-                    -delta_loss / max(float(oracle_tau), 1e-12),
-                    dim=-1,
+                p_oracle, teacher_stats = _oracle_teacher_distribution(
+                    delta_loss,
+                    batch_logits.detach(),
+                    teacher_mode=oracle_teacher_mode,
+                    oracle_tau=oracle_tau,
+                    model_tau=oracle_distill_model_tau,
                 )
                 min_delta, oracle_idx = torch.min(delta_loss, dim=-1)
                 oracle_entropy = -(p_oracle * p_oracle.clamp_min(1e-12).log()).sum(dim=-1)
@@ -1009,6 +1184,7 @@ def run_eoq_joint1_tensors(
                 "oracle_distill_current_is_oracle_frac": float(
                     (oracle_idx == current_idx).float().mean().item()
                 ),
+                **teacher_stats,
             }
         else:
             if mask_parameterization == "subset70":
@@ -1249,11 +1425,24 @@ def run_eoq_joint1_tensors(
             row_batch_size=oracle_row_batch_size,
             eps=oracle_eps,
             subset_temperature=subset_temperature,
+            target_mode=oracle_target_mode,
         )
         oracle_stats["oracle_best_gain_norm"] = _normalized_loss(
             float(oracle_stats["oracle_best_gain_sum"]),
             reference_zero_loss,
         )
+        for sum_key, norm_key in (
+            ("oracle_swap_only_best_gain_sum", "oracle_swap_only_best_gain_norm"),
+            ("oracle_same_mask_recode_gain_sum", "oracle_same_mask_recode_gain_norm"),
+            (
+                "oracle_all_active_recode_best_gain_sum",
+                "oracle_all_active_recode_best_gain_norm",
+            ),
+        ):
+            oracle_stats[norm_key] = _normalized_loss(
+                float(oracle_stats.get(sum_key) or 0.0),
+                reference_zero_loss,
+            )
         oracle_stats["oracle_diagnostics_s"] = time.perf_counter() - oracle_start
 
     active_zero_count = int((final_codes[best_mask] == 0).sum().item())
@@ -1302,6 +1491,8 @@ def run_eoq_joint1_tensors(
         "oracle_distill_scale_loss_weight": (
             oracle_distill_scale_loss_weight if objective_mode == "oracle_distill" else None
         ),
+        "oracle_target_mode": oracle_target_mode,
+        "oracle_teacher_mode": oracle_teacher_mode,
         "oracle_diagnostics": oracle_diagnostics,
         "inactive_target_mode": inactive_target_mode,
         "inactive_code_saturation_rate": (

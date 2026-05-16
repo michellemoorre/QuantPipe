@@ -701,6 +701,8 @@ def _result_row(
         "oracle_distill_scale_loss_weight": _scalar_or_none(
             stats.get("oracle_distill_scale_loss_weight")
         ),
+        "oracle_target_mode": str(stats.get("oracle_target_mode") or ""),
+        "oracle_teacher_mode": str(stats.get("oracle_teacher_mode") or ""),
         "oracle_diagnostics": bool(stats.get("oracle_diagnostics") or False),
         "oracle_improvable_group_frac": _scalar_or_none(
             stats.get("oracle_improvable_group_frac")
@@ -711,6 +713,15 @@ def _result_row(
         "oracle_best_gain_median": _scalar_or_none(stats.get("oracle_best_gain_median")),
         "oracle_best_gain_p95": _scalar_or_none(stats.get("oracle_best_gain_p95")),
         "oracle_best_gain_p99": _scalar_or_none(stats.get("oracle_best_gain_p99")),
+        "oracle_swap_only_best_gain_norm": _scalar_or_none(
+            stats.get("oracle_swap_only_best_gain_norm")
+        ),
+        "oracle_same_mask_recode_gain_norm": _scalar_or_none(
+            stats.get("oracle_same_mask_recode_gain_norm")
+        ),
+        "oracle_all_active_recode_best_gain_norm": _scalar_or_none(
+            stats.get("oracle_all_active_recode_best_gain_norm")
+        ),
         "oracle_top1_subset_is_current_frac": _scalar_or_none(
             stats.get("oracle_top1_subset_is_current_frac")
         ),
@@ -778,6 +789,13 @@ def _result_row(
         ),
         "last_oracle_distill_current_is_oracle_frac": _scalar_or_none(
             last_trace.get("oracle_distill_current_is_oracle_frac")
+        ),
+        "last_oracle_gain_std_mean": _scalar_or_none(last_trace.get("oracle_gain_std_mean")),
+        "last_oracle_teacher_kl_from_model": _scalar_or_none(
+            last_trace.get("oracle_teacher_kl_from_model")
+        ),
+        "last_oracle_teacher_top1_changed_frac": _scalar_or_none(
+            last_trace.get("oracle_teacher_top1_changed_frac")
         ),
         "last_hard_loss_norm": _scalar_or_none(last_trace.get("hard_loss_norm")),
         "last_hard_gain_vs_initial_pcg": _scalar_or_none(
@@ -892,8 +910,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Final Trace Diagnostics",
                 "",
-                "| layer | variant | final step | trace step | hard norm | best trace step | best trace norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | sat | y rms | scale update | grad ratio |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | final step | trace step | hard norm | best trace step | best trace norm | hard gain | prev gain | margin p05 | margin p50 | switchable | turnover | teacher KL | teacher shift | gain std | sat | y rms | scale update | grad ratio |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(traced_rows, key=lambda item: (int(item["layer_index"]), str(item["variant"]))):
@@ -912,6 +930,9 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 f"{_fmt(row['last_p50_top4_margin'])} | "
                 f"{_fmt(row['last_switchable_group_frac'])} | "
                 f"{_fmt(row['last_mask_turnover_group_frac_vs_prev'])} | "
+                f"{_fmt(row['last_oracle_teacher_kl_from_model'])} | "
+                f"{_fmt(row['last_oracle_teacher_top1_changed_frac'])} | "
+                f"{_fmt(row['last_oracle_gain_std_mean'])} | "
                 f"{_fmt(row['last_inactive_code_saturation_rate'])} | "
                 f"{_fmt(row['last_inactive_y_add_rms'])} | "
                 f"{_fmt(row['last_scale_rel_update_vs_prev'])} | "
@@ -924,8 +945,8 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "",
                 "## Oracle Subset Diagnostics",
                 "",
-                "| layer | variant | improvable | gain norm | current best | best gain p95 | best gain p99 | model rank | model prob | top1 match | corr logits | corr linear | oracle s |",
-                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| layer | variant | target | improvable | gain norm | swap gain | same recode | all recode | current best | best gain p95 | best gain p99 | model rank | model prob | top1 match | corr logits | corr linear | oracle s |",
+                "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for row in sorted(
@@ -936,8 +957,12 @@ def _summary_markdown(rows: list[dict[str, Any]]) -> str:
                 "| "
                 f"{row['layer_index']} | "
                 f"{row['variant']} | "
+                f"{row['oracle_target_mode']} | "
                 f"{_fmt(row['oracle_improvable_group_frac'])} | "
                 f"{_fmt(row['oracle_best_gain_norm'])} | "
+                f"{_fmt(row['oracle_swap_only_best_gain_norm'])} | "
+                f"{_fmt(row['oracle_same_mask_recode_gain_norm'])} | "
+                f"{_fmt(row['oracle_all_active_recode_best_gain_norm'])} | "
                 f"{_fmt(row['oracle_top1_subset_is_current_frac'])} | "
                 f"{_fmt(row['oracle_best_gain_p95'])} | "
                 f"{_fmt(row['oracle_best_gain_p99'])} | "
