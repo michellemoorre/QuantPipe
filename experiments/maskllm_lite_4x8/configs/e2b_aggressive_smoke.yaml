@@ -26,7 +26,7 @@ mask:
 wanda:
   max_sequences: 8
   micro_batch_size: 1
-  init_margin: 0.25
+  init_margin: 0.0
   score_beta: 0.05
 
 data:
@@ -49,7 +49,7 @@ training:
   train_steps: 20
   micro_batch_size: 1
   grad_accum_steps: 2
-  lr: 0.01
+  lr: 0.03
   betas: [0.9, 0.999]
   eps: 1.0e-8
   weight_decay: 0.0
@@ -57,7 +57,7 @@ training:
   tau_start: 2.5
   tau_end: 0.3
   tau_schedule: linear
-  gumbel_noise_start: 0.5
+  gumbel_noise_start: 1.0
   gumbel_noise_end: 0.0
   gumbel_schedule: linear
   teacher_temperature: 2.0
@@ -75,4 +75,3 @@ eval:
 export:
   save_logits: true
   save_mask_bool: false
-
