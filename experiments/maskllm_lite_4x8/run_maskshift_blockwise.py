@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import re
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import torch
+from safetensors.torch import save_file
+
+from experiments.maskllm_lite_4x8.data import collate_token_batches, load_data_mixture
+from experiments.maskllm_lite_4x8.masking import (
+    CandidateSwapMaskedLinear,
+    FixedMaskedLinear,
+    cleanup_all_logits,
+    get_module,
+    make_grouped_topk_mask,
+    mask_parameters,
+    replace_module,
+    select_linear_module_names,
+    set_gumbel_scale,
+    set_mask_mode,
+    set_tau,
+)
+from experiments.maskllm_lite_4x8.run_maskllm_lite import (
+    BatchIterator,
+    amp_context,
+    collect_activation_rms,
+    default_runs_root,
+    freeze_model,
+    load_model,
+    load_yaml,
+    model_forward,
+    prepare_run_dir,
+    resolve_amp_dtype,
+    resolve_torch_dtype,
+    safe_exp,
+    schedule_value,
+    set_model_cache,
+    set_seed,
+    shifted_valid_mask,
+    teacher_kl_loss,
+    top1_agreement_sum,
+    write_json,
+    write_yaml,
+)
+
+
+LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_yaml(args.config)
+    seed = int(cfg.get("run", {}).get("seed", 42))
+    set_seed(seed)
+
+    run_name = args.run_name or str(cfg.get("run", {}).get("name", args.config.stem))
+    runs_root = Path(args.runs_root or default_runs_root())
+    run_dir = runs_root / run_name
+    prepare_run_dir(run_dir, force=args.force)
+    metrics_path = run_dir / "metrics.jsonl"
+
+    write_yaml(run_dir / "config.yaml", cfg)
+    write_json(
+        run_dir / "manifest.json",
+        {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "script": str(Path(__file__).name),
+            "method": "maskshift_blockwise_4x8",
+            "candidate_space": "no_op_plus_top_one_swaps",
+        },
+    )
+
+    print(f"[maskshift] run_dir={run_dir}", flush=True)
+    model, tokenizer, processor = load_model(cfg.get("model", {}))
+    device = torch.device(str(cfg.get("model", {}).get("device", "cuda")))
+    model.eval()
+    model.config.use_cache = False
+    freeze_model(model)
+
+    train_batches, val_batches, data_snapshot = load_data_mixture(
+        cfg["data"],
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=seed,
+    )
+    write_json(run_dir / "data_snapshot.json", data_snapshot)
+    print(
+        f"[maskshift] data train={len(train_batches)} val={len(val_batches)} seq_len={data_snapshot['seq_len']}",
+        flush=True,
+    )
+
+    target_names = select_targets(model, cfg.get("target", {}))
+    layers = group_by_layer(target_names)
+    selected_layers = select_layer_order(layers, cfg.get("blockwise", {}))
+    if not selected_layers:
+        raise RuntimeError("No transformer layers selected for blockwise MaskShift.")
+    write_json(
+        run_dir / "target_modules.json",
+        {
+            "modules": target_names,
+            "layers": {str(index): layers[index] for index in selected_layers},
+        },
+    )
+    print(
+        f"[maskshift] selected {len(target_names)} modules across {len(selected_layers)} layers",
+        flush=True,
+    )
+
+    rms = collect_activation_rms(
+        model,
+        target_names,
+        train_batches,
+        tokenizer=tokenizer,
+        device=device,
+        max_sequences=int(cfg.get("wanda", {}).get("max_sequences", 256)),
+        micro_batch_size=int(cfg.get("wanda", {}).get("micro_batch_size", 1)),
+    )
+
+    completed: list[FixedMaskedLinear] = []
+    completed_by_name: dict[str, FixedMaskedLinear] = {}
+    best_per_layer: dict[str, Any] = {}
+
+    for layer_position, layer_index in enumerate(selected_layers):
+        names = layers[layer_index]
+        current = wrap_candidate_layer(model, names, rms, cfg)
+        write_json(
+            run_dir / f"layer_{layer_index:03d}_masked_modules.json",
+            {"modules": [asdict(wrapper.summary()) for wrapper in current]},
+        )
+        print(
+            f"[maskshift] layer={layer_index} modules={len(current)} "
+            f"candidate_logits={sum(w.mask_logits.numel() for w in current):,}",
+            flush=True,
+        )
+
+        layer_best = train_one_layer(
+            model,
+            tokenizer=tokenizer,
+            train_batches=train_batches,
+            val_batches=val_batches,
+            completed=completed,
+            current=current,
+            cfg=cfg,
+            device=device,
+            seed=seed + 100003 * (layer_position + 1),
+            layer_index=layer_index,
+            metrics_path=metrics_path,
+        )
+        restore_candidate_logits(current, layer_best["logits"])
+        fixed = freeze_current_layer(model, current)
+        completed.extend(fixed)
+        completed_by_name.update({wrapper.name: wrapper for wrapper in fixed})
+        layer_best_public = dict(layer_best)
+        layer_best_public.pop("logits", None)
+        best_per_layer[str(layer_index)] = layer_best_public
+        write_json(run_dir / "best_per_layer.json", best_per_layer)
+
+        del current
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    final = evaluate_with_modes(
+        model,
+        wrappers_dense=completed,
+        wrappers_hard=completed,
+        wrappers_soft=[],
+        val_batches=val_batches,
+        tokenizer=tokenizer,
+        cfg=cfg,
+        device=device,
+        max_sequences=int(cfg.get("eval", {}).get("final_max_sequences", len(val_batches))),
+    )
+    write_json(run_dir / "final_metrics.json", final)
+    write_json(run_dir / "best_metrics.json", {"best_per_layer": best_per_layer, "final": final})
+    save_fixed_masks(run_dir, completed_by_name)
+    write_summary(run_dir / "summary.md", cfg=cfg, final=final, best_per_layer=best_per_layer)
+    print(
+        f"[maskshift] done final_kl={final['val_hard_kl']:.6f} final_ppl={final['val_hard_ppl']:.4f}",
+        flush=True,
+    )
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run blockwise MaskShift 4:8 training.")
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--runs-root", type=Path, default=None)
+    parser.add_argument("--run-name", default=None)
+    parser.add_argument("--force", action="store_true")
+    return parser.parse_args()
+
+
+def select_targets(model: torch.nn.Module, target_cfg: dict[str, Any]) -> list[str]:
+    return select_linear_module_names(
+        model,
+        include_patterns=target_cfg.get("include_patterns") or ["*.mlp.*_proj"],
+        exclude_patterns=target_cfg.get("exclude_patterns") or ["lm_head", "*.embed_tokens"],
+        require_in_features_multiple_of=int(target_cfg.get("require_in_features_multiple_of", 8)),
+        max_modules=target_cfg.get("max_modules"),
+    )
+
+
+def group_by_layer(target_names: list[str]) -> dict[int, list[str]]:
+    layers: dict[int, list[str]] = {}
+    for name in target_names:
+        match = LAYER_RE.search(name)
+        if match is None:
+            raise ValueError(f"Cannot infer transformer layer index from module name: {name}")
+        layers.setdefault(int(match.group(1)), []).append(name)
+    return dict(sorted(layers.items()))
+
+
+def select_layer_order(layers: dict[int, list[str]], block_cfg: dict[str, Any]) -> list[int]:
+    if block_cfg.get("layer_indices") is not None:
+        selected = [int(index) for index in block_cfg["layer_indices"]]
+    else:
+        selected = list(layers)
+    if block_cfg.get("start_layer") is not None:
+        start = int(block_cfg["start_layer"])
+        selected = [index for index in selected if index >= start]
+    if block_cfg.get("end_layer") is not None:
+        end = int(block_cfg["end_layer"])
+        selected = [index for index in selected if index <= end]
+    if block_cfg.get("max_layers") is not None:
+        selected = selected[: int(block_cfg["max_layers"])]
+    missing = [index for index in selected if index not in layers]
+    if missing:
+        raise ValueError(f"Requested layer indices not present in target modules: {missing}")
+    return selected
+
+
+def wrap_candidate_layer(
+    model: torch.nn.Module,
+    target_names: list[str],
+    rms: dict[str, torch.Tensor],
+    cfg: dict[str, Any],
+) -> list[CandidateSwapMaskedLinear]:
+    mask_cfg = cfg.get("mask", {})
+    candidate_cfg = cfg.get("candidate", {})
+    group_size = int(mask_cfg.get("group_size", 8))
+    keep = int(mask_cfg.get("keep", 4))
+    logit_dtype = resolve_torch_dtype(mask_cfg.get("logit_dtype", "float32"))
+    wrappers: list[CandidateSwapMaskedLinear] = []
+    for name in target_names:
+        linear = get_module(model, name)
+        if isinstance(linear, FixedMaskedLinear):
+            raise RuntimeError(f"{name} is already fixed; duplicate layer selection?")
+        if isinstance(linear, CandidateSwapMaskedLinear):
+            raise RuntimeError(f"{name} is already wrapped as candidate.")
+        if not isinstance(linear, torch.nn.Linear):
+            raise TypeError(f"{name} is not a torch.nn.Linear.")
+        weight = linear.weight.detach()
+        rms_device = rms[name].to(device=weight.device, dtype=torch.float32)
+        score = weight.abs().float() * rms_device.reshape(1, -1)
+        mask = make_grouped_topk_mask(score, group_size=group_size, keep=keep)
+        score_grouped = score.reshape(linear.out_features, linear.in_features // group_size, group_size)
+        wrapper = CandidateSwapMaskedLinear(
+            name=name,
+            linear=linear,
+            init_mask_grouped=mask,
+            score_grouped=score_grouped,
+            candidates_per_group=int(candidate_cfg.get("candidates_per_group", 8)),
+            no_op_margin=float(candidate_cfg.get("no_op_margin", 1.0)),
+            pair_gain_beta=float(candidate_cfg.get("pair_gain_beta", 0.0)),
+            group_size=group_size,
+            keep=keep,
+            logit_dtype=logit_dtype,
+            tau=float(cfg.get("training", {}).get("tau_start", 2.0)),
+        )
+        replace_module(model, name, wrapper)
+        wrappers.append(wrapper)
+    return wrappers
+
+
+def train_one_layer(
+    model: torch.nn.Module,
+    *,
+    tokenizer: Any,
+    train_batches: list[dict[str, Any]],
+    val_batches: list[dict[str, Any]],
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    cfg: dict[str, Any],
+    device: torch.device,
+    seed: int,
+    layer_index: int,
+    metrics_path: Path,
+) -> dict[str, Any]:
+    training_cfg = cfg.get("training", {})
+    eval_cfg = cfg.get("eval", {})
+    optimizer = torch.optim.AdamW(
+        mask_parameters(current),
+        lr=float(training_cfg.get("lr", 1e-3)),
+        betas=tuple(training_cfg.get("betas", [0.9, 0.999])),
+        eps=float(training_cfg.get("eps", 1e-8)),
+        weight_decay=float(training_cfg.get("weight_decay", 0.0)),
+    )
+    iterator = BatchIterator(train_batches, seed=seed + 404)
+    train_steps = int(training_cfg.get("train_steps_per_layer", training_cfg.get("train_steps", 80)))
+    grad_accum_steps = int(training_cfg.get("grad_accum_steps", 4))
+    micro_batch_size = int(training_cfg.get("micro_batch_size", 1))
+    eval_every = int(training_cfg.get("eval_every", 20))
+    clamp_abs = float(training_cfg.get("logit_clamp_abs", 10.0))
+    grad_clip_norm = float(training_cfg.get("grad_clip_norm", 1.0))
+    amp_dtype = resolve_amp_dtype(training_cfg.get("amp_dtype"))
+
+    initial = evaluate_with_modes(
+        model,
+        wrappers_dense=[*completed, *current],
+        wrappers_hard=completed,
+        wrappers_soft=current,
+        val_batches=val_batches,
+        tokenizer=tokenizer,
+        cfg=cfg,
+        device=device,
+        max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
+        current_mode="hard",
+    )
+    initial.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_start", 2.0))))
+    best = {"step": 0, "layer": layer_index, "logits": clone_logits(current), **initial}
+    append_jsonl(metrics_path, {"phase": "eval", "layer": layer_index, "step": 0, **strip_tensors(best)})
+
+    for step in range(1, train_steps + 1):
+        tau = schedule_value(
+            start=float(training_cfg.get("tau_start", 2.0)),
+            end=float(training_cfg.get("tau_end", 0.2)),
+            step=step - 1,
+            total=max(train_steps - 1, 1),
+            mode=str(training_cfg.get("tau_schedule", "linear")),
+        )
+        gumbel = schedule_value(
+            start=float(training_cfg.get("gumbel_noise_start", 0.05)),
+            end=float(training_cfg.get("gumbel_noise_end", 0.0)),
+            step=step - 1,
+            total=max(train_steps - 1, 1),
+            mode=str(training_cfg.get("gumbel_schedule", "linear")),
+        )
+        set_tau(current, tau)
+        set_gumbel_scale(current, gumbel)
+
+        optimizer.zero_grad(set_to_none=True)
+        train_kl_sum = 0.0
+        train_tokens = 0.0
+        for _ in range(grad_accum_steps):
+            items = iterator.next(micro_batch_size)
+            batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+            loss, parts = blockwise_teacher_student_loss(
+                model,
+                completed=completed,
+                current=current,
+                batch=batch,
+                cfg=cfg,
+                tau=tau,
+                amp_dtype=amp_dtype,
+            )
+            (loss / float(grad_accum_steps)).backward()
+            train_kl_sum += float(parts["kl_sum"])
+            train_tokens += float(parts["token_count"])
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(mask_parameters(current), max_norm=grad_clip_norm)
+        optimizer.step()
+        cleanup_all_logits(current, clamp_abs=clamp_abs)
+
+        train_payload = {
+            "phase": "train",
+            "layer": layer_index,
+            "step": step,
+            "tau": tau,
+            "gumbel_scale": gumbel,
+            "train_kl": train_kl_sum / max(train_tokens, 1.0),
+            "grad_norm_logits": float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm),
+            "token_count": train_tokens,
+        }
+        train_payload.update(candidate_diagnostics(current, tau=tau))
+        append_jsonl(metrics_path, train_payload)
+
+        if step % eval_every == 0 or step == train_steps:
+            metrics = evaluate_with_modes(
+                model,
+                wrappers_dense=[*completed, *current],
+                wrappers_hard=completed,
+                wrappers_soft=current,
+                val_batches=val_batches,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                device=device,
+                max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
+                current_mode="hard",
+            )
+            metrics.update(candidate_diagnostics(current, tau=tau))
+            payload = {"phase": "eval", "layer": layer_index, "step": step, "tau": tau, **metrics}
+            append_jsonl(metrics_path, payload)
+            print(
+                "[maskshift] "
+                f"layer={layer_index} step={step} val_kl={metrics['val_hard_kl']:.6f} "
+                f"val_ppl={metrics['val_hard_ppl']:.4f} "
+                f"change={metrics.get('mask_change_rate_vs_init', 0.0):.4f}",
+                flush=True,
+            )
+            if metrics["val_hard_kl"] < best["val_hard_kl"]:
+                best = {"step": step, "layer": layer_index, "logits": clone_logits(current), **metrics}
+
+    return best
+
+
+def blockwise_teacher_student_loss(
+    model: torch.nn.Module,
+    *,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batch: dict[str, torch.Tensor],
+    cfg: dict[str, Any],
+    tau: float,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    temperature = float(cfg.get("training", {}).get("teacher_temperature", 2.0))
+    set_mask_mode(completed, "dense")
+    set_mask_mode(current, "dense")
+    with torch.no_grad(), amp_context(batch=batch, amp_dtype=amp_dtype):
+        teacher_logits = model_forward(model, batch).logits
+
+    set_mask_mode(completed, "hard")
+    set_tau(current, tau)
+    set_mask_mode(current, "soft_st")
+    with amp_context(batch=batch, amp_dtype=amp_dtype):
+        student_logits = model_forward(model, batch).logits
+
+    loss, token_count, kl_sum = teacher_kl_loss(
+        teacher_logits=teacher_logits,
+        student_logits=student_logits,
+        attention_mask=batch.get("attention_mask"),
+        temperature=temperature,
+    )
+    return loss, {"kl_sum": float(kl_sum), "token_count": float(token_count)}
+
+
+@torch.no_grad()
+def evaluate_with_modes(
+    model: torch.nn.Module,
+    *,
+    wrappers_dense: list[Any],
+    wrappers_hard: list[Any],
+    wrappers_soft: list[Any],
+    val_batches: list[dict[str, Any]],
+    tokenizer: Any,
+    cfg: dict[str, Any],
+    device: torch.device,
+    max_sequences: int,
+    current_mode: str = "hard",
+) -> dict[str, float]:
+    eval_cfg = cfg.get("eval", {})
+    micro_batch_size = int(eval_cfg.get("micro_batch_size", 1))
+    temperature = float(cfg.get("training", {}).get("teacher_temperature", 2.0))
+    total_kl = 0.0
+    total_ce = 0.0
+    total_tokens = 0.0
+    total_top1 = 0.0
+
+    limit = min(max_sequences, len(val_batches))
+    for start in range(0, limit, micro_batch_size):
+        items = val_batches[start : start + micro_batch_size]
+        batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+        set_mask_mode(wrappers_dense, "dense")
+        teacher_logits = model_forward(model, batch).logits
+
+        set_mask_mode(wrappers_hard, "hard")
+        set_gumbel_scale(wrappers_soft, 0.0)
+        set_mask_mode(wrappers_soft, current_mode)
+        student_logits = model_forward(model, batch).logits
+
+        _loss, token_count, kl_sum = teacher_kl_loss(
+            teacher_logits=teacher_logits,
+            student_logits=student_logits,
+            attention_mask=batch.get("attention_mask"),
+            temperature=temperature,
+        )
+        ce_sum = student_ce_sum(
+            student_logits=student_logits,
+            labels=batch["labels"],
+            attention_mask=batch.get("attention_mask"),
+        )
+        top1_sum = top1_agreement_sum(
+            teacher_logits=teacher_logits,
+            student_logits=student_logits,
+            attention_mask=batch.get("attention_mask"),
+        )
+        total_kl += float(kl_sum)
+        total_ce += float(ce_sum)
+        total_tokens += float(token_count)
+        total_top1 += float(top1_sum)
+
+    avg_kl = total_kl / max(total_tokens, 1.0)
+    avg_ce = total_ce / max(total_tokens, 1.0)
+    return {
+        "val_hard_kl": avg_kl,
+        "val_hard_ce": avg_ce,
+        "val_hard_ppl": safe_exp(avg_ce),
+        "val_hard_top1_agreement": total_top1 / max(total_tokens, 1.0),
+        "val_hard_token_count": total_tokens,
+        "val_hard_sequence_count": float(limit),
+    }
+
+
+def student_ce_sum(
+    *,
+    student_logits: torch.Tensor,
+    labels: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+) -> float:
+    logits = student_logits[:, :-1, :].float()
+    shifted_labels = labels[:, 1:].to(torch.long)
+    valid = shifted_valid_mask(attention_mask, student_logits.device)
+    loss = torch.nn.functional.cross_entropy(
+        logits.reshape(-1, logits.shape[-1]),
+        shifted_labels.reshape(-1),
+        reduction="none",
+    ).reshape_as(shifted_labels)
+    valid_f = valid.to(dtype=loss.dtype)
+    return float((loss * valid_f).sum().detach().item())
+
+
+def candidate_diagnostics(wrappers: list[CandidateSwapMaskedLinear], *, tau: float) -> dict[str, float]:
+    weighted: dict[str, float] = {}
+    total = 0
+    for wrapper in wrappers:
+        diag = wrapper.diagnostics(tau=tau)
+        weight = wrapper.mask_logits.numel()
+        total += weight
+        for key, value in diag.items():
+            weighted[key] = weighted.get(key, 0.0) + float(value) * weight
+    return {key: value / max(total, 1) for key, value in weighted.items()}
+
+
+def clone_logits(wrappers: list[CandidateSwapMaskedLinear]) -> dict[str, torch.Tensor]:
+    return {wrapper.name: wrapper.mask_logits.detach().clone() for wrapper in wrappers}
+
+
+@torch.no_grad()
+def restore_candidate_logits(
+    wrappers: list[CandidateSwapMaskedLinear],
+    logits_by_name: dict[str, torch.Tensor],
+) -> None:
+    for wrapper in wrappers:
+        wrapper.mask_logits.data.copy_(logits_by_name[wrapper.name].to(wrapper.mask_logits.device))
+
+
+def freeze_current_layer(
+    model: torch.nn.Module,
+    current: list[CandidateSwapMaskedLinear],
+) -> list[FixedMaskedLinear]:
+    fixed: list[FixedMaskedLinear] = []
+    for wrapper in current:
+        mask = wrapper.hard_mask_grouped().detach()
+        fixed_wrapper = FixedMaskedLinear(name=wrapper.name, linear=wrapper.linear, mask_grouped=mask)
+        replace_module(model, wrapper.name, fixed_wrapper)
+        fixed.append(fixed_wrapper)
+    return fixed
+
+
+def strip_tensors(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if not isinstance(value, dict)}
+
+
+def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def save_fixed_masks(run_dir: Path, wrappers_by_name: dict[str, FixedMaskedLinear]) -> None:
+    mask_indices = {
+        name: wrapper.export_mask_indices().cpu()
+        for name, wrapper in sorted(wrappers_by_name.items())
+    }
+    save_file(mask_indices, str(run_dir / "best_mask_indices.safetensors"))
+
+
+def write_summary(
+    path: Path,
+    *,
+    cfg: dict[str, Any],
+    final: dict[str, float],
+    best_per_layer: dict[str, Any],
+) -> None:
+    target = ", ".join(cfg.get("target", {}).get("include_patterns") or [])
+    lines = [
+        "# MaskShift blockwise 4:8 result",
+        "",
+        f"- Target patterns: `{target}`",
+        f"- Layers trained: `{len(best_per_layer)}`",
+        "",
+        "| row | KL | PPL | top1 |",
+        "| --- | ---: | ---: | ---: |",
+        (
+            f"| final | {final['val_hard_kl']:.6f} | {final['val_hard_ppl']:.4f} | "
+            f"{final['val_hard_top1_agreement']:.4f} |"
+        ),
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

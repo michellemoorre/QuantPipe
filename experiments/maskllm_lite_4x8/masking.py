@@ -10,6 +10,7 @@ from torch import nn
 
 
 MASK_MODES = {"dense", "hard", "soft", "soft_st"}
+NO_SWAP = 255
 
 
 @dataclass(frozen=True)
@@ -192,6 +193,248 @@ class MaskedLinear(nn.Module):
         return logits
 
 
+class CandidateSwapMaskedLinear(nn.Module):
+    """A frozen Linear with categorical logits over local one-swap 4:8 masks.
+
+    Candidate 0 is the initialization mask. Other candidates drop one currently
+    active coordinate and add one currently inactive coordinate inside the same
+    8-wide group.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        linear: nn.Linear,
+        init_mask_grouped: torch.Tensor,
+        score_grouped: torch.Tensor,
+        candidates_per_group: int,
+        no_op_margin: float = 1.0,
+        pair_gain_beta: float = 0.0,
+        group_size: int = 8,
+        keep: int = 4,
+        logit_dtype: torch.dtype = torch.float32,
+        tau: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if group_size != 8 or keep != 4:
+            raise ValueError("CandidateSwapMaskedLinear currently supports only 4:8 masks.")
+        if candidates_per_group < 2 or candidates_per_group > 17:
+            raise ValueError("candidates_per_group must be in [2, 17] for one-swap 4:8.")
+        if linear.in_features % group_size != 0:
+            raise ValueError(
+                f"{name}: in_features={linear.in_features} is not divisible by {group_size}"
+            )
+        expected = (linear.out_features, linear.in_features // group_size, group_size)
+        if tuple(init_mask_grouped.shape) != expected:
+            raise ValueError(f"{name}: init mask shape {tuple(init_mask_grouped.shape)} != {expected}")
+        if tuple(score_grouped.shape) != expected:
+            raise ValueError(f"{name}: score shape {tuple(score_grouped.shape)} != {expected}")
+
+        self.name = name
+        self.linear = linear
+        self.group_size = int(group_size)
+        self.keep = int(keep)
+        self.candidates_per_group = int(candidates_per_group)
+        self.tau = float(tau)
+        self.gumbel_scale = 0.0
+        self.mask_mode = "dense"
+
+        for param in self.linear.parameters():
+            param.requires_grad_(False)
+
+        init_mask = init_mask_grouped.to(device=linear.weight.device, dtype=torch.bool)
+        drop_pos, add_pos, pair_gain = build_top_one_swap_candidates(
+            init_mask,
+            score_grouped.to(device=linear.weight.device, dtype=torch.float32),
+            candidates_per_group=self.candidates_per_group,
+        )
+        logits = init_candidate_logits(
+            pair_gain,
+            no_op_margin=float(no_op_margin),
+            beta=float(pair_gain_beta),
+        ).to(device=linear.weight.device, dtype=logit_dtype)
+
+        self.mask_logits = nn.Parameter(logits)
+        self.register_buffer("init_mask_grouped", init_mask, persistent=True)
+        self.register_buffer("init_logits", logits.detach().clone(), persistent=True)
+        self.register_buffer("drop_pos", drop_pos.to(device=linear.weight.device), persistent=True)
+        self.register_buffer("add_pos", add_pos.to(device=linear.weight.device), persistent=True)
+
+    @property
+    def in_features(self) -> int:
+        return int(self.linear.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.linear.out_features)
+
+    @property
+    def groups(self) -> int:
+        return int(self.in_features // self.group_size)
+
+    def summary(self) -> MaskedModuleSummary:
+        return MaskedModuleSummary(
+            name=self.name,
+            in_features=self.in_features,
+            out_features=self.out_features,
+            groups=self.groups,
+            trainable_logits=int(self.mask_logits.numel()),
+        )
+
+    def set_mask_mode(self, mode: str) -> None:
+        if mode not in MASK_MODES:
+            raise ValueError(f"Unsupported mask mode: {mode!r}")
+        self.mask_mode = mode
+
+    def set_tau(self, tau: float) -> None:
+        self.tau = float(tau)
+
+    def set_gumbel_scale(self, scale: float) -> None:
+        self.gumbel_scale = float(scale)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.mask_mode == "dense":
+            return self.linear(input)
+        mask = self.current_mask()
+        weight = self.linear.weight * mask
+        return F.linear(input, weight, self.linear.bias)
+
+    def current_mask(self) -> torch.Tensor:
+        logits = self._training_logits()
+        if self.mask_mode == "hard":
+            grouped = self._hard_grouped_mask(logits)
+        elif self.mask_mode == "soft":
+            grouped = self._soft_grouped_mask(logits)
+        elif self.mask_mode == "soft_st":
+            hard = self._hard_grouped_mask(logits)
+            soft = self._soft_grouped_mask(logits)
+            grouped = hard.detach() + soft - soft.detach()
+        else:
+            raise RuntimeError(f"current_mask called in dense/unknown mode: {self.mask_mode}")
+        return grouped.reshape(self.out_features, self.in_features).to(dtype=self.linear.weight.dtype)
+
+    def hard_mask_grouped(self) -> torch.Tensor:
+        return self._hard_grouped_mask(self.mask_logits.detach()).to(torch.bool)
+
+    def hard_mask_flat(self) -> torch.Tensor:
+        return self.hard_mask_grouped().reshape(self.out_features, self.in_features)
+
+    def export_mask_indices(self) -> torch.Tensor:
+        mask = self.hard_mask_grouped()
+        return torch.topk(mask.to(torch.int8), k=self.keep, dim=-1).indices.to(torch.int64)
+
+    @torch.no_grad()
+    def reset_to_initial_logits(self) -> None:
+        self.mask_logits.data.copy_(self.init_logits.to(dtype=self.mask_logits.dtype))
+
+    @torch.no_grad()
+    def cleanup_logits(self, *, clamp_abs: float = 10.0) -> None:
+        self.mask_logits.sub_(self.mask_logits.mean(dim=-1, keepdim=True))
+        if clamp_abs > 0:
+            self.mask_logits.clamp_(min=-float(clamp_abs), max=float(clamp_abs))
+
+    @torch.no_grad()
+    def diagnostics(self, *, tau: float) -> dict[str, float]:
+        logits = self.mask_logits.detach().float()
+        probs = F.softmax(logits / max(float(tau), 1e-6), dim=-1)
+        sorted_logits = torch.sort(logits, dim=-1, descending=True).values
+        margin = sorted_logits[..., 0] - sorted_logits[..., 1]
+        hard = self.hard_mask_grouped()
+        init = self.init_mask_grouped.to(hard.device)
+        changed = (hard != init).float().mean()
+        entropy = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1)
+        return {
+            "mask_change_rate_vs_init": float(changed.item()),
+            "mean_candidate_margin": float(margin.mean().item()),
+            "median_candidate_margin": float(margin.median().item()),
+            "mean_candidate_entropy": float(entropy.mean().item()),
+            "mean_noop_prob": float(probs[..., 0].mean().item()),
+            "mean_top_candidate_prob": float(probs.max(dim=-1).values.mean().item()),
+            "logit_abs_mean": float(logits.abs().mean().item()),
+            "logit_abs_max": float(logits.abs().max().item()),
+        }
+
+    def _soft_grouped_mask(self, logits: torch.Tensor) -> torch.Tensor:
+        probs = F.softmax(logits.float() / max(float(self.tau), 1e-6), dim=-1)
+        valid = self.drop_pos != NO_SWAP
+        safe_drop = self.drop_pos.clamp(max=self.group_size - 1).to(torch.long)
+        safe_add = self.add_pos.clamp(max=self.group_size - 1).to(torch.long)
+        move_probs = probs * valid.to(dtype=probs.dtype)
+        delta = torch.zeros(
+            (*probs.shape[:-1], self.group_size),
+            device=probs.device,
+            dtype=probs.dtype,
+        )
+        delta.scatter_add_(dim=-1, index=safe_drop, src=-move_probs)
+        delta.scatter_add_(dim=-1, index=safe_add, src=move_probs)
+        mask = self.init_mask_grouped.to(dtype=probs.dtype) + delta
+        return mask.to(dtype=logits.dtype)
+
+    def _hard_grouped_mask(self, logits: torch.Tensor) -> torch.Tensor:
+        selected = logits.float().argmax(dim=-1, keepdim=True)
+        drop = self.drop_pos.gather(dim=-1, index=selected).squeeze(-1)
+        add = self.add_pos.gather(dim=-1, index=selected).squeeze(-1)
+        mask = self.init_mask_grouped.to(dtype=torch.float32).clone()
+        valid = drop != NO_SWAP
+        safe_drop = drop.clamp(max=self.group_size - 1).to(torch.long).unsqueeze(-1)
+        safe_add = add.clamp(max=self.group_size - 1).to(torch.long).unsqueeze(-1)
+        drop_src = mask.gather(dim=-1, index=safe_drop)
+        add_src = mask.gather(dim=-1, index=safe_add)
+        valid_f = valid.to(dtype=mask.dtype).unsqueeze(-1)
+        mask.scatter_(dim=-1, index=safe_drop, src=drop_src * (1.0 - valid_f))
+        mask.scatter_(dim=-1, index=safe_add, src=add_src * (1.0 - valid_f) + valid_f)
+        return mask.to(dtype=logits.dtype)
+
+    def _training_logits(self) -> torch.Tensor:
+        logits = self.mask_logits
+        if self.mask_mode == "soft_st" and self.gumbel_scale > 0:
+            gumbel = sample_gumbel_like(logits).to(dtype=logits.dtype)
+            return logits + float(self.gumbel_scale) * gumbel
+        return logits
+
+
+class FixedMaskedLinear(nn.Module):
+    """A frozen Linear with a fixed hard mask that can be toggled dense/hard."""
+
+    def __init__(self, *, name: str, linear: nn.Linear, mask_grouped: torch.Tensor) -> None:
+        super().__init__()
+        self.name = name
+        self.linear = linear
+        self.mask_mode = "hard"
+        for param in self.linear.parameters():
+            param.requires_grad_(False)
+        self.register_buffer(
+            "mask_flat",
+            mask_grouped.reshape(linear.out_features, linear.in_features).to(
+                device=linear.weight.device,
+                dtype=torch.bool,
+            ),
+            persistent=True,
+        )
+
+    def set_mask_mode(self, mode: str) -> None:
+        if mode not in {"dense", "hard"}:
+            raise ValueError(f"FixedMaskedLinear supports only dense/hard, got {mode!r}")
+        self.mask_mode = mode
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.mask_mode == "dense":
+            return self.linear(input)
+        weight = self.linear.weight * self.mask_flat.to(dtype=self.linear.weight.dtype)
+        return F.linear(input, weight, self.linear.bias)
+
+    def hard_mask_flat(self) -> torch.Tensor:
+        return self.mask_flat
+
+    def hard_mask_grouped(self) -> torch.Tensor:
+        return self.mask_flat.reshape(self.linear.out_features, self.linear.in_features // 8, 8)
+
+    def export_mask_indices(self) -> torch.Tensor:
+        mask = self.hard_mask_grouped()
+        return torch.topk(mask.to(torch.int8), k=4, dim=-1).indices.to(torch.int64)
+
+
 def hard_topk_mask(logits: torch.Tensor, *, keep: int) -> torch.Tensor:
     work = logits.float()
     indices = torch.topk(work, k=keep, dim=-1).indices
@@ -251,6 +494,59 @@ def init_logits_from_mask_and_score(
         mean = score.mean(dim=-1, keepdim=True)
         std = score.std(dim=-1, keepdim=True).clamp_min(1e-6)
         logits = logits + float(beta) * ((score - mean) / std)
+    return logits - logits.mean(dim=-1, keepdim=True)
+
+
+def build_top_one_swap_candidates(
+    init_mask_grouped: torch.Tensor,
+    score_grouped: torch.Tensor,
+    *,
+    candidates_per_group: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if init_mask_grouped.shape != score_grouped.shape:
+        raise ValueError("init_mask_grouped and score_grouped must have the same shape.")
+    if init_mask_grouped.shape[-1] != 8:
+        raise ValueError("Only 8-wide groups are supported.")
+
+    keep_counts = init_mask_grouped.to(torch.int64).sum(dim=-1)
+    if not torch.all(keep_counts == 4):
+        raise ValueError("All candidate groups must start from legal 4:8 masks.")
+
+    mask = init_mask_grouped.to(torch.bool)
+    score = score_grouped.float()
+    drop_score = score.masked_fill(~mask, float("inf"))
+    add_score = score.masked_fill(mask, -float("inf"))
+    gain = add_score.unsqueeze(-2) - drop_score.unsqueeze(-1)
+    valid = mask.unsqueeze(-1) & (~mask).unsqueeze(-2)
+    gain = gain.masked_fill(~valid, -float("inf"))
+    flat_gain = gain.reshape(*gain.shape[:-2], 64)
+    move_count = int(candidates_per_group) - 1
+    top_gain, top_index = torch.topk(flat_gain, k=move_count, dim=-1)
+    drop = (top_index // 8).to(torch.uint8)
+    add = (top_index % 8).to(torch.uint8)
+
+    no_swap = torch.full((*drop.shape[:-1], 1), NO_SWAP, device=drop.device, dtype=torch.uint8)
+    drop_pos = torch.cat([no_swap, drop], dim=-1)
+    add_pos = torch.cat([no_swap, add], dim=-1)
+    zero_gain = torch.zeros((*top_gain.shape[:-1], 1), device=top_gain.device, dtype=top_gain.dtype)
+    pair_gain = torch.cat([zero_gain, top_gain], dim=-1)
+    pair_gain = torch.nan_to_num(pair_gain, nan=0.0, neginf=0.0, posinf=0.0)
+    return drop_pos, add_pos, pair_gain
+
+
+def init_candidate_logits(
+    pair_gain: torch.Tensor,
+    *,
+    no_op_margin: float,
+    beta: float,
+) -> torch.Tensor:
+    logits = torch.zeros_like(pair_gain, dtype=torch.float32)
+    logits[..., 0] = float(no_op_margin)
+    if beta:
+        move_gain = pair_gain[..., 1:].float()
+        mean = move_gain.mean(dim=-1, keepdim=True)
+        std = move_gain.std(dim=-1, keepdim=True).clamp_min(1e-6)
+        logits[..., 1:] += float(beta) * ((move_gain - mean) / std)
     return logits - logits.mean(dim=-1, keepdim=True)
 
 
