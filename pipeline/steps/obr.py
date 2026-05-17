@@ -179,6 +179,17 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
     )
     ffn_gauge_cfg = _resolve_ffn_gauge_config(config, mode=mode)
     gsq_cfg = _resolve_gsq_config(config, mode=mode)
+    mask_learning_cfg = _resolve_mask_learning_config(config)
+    mask_learning_state = None
+    if mask_learning_cfg is not None:
+        mask_learning_state = _prepare_mask_learning_state(
+            model=model,
+            tokenizer=tokenizer,
+            processor=context.state.get("processor"),
+            config=mask_learning_cfg,
+            seed=context.seed,
+            artifacts=artifacts,
+        )
 
     previous_use_cache = _set_model_use_cache(model, False)
     try:
@@ -253,6 +264,25 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             )
             ffn_gauge_results.append(gauge_meta)
 
+        learned_masks = None
+        mask_learning_meta = None
+        if mask_learning_state is not None:
+            mask_relative_names = [
+                relative_name
+                for _group_index, relative_names in selected_groups
+                for relative_name in relative_names
+            ]
+            learned_masks, mask_learning_meta = _learn_obr_layer_masks(
+                model=model,
+                tokenizer=tokenizer,
+                layer_index=layer_index,
+                layer_prefix=layer_prefix,
+                relative_names=mask_relative_names,
+                config=mask_learning_cfg,
+                state=mask_learning_state,
+                device=str(device),
+            )
+
         reference_layer = copy.deepcopy(layer).to(device) if use_qep else None
         if reference_layer is not None:
             reference_layer.eval()
@@ -265,6 +295,8 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         }
         if gauge_meta is not None:
             layer_result["ffn_gauge_pd"] = gauge_meta
+        if mask_learning_meta is not None:
+            layer_result["mask_learning"] = mask_learning_meta
         try:
             for group_index, relative_names in selected_groups:
                 group_result = _run_standalone_group(
@@ -289,6 +321,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     cleanup_memory=cleanup_memory,
                     profile_stdout=bool(execution["profile_stdout"]),
                     gsq_config=gsq_cfg,
+                    external_masks=learned_masks,
                 )
                 layer_result["groups"].append(group_result["meta"])
                 total_collect_s += float(group_result["collect_s"])
@@ -369,6 +402,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             "steps": int(gsq_cfg.get("steps", 0)),
             "scale_steps": int(gsq_cfg.get("scale_steps", 0)),
         }
+    if mask_learning_state is not None:
+        quantization_meta["mask_learning"] = {
+            "enabled": True,
+            "method": "maskshift_blockwise_4x8",
+            "d_transform": False,
+            "data": mask_learning_state["data_snapshot"],
+        }
     context.replace_runtime_namespace("quantization", quantization_meta)
     context.replace_runtime_namespace(
         "sparsity",
@@ -417,6 +457,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         meta["gsq_polish"] = {
             "enabled": True,
             "config": dict(gsq_cfg),
+        }
+    if mask_learning_state is not None:
+        meta["mask_learning"] = {
+            "enabled": True,
+            "config": _public_mask_learning_config(mask_learning_cfg),
+            "data_snapshot": mask_learning_state["data_snapshot"],
+            "metrics_path": str(mask_learning_state["metrics_path"]),
         }
     context.write_json(artifacts.step_dir / "meta.json", meta)
 
@@ -760,6 +807,241 @@ def _resolve_gsq_config(config: dict[str, Any], *, mode: str) -> dict[str, Any] 
     resolved.setdefault("max_grad_norm", 1.0)
     resolved.setdefault("seed", 1234)
     return resolved
+
+
+def _resolve_mask_learning_config(config: dict[str, Any]) -> dict[str, Any] | None:
+    raw = config.get("mask_learning", config.get("maskshift"))
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("step: obr mask_learning must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+    if "data" not in raw:
+        raise ValueError("step: obr mask_learning requires its own data: {...} section.")
+    if bool(raw.get("require_distinct_data", True)) and raw.get("data") == config.get("data"):
+        raise ValueError(
+            "step: obr mask_learning.data must differ from obr.data unless "
+            "mask_learning.require_distinct_data=false."
+        )
+
+    resolved = copy.deepcopy(raw)
+    resolved.pop("enabled", None)
+    resolved.pop("require_distinct_data", None)
+    # Keep this first integrated path focused on mask search only.
+    resolved["d_transform"] = {"enabled": False}
+
+    resolved.setdefault("mask", {})
+    resolved["mask"].setdefault("group_size", 8)
+    resolved["mask"].setdefault("keep", 4)
+    resolved["mask"].setdefault("logit_dtype", "float32")
+
+    resolved.setdefault("candidate", {})
+    resolved["candidate"].setdefault("candidates_per_group", 8)
+    resolved["candidate"].setdefault("no_op_margin", 0.35)
+    resolved["candidate"].setdefault("pair_gain_beta", 0.0)
+
+    resolved.setdefault("wanda", {})
+    resolved["wanda"].setdefault("max_sequences", 256)
+    resolved["wanda"].setdefault("micro_batch_size", 4)
+
+    resolved.setdefault("training", {})
+    training = resolved["training"]
+    training.setdefault("objective", "final_logits_kl")
+    training.setdefault("use_best_checkpoint", True)
+    training.setdefault("train_steps_per_layer", 180)
+    training.setdefault("micro_batch_size", 4)
+    training.setdefault("grad_accum_steps", 1)
+    training.setdefault("lr", 0.0025)
+    training.setdefault("betas", [0.9, 0.999])
+    training.setdefault("eps", 1.0e-8)
+    training.setdefault("weight_decay", 0.0)
+    training.setdefault("grad_clip_norm", 1.0)
+    training.setdefault("tau_start", 1.0)
+    training.setdefault("tau_end", 0.1)
+    training.setdefault("tau_schedule", "linear")
+    training.setdefault("gumbel_noise_start", 0.08)
+    training.setdefault("gumbel_noise_end", 0.0)
+    training.setdefault("gumbel_schedule", "linear")
+    training.setdefault("teacher_temperature", 2.0)
+    training.setdefault("logit_clamp_abs", 10.0)
+    training.setdefault("eval_every", 10)
+    training.setdefault("amp_dtype", "bfloat16")
+
+    resolved.setdefault("eval", {})
+    resolved["eval"].setdefault("micro_batch_size", 4)
+    resolved["eval"].setdefault("max_sequences", 64)
+    resolved["eval"].setdefault("final_max_sequences", 256)
+    resolved["eval"].setdefault("include_soft_local_eval", False)
+    return resolved
+
+
+def _prepare_mask_learning_state(
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any,
+    config: dict[str, Any],
+    seed: int,
+    artifacts: StepArtifacts,
+) -> dict[str, Any]:
+    from experiments.maskllm_lite_4x8.data import load_data_mixture
+    from experiments.maskllm_lite_4x8.run_maskllm_lite import write_json
+
+    del model
+    train_batches, val_batches, snapshot = load_data_mixture(
+        config["data"],
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=int(config.get("seed", seed + 1709)),
+    )
+    metrics_path = artifacts.step_dir / "mask_learning_metrics.jsonl"
+    write_json(artifacts.step_dir / "mask_learning_data_snapshot.json", snapshot)
+    return {
+        "train_batches": train_batches,
+        "val_batches": val_batches,
+        "data_snapshot": snapshot,
+        "metrics_path": metrics_path,
+    }
+
+
+def _learn_obr_layer_masks(
+    *,
+    model: Any,
+    tokenizer: Any,
+    layer_index: int,
+    layer_prefix: str,
+    relative_names: list[str],
+    config: dict[str, Any],
+    state: dict[str, Any],
+    device: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    import gc
+    import torch
+
+    from experiments.maskllm_lite_4x8.masking import replace_module
+    from experiments.maskllm_lite_4x8.run_maskshift_blockwise import (
+        restore_candidate_logits,
+        train_one_layer,
+        wrap_candidate_layer,
+    )
+    from experiments.maskllm_lite_4x8.run_maskllm_lite import collect_activation_rms
+
+    started = time.perf_counter()
+    torch_device = torch.device(device)
+    full_names = [f"{layer_prefix}.{name}" for name in relative_names]
+    if not full_names:
+        return {}, {
+            "enabled": True,
+            "layer_index": int(layer_index),
+            "modules": {},
+            "seconds": 0.0,
+        }
+
+    log.info(
+        "mask_learning: layer "
+        f"{layer_index} modules={len(full_names)} train={len(state['train_batches'])} "
+        f"val={len(state['val_batches'])}"
+    )
+    rms_start = time.perf_counter()
+    rms = collect_activation_rms(
+        model,
+        full_names,
+        state["train_batches"],
+        tokenizer=tokenizer,
+        device=torch_device,
+        max_sequences=int(config.get("wanda", {}).get("max_sequences", 256)),
+        micro_batch_size=int(config.get("wanda", {}).get("micro_batch_size", 4)),
+    )
+    rms_s = time.perf_counter() - rms_start
+
+    current = []
+    previous_use_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    if previous_use_cache is not None:
+        model.config.use_cache = False
+    try:
+        current = wrap_candidate_layer(model, full_names, rms, config)
+        best = train_one_layer(
+            model,
+            tokenizer=tokenizer,
+            train_batches=state["train_batches"],
+            val_batches=state["val_batches"],
+            completed=[],
+            current=current,
+            cfg=config,
+            device=torch_device,
+            seed=int(config.get("seed", 0)) + 100003 * (layer_index + 1),
+            layer_index=layer_index,
+            metrics_path=state["metrics_path"],
+        )
+        restore_candidate_logits(current, best["logits"])
+        learned_masks = {
+            relative_name: wrapper.hard_mask_flat().detach().cpu()
+            for relative_name, wrapper in zip(relative_names, current)
+        }
+        modules_meta = {
+            relative_name: _external_mask_meta(mask)
+            for relative_name, mask in learned_masks.items()
+        }
+        best_public = {
+            key: value
+            for key, value in best.items()
+            if key not in {"logits", "d_log"} and not torch.is_tensor(value)
+        }
+    finally:
+        if previous_use_cache is not None:
+            model.config.use_cache = previous_use_cache
+        for wrapper in current:
+            replace_module(model, wrapper.name, wrapper.linear)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    meta = {
+        "enabled": True,
+        "method": "maskshift_blockwise_4x8",
+        "d_transform": False,
+        "layer_index": int(layer_index),
+        "modules": modules_meta,
+        "best": best_public,
+        "rms_s": rms_s,
+        "seconds": time.perf_counter() - started,
+    }
+    return learned_masks, meta
+
+
+def _external_mask_meta(mask: Any) -> dict[str, Any]:
+    import torch
+
+    if not isinstance(mask, torch.Tensor):
+        return {"present": bool(mask is not None)}
+    mask_b = mask.detach().bool()
+    params = int(mask_b.numel())
+    active = int(mask_b.sum().item())
+    meta = {
+        "present": True,
+        "shape": [int(dim) for dim in mask_b.shape],
+        "active": active,
+        "params": params,
+        "density": active / params if params else 0.0,
+    }
+    if mask_b.ndim == 2 and mask_b.shape[1] % 8 == 0:
+        grouped = mask_b.reshape(mask_b.shape[0], mask_b.shape[1] // 8, 8)
+        counts = grouped.sum(dim=-1)
+        meta["nm8_min_active"] = int(counts.min().item())
+        meta["nm8_max_active"] = int(counts.max().item())
+        meta["nm8_valid_4"] = bool(torch.all(counts == 4).item())
+    return meta
+
+
+def _public_mask_learning_config(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    if config is None:
+        return None
+    payload = copy.deepcopy(config)
+    payload["d_transform"] = {"enabled": False}
+    return payload
 
 
 def _apply_ffn_gauge_pd(
@@ -1663,6 +1945,7 @@ def _run_standalone_group(
     cleanup_memory: Any,
     profile_stdout: bool,
     gsq_config: dict[str, Any] | None,
+    external_masks: dict[str, Any] | None,
 ) -> dict[str, Any]:
     import torch
 
@@ -1753,21 +2036,28 @@ def _run_standalone_group(
     kwargs = obr_kwargs(standalone_config)
     for relative_name, wrapper in wrappers.items():
         module_start = time.perf_counter()
-        backend_runner(wrapper, standalone_config.backend, **kwargs)
+        module_kwargs = dict(kwargs)
+        external_mask = None
+        if external_masks is not None:
+            external_mask = external_masks.get(relative_name)
+            if external_mask is not None:
+                module_kwargs["external_mask"] = external_mask
+        backend_runner(wrapper, standalone_config.backend, **module_kwargs)
         sync_device(torch.device(device))
         method_s = time.perf_counter() - module_start
-        module_results.append(
-            {
-                "module": f"{layer_prefix}.{relative_name}",
-                "method_s": method_s,
-                "backend": standalone_config.backend.name,
-                "weights": dict(getattr(wrapper, "weight_spec", {}) or {}),
-                "backend_stats": dict(
-                    getattr(wrapper, "experimental_sparse_quantopt_stats", {}) or {}
-                ),
-                "nsamples": int(wrapper.nsamples),
-            }
-        )
+        module_result = {
+            "module": f"{layer_prefix}.{relative_name}",
+            "method_s": method_s,
+            "backend": standalone_config.backend.name,
+            "weights": dict(getattr(wrapper, "weight_spec", {}) or {}),
+            "backend_stats": dict(
+                getattr(wrapper, "experimental_sparse_quantopt_stats", {}) or {}
+            ),
+            "nsamples": int(wrapper.nsamples),
+        }
+        if external_mask is not None:
+            module_result["external_mask"] = _external_mask_meta(external_mask)
+        module_results.append(module_result)
     gsq_meta = None
     if gsq_config is not None:
         if reference_layer is None:

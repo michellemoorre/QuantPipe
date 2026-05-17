@@ -81,6 +81,35 @@ def _row_indices(W_mask, precomputed, row):
     )
 
 
+def _prepare_external_mask(external_mask, W, *, prune_n, prune_m, module_name):
+    if external_mask is None:
+        return None
+    mask = external_mask.detach().to(device=W.device)
+    if tuple(mask.shape) != tuple(W.shape):
+        raise ValueError(
+            f"{module_name}: external_mask shape {tuple(mask.shape)} does not match "
+            f"weight shape {tuple(W.shape)}"
+        )
+    mask = mask.bool()
+    prune_n = int(prune_n)
+    prune_m = int(prune_m)
+    if prune_n > 0:
+        if prune_m <= 0 or mask.shape[1] % prune_m != 0:
+            raise ValueError(
+                f"{module_name}: external structured mask requires columns divisible by prune_m={prune_m}"
+            )
+        retained_per_group = prune_m - prune_n
+        counts = mask.reshape(mask.shape[0], mask.shape[1] // prune_m, prune_m).sum(dim=-1)
+        if not torch.all(counts == retained_per_group):
+            min_count = int(counts.min().item())
+            max_count = int(counts.max().item())
+            raise ValueError(
+                f"{module_name}: external_mask is not legal {retained_per_group}:{prune_m}; "
+                f"group active count range is [{min_count}, {max_count}]"
+            )
+    return mask
+
+
 def _cholesky_ex_no_check(input_tensor):
     factor, _info = torch.linalg.cholesky_ex(input_tensor, check_errors=False)
     return factor
@@ -195,6 +224,7 @@ def optimal_brain_restoration_exact_quantopt(
     nvtx_detail=False,
     nvtx_detail_rows=False,
     nvtx_layer_idx="unknown",
+    external_mask=None,
 ):
     if quant_fit_mode != "post_prune_comp" or split_mode != "retained":
         return _unsupported_exact_mode(quant_fit_mode=quant_fit_mode, split_mode=split_mode)
@@ -220,6 +250,13 @@ def optimal_brain_restoration_exact_quantopt(
     XTX += damp * torch.eye(XTX.size(0), device=XTX.device)
     if obr_alpha_final is None:
         obr_alpha_final = obr_alpha
+    external_W_mask = _prepare_external_mask(
+        external_mask,
+        W,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        module_name=module_name,
+    )
 
     with _nvtx_range(
         _profile_label(
@@ -273,7 +310,9 @@ def optimal_brain_restoration_exact_quantopt(
         ),
         detail_nvtx,
     ):
-        if prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
+        if external_W_mask is not None:
+            W_mask = external_W_mask[:, perm].to(dtype=W.dtype)
+        elif prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
             W_mask = hessian_nm_pruning(
                 weight=mask_weight,
                 hessian=XTX,
@@ -543,6 +582,7 @@ def optimal_brain_restoration_exact_quantopt(
             )
 
     q = q[:, inv_perm]
+    wrapper._obr_structural_mask = W_mask.bool()[:, inv_perm].detach().clone()
     wrapper.layer.weight.data = q.reshape(wrapper.layer.weight.shape).to(
         wrapper.layer.weight.data.dtype
     )

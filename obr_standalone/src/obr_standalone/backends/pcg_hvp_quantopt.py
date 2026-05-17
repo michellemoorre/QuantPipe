@@ -30,6 +30,7 @@ from .exact_quantopt import (
     _batched_quantize_row_subsets,
     _nvtx_range,
     _precompute_row_indices,
+    _prepare_external_mask,
     _profile_label,
     optimal_brain_restoration_exact_quantopt,
 )
@@ -92,6 +93,7 @@ def _fallback_exact_quantopt(
     prune_score_mode,
     ria_alpha,
     debug_sync,
+    external_mask=None,
 ):
     return optimal_brain_restoration_exact_quantopt(
         wrapper,
@@ -112,6 +114,7 @@ def _fallback_exact_quantopt(
         prune_score_mode=prune_score_mode,
         ria_alpha=ria_alpha,
         debug_sync=debug_sync,
+        external_mask=external_mask,
     )
 
 
@@ -148,6 +151,7 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
     _pcg_rhs_transpose=False,
     _pcg_hard_mask_delta=False,
     _pcg_global_full_rows=False,
+    external_mask=None,
 ):
     del nvtx_detail_rows
     if quant_fit_mode != "post_prune_comp" or split_mode != "retained":
@@ -170,6 +174,7 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
             prune_score_mode,
             ria_alpha,
             debug_sync,
+            external_mask=external_mask,
         )
     if int(row_batch_size) < 1:
         raise ValueError(f"row_batch_size must be >= 1, got {row_batch_size}")
@@ -193,6 +198,13 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
     XTX += damp * torch.eye(XTX.size(0), device=XTX.device)
     if obr_alpha_final is None:
         obr_alpha_final = obr_alpha
+    external_W_mask = _prepare_external_mask(
+        external_mask,
+        W,
+        prune_n=prune_n,
+        prune_m=prune_m,
+        module_name=module_name,
+    )
 
     with _nvtx_range(
         _profile_label(
@@ -244,7 +256,9 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
         ),
         detail_nvtx,
     ):
-        if prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
+        if external_W_mask is not None:
+            W_mask = external_W_mask[:, perm].to(dtype=W.dtype)
+        elif prune_score_mode in {"no_comp", "schur", "maxdet", "schur_pair", "schur_pair_adjacent"}:
             W_mask = hessian_nm_pruning(
                 weight=mask_weight,
                 hessian=XTX,
