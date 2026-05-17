@@ -83,10 +83,10 @@ data:
 training:
   objective: mlp_output
   use_best_checkpoint: false
-  train_steps_per_layer: 100
+  train_steps_per_layer: 180
   micro_batch_size: 1
   grad_accum_steps: 4
-  lr: 0.006
+  lr: 0.0035
   betas: [0.9, 0.999]
   eps: 1.0e-8
   weight_decay: 0.0
