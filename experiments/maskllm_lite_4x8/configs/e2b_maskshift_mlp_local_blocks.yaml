@@ -1,5 +1,5 @@
 run:
-  name: gemma4_e2b_maskshift_mlp_local_blocks
+  name: gemma4_e2b_maskshift_mlp_local_blocks_d
   seed: 48
 
 model:
@@ -30,6 +30,15 @@ candidate:
   candidates_per_group: 8
   no_op_margin: 0.35
   pair_gain_beta: 0.0
+
+d_transform:
+  enabled: true
+  init: column_norm
+  beta: 0.5
+  normalize: g64
+  group_size: 64
+  clip: 1.5
+  lr: 0.0025
 
 wanda:
   max_sequences: 256
@@ -82,7 +91,7 @@ data:
 
 training:
   objective: mlp_output
-  use_best_checkpoint: false
+  use_best_checkpoint: true
   train_steps_per_layer: 180
   micro_batch_size: 1
   grad_accum_steps: 4

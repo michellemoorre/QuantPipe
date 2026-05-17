@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import re
 import sys
 from dataclasses import asdict
@@ -57,6 +58,39 @@ from experiments.maskllm_lite_4x8.run_maskllm_lite import (
 
 
 LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+class DTransformState(torch.nn.Module):
+    """Trainable exact FFN gauge scale for up/down hidden channels."""
+
+    def __init__(self, *, init_scale: torch.Tensor, clip: float, lr: float) -> None:
+        super().__init__()
+        if clip <= 1.0:
+            raise ValueError(f"d_transform clip must be > 1, got {clip}.")
+        self.clip = float(clip)
+        self.lr = float(lr)
+        max_log = math.log(float(clip))
+        init_log = init_scale.detach().float().clamp(1.0 / clip, clip).log()
+        init_unit = (init_log / max_log).clamp(-0.999, 0.999)
+        self.raw_logit = torch.nn.Parameter(torch.atanh(init_unit))
+
+    def log_d(self) -> torch.Tensor:
+        return math.log(self.clip) * torch.tanh(self.raw_logit.float())
+
+    def scale(self) -> torch.Tensor:
+        return self.log_d().exp()
+
+    def inverse_scale(self) -> torch.Tensor:
+        return self.log_d().neg().exp()
+
+    @torch.no_grad()
+    def restore_log_d(self, log_d: torch.Tensor) -> None:
+        max_log = math.log(self.clip)
+        unit = (log_d.detach().to(device=self.raw_logit.device, dtype=torch.float32) / max_log).clamp(
+            -0.999,
+            0.999,
+        )
+        self.raw_logit.data.copy_(torch.atanh(unit).to(dtype=self.raw_logit.dtype))
 
 
 def main() -> int:
@@ -164,6 +198,7 @@ def main() -> int:
         completed_by_name.update({wrapper.name: wrapper for wrapper in fixed})
         layer_best_public = dict(layer_best)
         layer_best_public.pop("logits", None)
+        layer_best_public.pop("d_log", None)
         best_per_layer[str(layer_index)] = layer_best_public
         write_json(run_dir / "best_per_layer.json", best_per_layer)
 
@@ -186,6 +221,7 @@ def main() -> int:
     write_json(run_dir / "final_metrics.json", final)
     write_json(run_dir / "best_metrics.json", {"best_per_layer": best_per_layer, "final": final})
     save_fixed_masks(run_dir, completed_by_name)
+    save_fixed_scales(run_dir, completed_by_name)
     write_summary(run_dir / "summary.md", cfg=cfg, final=final, best_per_layer=best_per_layer)
     print(
         f"[maskshift] done final_kl={final['val_hard_kl']:.6f} final_ppl={final['val_hard_ppl']:.4f}",
@@ -240,6 +276,85 @@ def select_layer_order(layers: dict[int, list[str]], block_cfg: dict[str, Any]) 
     if missing:
         raise ValueError(f"Requested layer indices not present in target modules: {missing}")
     return selected
+
+
+def attach_d_transform_if_enabled(
+    current: list[CandidateSwapMaskedLinear],
+    cfg: dict[str, Any],
+    *,
+    device: torch.device,
+) -> DTransformState | None:
+    raw = cfg.get("d_transform")
+    if raw is None:
+        raw = cfg.get("training", {}).get("d_transform")
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("d_transform must be a mapping, true, false, or omitted.")
+    if raw.get("enabled", True) is False:
+        return None
+
+    up = next((wrapper for wrapper in current if wrapper.name.endswith(".up_proj")), None)
+    down = next((wrapper for wrapper in current if wrapper.name.endswith(".down_proj")), None)
+    if up is None or down is None:
+        raise RuntimeError("d_transform requires current MLP to include both up_proj and down_proj.")
+    if up.out_features != down.in_features:
+        raise RuntimeError(
+            f"d_transform shape mismatch: up.out={up.out_features} down.in={down.in_features}"
+        )
+
+    init_scale = initial_d_transform_scale(
+        down.linear.weight.detach(),
+        raw,
+        device=device,
+    )
+    state = DTransformState(
+        init_scale=init_scale,
+        clip=float(raw.get("clip", raw.get("max", 1.5))),
+        lr=float(raw.get("lr", cfg.get("training", {}).get("lr", 1e-3))),
+    ).to(device=device)
+    up.set_row_scale_provider(state.scale)
+    down.set_input_scale_provider(state.inverse_scale)
+    return state
+
+
+def initial_d_transform_scale(
+    down_weight: torch.Tensor,
+    raw: dict[str, Any],
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    kind = str(raw.get("init", raw.get("kind", "column_norm"))).lower()
+    hidden = int(down_weight.shape[1])
+    if kind in {"ones", "identity", "none"}:
+        return torch.ones(hidden, device=device, dtype=torch.float32)
+    if kind not in {"column_norm", "col_norm", "down_col_norm", "l2"}:
+        raise ValueError(f"Unsupported d_transform init: {kind!r}")
+    beta = float(raw.get("beta", raw.get("init_beta", 0.5)))
+    clip = float(raw.get("clip", raw.get("max", 1.5)))
+    normalize = str(raw.get("normalize", "g64")).lower()
+    group_size = int(raw.get("group_size", 64))
+    score = down_weight.float().pow(2).sum(dim=0).sqrt().to(device=device).clamp_min(1e-12)
+    if normalize in {"global", "global_median", "median"}:
+        ref = score.median().expand_as(score)
+    elif normalize in {"g64", "group64", "group_median", "local_median"}:
+        ref = blockwise_median_reference(score, block_size=group_size)
+    elif normalize in {"block8", "nm8", "8"}:
+        ref = blockwise_median_reference(score, block_size=8)
+    else:
+        raise ValueError(f"Unsupported d_transform normalize: {normalize!r}")
+    return (score / ref.clamp_min(1e-12)).pow(beta).clamp(1.0 / clip, clip).to(torch.float32)
+
+
+def blockwise_median_reference(score: torch.Tensor, *, block_size: int) -> torch.Tensor:
+    reference = torch.empty_like(score)
+    width = max(int(block_size), 1)
+    for start in range(0, int(score.numel()), width):
+        end = min(int(score.numel()), start + width)
+        reference[start:end] = score[start:end].median()
+    return reference
 
 
 def wrap_candidate_layer(
@@ -300,10 +415,15 @@ def train_one_layer(
     metrics_path: Path,
 ) -> dict[str, Any]:
     training_cfg = cfg.get("training", {})
+    d_transform = attach_d_transform_if_enabled(current, cfg, device=device)
+    param_groups: list[dict[str, Any]] = [
+        {"params": mask_parameters(current), "lr": float(training_cfg.get("lr", 1e-3))}
+    ]
+    if d_transform is not None:
+        param_groups.append({"params": list(d_transform.parameters()), "lr": float(d_transform.lr)})
     eval_cfg = cfg.get("eval", {})
     optimizer = torch.optim.AdamW(
-        mask_parameters(current),
-        lr=float(training_cfg.get("lr", 1e-3)),
+        param_groups,
         betas=tuple(training_cfg.get("betas", [0.9, 0.999])),
         eps=float(training_cfg.get("eps", 1e-8)),
         weight_decay=float(training_cfg.get("weight_decay", 0.0)),
@@ -335,7 +455,14 @@ def train_one_layer(
         current_mode="hard",
     )
     initial.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_start", 2.0))))
-    best = {"step": 0, "layer": layer_index, "logits": clone_logits(current), **initial}
+    initial.update(d_transform_diagnostics(d_transform))
+    best = {
+        "step": 0,
+        "layer": layer_index,
+        "logits": clone_logits(current),
+        "d_log": clone_d_transform(d_transform),
+        **initial,
+    }
     append_jsonl(metrics_path, {"phase": "eval", "layer": layer_index, "step": 0, **strip_tensors(best)})
     if objective == "mlp_output":
         print(
@@ -406,7 +533,8 @@ def train_one_layer(
             train_kl_sum += float(parts["kl_sum"])
             train_tokens += float(parts["token_count"])
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(mask_parameters(current), max_norm=grad_clip_norm)
+        trainable_params = [param for group in param_groups for param in group["params"]]
+        grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip_norm)
         optimizer.step()
         cleanup_all_logits(current, clamp_abs=clamp_abs)
 
@@ -422,6 +550,7 @@ def train_one_layer(
             "token_count": train_tokens,
         }
         train_payload.update(candidate_diagnostics(current, tau=tau))
+        train_payload.update(d_transform_diagnostics(d_transform))
         append_jsonl(metrics_path, train_payload)
 
         if step % eval_every == 0 or step == train_steps:
@@ -454,6 +583,7 @@ def train_one_layer(
                 )
                 metrics.update({key.replace("val_hard_", "val_soft_"): value for key, value in soft_metrics.items()})
             metrics.update(candidate_diagnostics(current, tau=tau))
+            metrics.update(d_transform_diagnostics(d_transform))
             payload = {"phase": "eval", "layer": layer_index, "step": step, "tau": tau, **metrics}
             append_jsonl(metrics_path, payload)
             if objective == "mlp_output":
@@ -475,9 +605,17 @@ def train_one_layer(
                     flush=True,
                 )
             if metrics[metric_key] < best[metric_key]:
-                best = {"step": step, "layer": layer_index, "logits": clone_logits(current), **metrics}
+                best = {
+                    "step": step,
+                    "layer": layer_index,
+                    "logits": clone_logits(current),
+                    "d_log": clone_d_transform(d_transform),
+                    **metrics,
+                }
 
     if use_best_checkpoint:
+        restore_candidate_logits(current, best["logits"])
+        restore_d_transform(d_transform, best.get("d_log"))
         return best
     final_metrics = evaluate_layer_objective(
         model,
@@ -493,7 +631,14 @@ def train_one_layer(
         current_mode="hard",
     )
     final_metrics.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_end", 0.2))))
-    return {"step": train_steps, "layer": layer_index, "logits": clone_logits(current), **final_metrics}
+    final_metrics.update(d_transform_diagnostics(d_transform))
+    return {
+        "step": train_steps,
+        "layer": layer_index,
+        "logits": clone_logits(current),
+        "d_log": clone_d_transform(d_transform),
+        **final_metrics,
+    }
 
 
 def blockwise_teacher_student_loss(
@@ -862,6 +1007,12 @@ def clone_logits(wrappers: list[CandidateSwapMaskedLinear]) -> dict[str, torch.T
     return {wrapper.name: wrapper.mask_logits.detach().clone() for wrapper in wrappers}
 
 
+def clone_d_transform(d_transform: DTransformState | None) -> torch.Tensor | None:
+    if d_transform is None:
+        return None
+    return d_transform.log_d().detach().clone()
+
+
 @torch.no_grad()
 def restore_candidate_logits(
     wrappers: list[CandidateSwapMaskedLinear],
@@ -871,6 +1022,32 @@ def restore_candidate_logits(
         wrapper.mask_logits.data.copy_(logits_by_name[wrapper.name].to(wrapper.mask_logits.device))
 
 
+@torch.no_grad()
+def restore_d_transform(d_transform: DTransformState | None, log_d: torch.Tensor | None) -> None:
+    if d_transform is None or log_d is None:
+        return
+    d_transform.restore_log_d(log_d)
+
+
+@torch.no_grad()
+def d_transform_diagnostics(d_transform: DTransformState | None) -> dict[str, float]:
+    if d_transform is None:
+        return {}
+    scale = d_transform.scale().detach().float()
+    quantiles = torch.quantile(
+        scale,
+        torch.tensor([0.05, 0.50, 0.95], dtype=scale.dtype, device=scale.device),
+    )
+    return {
+        "d_transform_scale_min": float(scale.min().item()),
+        "d_transform_scale_p05": float(quantiles[0].item()),
+        "d_transform_scale_p50": float(quantiles[1].item()),
+        "d_transform_scale_p95": float(quantiles[2].item()),
+        "d_transform_scale_max": float(scale.max().item()),
+        "d_transform_log_abs_mean": float(d_transform.log_d().detach().float().abs().mean().item()),
+    }
+
+
 def freeze_current_layer(
     model: torch.nn.Module,
     current: list[CandidateSwapMaskedLinear],
@@ -878,14 +1055,26 @@ def freeze_current_layer(
     fixed: list[FixedMaskedLinear] = []
     for wrapper in current:
         mask = wrapper.hard_mask_grouped().detach()
-        fixed_wrapper = FixedMaskedLinear(name=wrapper.name, linear=wrapper.linear, mask_grouped=mask)
+        row_scale = wrapper.current_row_scale()
+        input_scale = wrapper.current_input_scale()
+        fixed_wrapper = FixedMaskedLinear(
+            name=wrapper.name,
+            linear=wrapper.linear,
+            mask_grouped=mask,
+            row_scale=row_scale,
+            input_scale=input_scale,
+        )
         replace_module(model, wrapper.name, fixed_wrapper)
         fixed.append(fixed_wrapper)
     return fixed
 
 
 def strip_tensors(payload: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in payload.items() if not isinstance(value, dict)}
+    return {
+        key: value
+        for key, value in payload.items()
+        if not isinstance(value, dict) and not torch.is_tensor(value)
+    }
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -899,6 +1088,17 @@ def save_fixed_masks(run_dir: Path, wrappers_by_name: dict[str, FixedMaskedLinea
         for name, wrapper in sorted(wrappers_by_name.items())
     }
     save_file(mask_indices, str(run_dir / "best_mask_indices.safetensors"))
+
+
+def save_fixed_scales(run_dir: Path, wrappers_by_name: dict[str, FixedMaskedLinear]) -> None:
+    tensors: dict[str, torch.Tensor] = {}
+    for name, wrapper in sorted(wrappers_by_name.items()):
+        if wrapper.row_scale.numel() > 0:
+            tensors[f"{name}.row_scale"] = wrapper.row_scale.detach().cpu()
+        if wrapper.input_scale.numel() > 0:
+            tensors[f"{name}.input_scale"] = wrapper.input_scale.detach().cpu()
+    if tensors:
+        save_file(tensors, str(run_dir / "d_transform_scales.safetensors"))
 
 
 def write_summary(

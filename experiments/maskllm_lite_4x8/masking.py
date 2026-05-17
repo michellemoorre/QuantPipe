@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import torch
 import torch.nn.functional as F
@@ -59,6 +59,8 @@ class MaskedLinear(nn.Module):
         self.gumbel_scale = 0.0
         self.bisection_iters = int(bisection_iters)
         self.mask_mode = "dense"
+        self._row_scale_provider: Callable[[], torch.Tensor] | torch.Tensor | None = None
+        self._input_scale_provider: Callable[[], torch.Tensor] | torch.Tensor | None = None
 
         for param in self.linear.parameters():
             param.requires_grad_(False)
@@ -109,11 +111,49 @@ class MaskedLinear(nn.Module):
         self.gumbel_scale = float(scale)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.mask_mode == "dense":
+        if self.mask_mode == "dense" and not self.has_runtime_scale():
             return self.linear(input)
+        weight, bias = self.scaled_weight_bias()
+        if self.mask_mode == "dense":
+            return F.linear(input, weight, bias)
         mask = self.current_mask()
-        weight = self.linear.weight * mask
-        return F.linear(input, weight, self.linear.bias)
+        weight = weight * mask
+        return F.linear(input, weight, bias)
+
+    def set_row_scale_provider(
+        self,
+        provider: Callable[[], torch.Tensor] | torch.Tensor | None,
+    ) -> None:
+        self._row_scale_provider = provider
+
+    def set_input_scale_provider(
+        self,
+        provider: Callable[[], torch.Tensor] | torch.Tensor | None,
+    ) -> None:
+        self._input_scale_provider = provider
+
+    def has_runtime_scale(self) -> bool:
+        return self._row_scale_provider is not None or self._input_scale_provider is not None
+
+    def scaled_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = self.linear.weight
+        bias = self.linear.bias
+        input_scale = self.current_input_scale()
+        if input_scale is not None:
+            weight = weight * input_scale.to(device=weight.device, dtype=weight.dtype).reshape(1, -1)
+        row_scale = self.current_row_scale()
+        if row_scale is not None:
+            row = row_scale.to(device=weight.device, dtype=weight.dtype)
+            weight = weight * row.reshape(-1, 1)
+            if bias is not None:
+                bias = bias * row
+        return weight, bias
+
+    def current_row_scale(self) -> torch.Tensor | None:
+        return _resolve_scale_provider(self._row_scale_provider)
+
+    def current_input_scale(self) -> torch.Tensor | None:
+        return _resolve_scale_provider(self._input_scale_provider)
 
     def current_mask(self) -> torch.Tensor:
         logits = self._training_logits()
@@ -239,6 +279,8 @@ class CandidateSwapMaskedLinear(nn.Module):
         self.tau = float(tau)
         self.gumbel_scale = 0.0
         self.mask_mode = "dense"
+        self._row_scale_provider: Callable[[], torch.Tensor] | torch.Tensor | None = None
+        self._input_scale_provider: Callable[[], torch.Tensor] | torch.Tensor | None = None
 
         for param in self.linear.parameters():
             param.requires_grad_(False)
@@ -294,11 +336,49 @@ class CandidateSwapMaskedLinear(nn.Module):
         self.gumbel_scale = float(scale)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.mask_mode == "dense":
+        if self.mask_mode == "dense" and not self.has_runtime_scale():
             return self.linear(input)
+        weight, bias = self.scaled_weight_bias()
+        if self.mask_mode == "dense":
+            return F.linear(input, weight, bias)
         mask = self.current_mask()
-        weight = self.linear.weight * mask
-        return F.linear(input, weight, self.linear.bias)
+        weight = weight * mask
+        return F.linear(input, weight, bias)
+
+    def set_row_scale_provider(
+        self,
+        provider: Callable[[], torch.Tensor] | torch.Tensor | None,
+    ) -> None:
+        self._row_scale_provider = provider
+
+    def set_input_scale_provider(
+        self,
+        provider: Callable[[], torch.Tensor] | torch.Tensor | None,
+    ) -> None:
+        self._input_scale_provider = provider
+
+    def has_runtime_scale(self) -> bool:
+        return self._row_scale_provider is not None or self._input_scale_provider is not None
+
+    def scaled_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = self.linear.weight
+        bias = self.linear.bias
+        input_scale = self.current_input_scale()
+        if input_scale is not None:
+            weight = weight * input_scale.to(device=weight.device, dtype=weight.dtype).reshape(1, -1)
+        row_scale = self.current_row_scale()
+        if row_scale is not None:
+            row = row_scale.to(device=weight.device, dtype=weight.dtype)
+            weight = weight * row.reshape(-1, 1)
+            if bias is not None:
+                bias = bias * row
+        return weight, bias
+
+    def current_row_scale(self) -> torch.Tensor | None:
+        return _resolve_scale_provider(self._row_scale_provider)
+
+    def current_input_scale(self) -> torch.Tensor | None:
+        return _resolve_scale_provider(self._input_scale_provider)
 
     def current_mask(self) -> torch.Tensor:
         logits = self._training_logits()
@@ -397,7 +477,15 @@ class CandidateSwapMaskedLinear(nn.Module):
 class FixedMaskedLinear(nn.Module):
     """A frozen Linear with a fixed hard mask that can be toggled dense/hard."""
 
-    def __init__(self, *, name: str, linear: nn.Linear, mask_grouped: torch.Tensor) -> None:
+    def __init__(
+        self,
+        *,
+        name: str,
+        linear: nn.Linear,
+        mask_grouped: torch.Tensor,
+        row_scale: torch.Tensor | None = None,
+        input_scale: torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         self.name = name
         self.linear = linear
@@ -412,6 +500,16 @@ class FixedMaskedLinear(nn.Module):
             ),
             persistent=True,
         )
+        self.register_buffer(
+            "row_scale",
+            _optional_scale_buffer(row_scale, device=linear.weight.device),
+            persistent=True,
+        )
+        self.register_buffer(
+            "input_scale",
+            _optional_scale_buffer(input_scale, device=linear.weight.device),
+            persistent=True,
+        )
 
     def set_mask_mode(self, mode: str) -> None:
         if mode not in {"dense", "hard"}:
@@ -419,10 +517,27 @@ class FixedMaskedLinear(nn.Module):
         self.mask_mode = mode
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.mask_mode == "dense":
+        if self.mask_mode == "dense" and not self.has_runtime_scale():
             return self.linear(input)
-        weight = self.linear.weight * self.mask_flat.to(dtype=self.linear.weight.dtype)
-        return F.linear(input, weight, self.linear.bias)
+        weight, bias = self.scaled_weight_bias()
+        if self.mask_mode == "hard":
+            weight = weight * self.mask_flat.to(dtype=weight.dtype)
+        return F.linear(input, weight, bias)
+
+    def has_runtime_scale(self) -> bool:
+        return self.row_scale.numel() > 0 or self.input_scale.numel() > 0
+
+    def scaled_weight_bias(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = self.linear.weight
+        bias = self.linear.bias
+        if self.input_scale.numel() > 0:
+            weight = weight * self.input_scale.to(device=weight.device, dtype=weight.dtype).reshape(1, -1)
+        if self.row_scale.numel() > 0:
+            row = self.row_scale.to(device=weight.device, dtype=weight.dtype)
+            weight = weight * row.reshape(-1, 1)
+            if bias is not None:
+                bias = bias * row
+        return weight, bias
 
     def hard_mask_flat(self) -> torch.Tensor:
         return self.mask_flat
@@ -467,6 +582,22 @@ def cardinality_sigmoid_mask(
 def sample_gumbel_like(tensor: torch.Tensor) -> torch.Tensor:
     uniform = torch.rand_like(tensor.float()).clamp_(min=1e-6, max=1.0 - 1e-6)
     return -torch.log(-torch.log(uniform))
+
+
+def _resolve_scale_provider(
+    provider: Callable[[], torch.Tensor] | torch.Tensor | None,
+) -> torch.Tensor | None:
+    if provider is None:
+        return None
+    if callable(provider):
+        return provider()
+    return provider
+
+
+def _optional_scale_buffer(scale: torch.Tensor | None, *, device: torch.device) -> torch.Tensor:
+    if scale is None:
+        return torch.empty(0, device=device, dtype=torch.float32)
+    return scale.detach().to(device=device, dtype=torch.float32).clone()
 
 
 def make_grouped_topk_mask(scores: torch.Tensor, *, group_size: int, keep: int) -> torch.Tensor:
