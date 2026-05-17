@@ -1,0 +1,113 @@
+run:
+  name: gemma4_e2b_maskshift_block_all_mse_adam_full
+  seed: 48
+
+model:
+  hf_id: google/gemma-4-E2B-it
+  dtype: bfloat16
+  device: cuda
+  processor: tokenizer
+
+target:
+  include_patterns:
+    - "*.self_attn.q_proj"
+    - "*.self_attn.k_proj"
+    - "*.self_attn.v_proj"
+    - "*.self_attn.o_proj"
+    - "*.mlp.gate_proj"
+    - "*.mlp.up_proj"
+    - "*.mlp.down_proj"
+  exclude_patterns:
+    - "lm_head"
+    - "*.embed_tokens"
+  require_in_features_multiple_of: 8
+
+mask:
+  group_size: 8
+  keep: 4
+  logit_dtype: float32
+
+candidate:
+  candidates_per_group: 8
+  no_op_margin: 0.35
+  pair_gain_beta: 0.0
+
+d_transform:
+  enabled: false
+
+wanda:
+  max_sequences: 256
+  micro_batch_size: 4
+
+data:
+  seq_len: 512
+  sources:
+    - name: ultimate_views
+      kind: row_views_sliced
+      path: /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      train_sequences: 768
+      val_sequences: 128
+    - name: pile_validation
+      kind: hf
+      dataset: EleutherAI/pile
+      split: validation
+      sample_mode: joined_random_windows
+      train_sequences: 384
+      val_sequences: 64
+      fallback:
+        name: pile_fallback_wikitext2
+        kind: hf
+        dataset: wikitext2-raw
+        train_split: train
+        val_split: validation
+        sample_mode: joined_random_windows
+    - name: mlx_lm_calibration_v5
+      kind: hf
+      dataset: mlx_lm_calibration_v5
+      split: train
+      sample_mode: joined_random_windows
+      train_sequences: 256
+      val_sequences: 32
+      fallback:
+        name: mlx_fallback_wikitext2
+        kind: hf
+        dataset: wikitext2-raw
+        train_split: train
+        val_split: validation
+        sample_mode: joined_random_windows
+    - name: wikitext2_raw
+      kind: hf
+      dataset: wikitext2-raw
+      train_split: train
+      val_split: validation
+      sample_mode: joined_random_windows
+      train_sequences: 192
+      val_sequences: 32
+
+training:
+  objective: block_output_mse
+  mask_optimizer: adamw
+  use_best_checkpoint: true
+  train_steps_per_layer: 360
+  micro_batch_size: 4
+  grad_accum_steps: 4
+  lr: 0.0015
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  grad_clip_norm: 1.0
+  tau_start: 1.0
+  tau_end: 0.1
+  tau_schedule: linear
+  gumbel_noise_start: 0.04
+  gumbel_noise_end: 0.0
+  gumbel_schedule: linear
+  logit_clamp_abs: 10.0
+  eval_every: 20
+  amp_dtype: bfloat16
+
+eval:
+  micro_batch_size: 4
+  max_sequences: 64
+  final_max_sequences: 256
+  include_soft_local_eval: false

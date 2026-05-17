@@ -58,6 +58,8 @@ from experiments.maskllm_lite_4x8.run_maskllm_lite import (
 
 
 LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+LOCAL_OUTPUT_OBJECTIVES = {"mlp_output", "block_output_mse", "block_mse", "layer_output_mse"}
+BLOCK_OUTPUT_OBJECTIVES = {"block_output_mse", "block_mse", "layer_output_mse"}
 
 
 class DTransformState(torch.nn.Module):
@@ -419,17 +421,31 @@ def train_one_layer(
 ) -> dict[str, Any]:
     training_cfg = cfg.get("training", {})
     d_transform = attach_d_transform_if_enabled(current, cfg, device=device)
-    param_groups: list[dict[str, Any]] = [
-        {"params": mask_parameters(current), "lr": float(training_cfg.get("lr", 1e-3))}
-    ]
-    if d_transform is not None:
-        param_groups.append({"params": list(d_transform.parameters()), "lr": float(d_transform.lr)})
+    mask_params = mask_parameters(current)
+    d_params = list(d_transform.parameters()) if d_transform is not None else []
+    mask_optimizer = str(training_cfg.get("mask_optimizer", "adamw")).lower()
+    if mask_optimizer in {"adam", "adamw"}:
+        param_groups: list[dict[str, Any]] = [
+            {"params": mask_params, "lr": float(training_cfg.get("lr", 1e-3))}
+        ]
+        if d_params:
+            param_groups.append({"params": d_params, "lr": float(d_transform.lr)})
+    elif mask_optimizer in {"mirror", "mirror_descent", "mirror_descend"}:
+        param_groups = []
+        if d_params:
+            param_groups.append({"params": d_params, "lr": float(d_transform.lr)})
+    else:
+        raise ValueError(f"Unsupported mask_optimizer: {mask_optimizer!r}")
     eval_cfg = cfg.get("eval", {})
-    optimizer = torch.optim.AdamW(
-        param_groups,
-        betas=tuple(training_cfg.get("betas", [0.9, 0.999])),
-        eps=float(training_cfg.get("eps", 1e-8)),
-        weight_decay=float(training_cfg.get("weight_decay", 0.0)),
+    optimizer = (
+        torch.optim.AdamW(
+            param_groups,
+            betas=tuple(training_cfg.get("betas", [0.9, 0.999])),
+            eps=float(training_cfg.get("eps", 1e-8)),
+            weight_decay=float(training_cfg.get("weight_decay", 0.0)),
+        )
+        if param_groups
+        else None
     )
     iterator = BatchIterator(train_batches, seed=seed + 404)
     train_steps = int(training_cfg.get("train_steps_per_layer", training_cfg.get("train_steps", 80)))
@@ -440,15 +456,18 @@ def train_one_layer(
     grad_clip_norm = float(training_cfg.get("grad_clip_norm", 1.0))
     amp_dtype = resolve_amp_dtype(training_cfg.get("amp_dtype"))
     objective = str(training_cfg.get("objective", "final_logits_kl"))
-    use_best_checkpoint = bool(training_cfg.get("use_best_checkpoint", objective != "mlp_output"))
-    metric_key = "val_hard_local_nmse" if objective == "mlp_output" else "val_hard_kl"
+    local_objective = objective in LOCAL_OUTPUT_OBJECTIVES
+    use_best_checkpoint = bool(training_cfg.get("use_best_checkpoint", not local_objective))
+    metric_key = "val_hard_local_nmse" if local_objective else "val_hard_kl"
     mlp_module = get_current_mlp_module(model, current) if objective == "mlp_output" else None
+    block_module = get_current_block_module(model, current) if objective in BLOCK_OUTPUT_OBJECTIVES else None
 
     initial = evaluate_layer_objective(
         model,
         completed=completed,
         current=current,
         mlp_module=mlp_module,
+        block_module=block_module,
         val_batches=val_batches,
         tokenizer=tokenizer,
         cfg=cfg,
@@ -467,7 +486,7 @@ def train_one_layer(
         **initial,
     }
     append_jsonl(metrics_path, {"phase": "eval", "layer": layer_index, "step": 0, **strip_tensors(best)})
-    if objective == "mlp_output":
+    if local_objective:
         print(
             "[maskshift] "
             f"layer={layer_index} step=0 "
@@ -504,7 +523,8 @@ def train_one_layer(
         set_tau(current, tau)
         set_gumbel_scale(current, gumbel)
 
-        optimizer.zero_grad(set_to_none=True)
+        for param in [*mask_params, *d_params]:
+            param.grad = None
         train_kl_sum = 0.0
         train_tokens = 0.0
         for _ in range(grad_accum_steps):
@@ -516,6 +536,18 @@ def train_one_layer(
                 loss, parts = mlp_teacher_student_loss(
                     model,
                     mlp_module=mlp_module,
+                    completed=completed,
+                    current=current,
+                    batch=batch,
+                    tau=tau,
+                    amp_dtype=amp_dtype,
+                )
+            elif objective in BLOCK_OUTPUT_OBJECTIVES:
+                if block_module is None:
+                    raise RuntimeError("block_module is required for block output objective.")
+                loss, parts = block_teacher_student_loss(
+                    model,
+                    block_module=block_module,
                     completed=completed,
                     current=current,
                     batch=batch,
@@ -536,22 +568,44 @@ def train_one_layer(
             train_kl_sum += float(parts["kl_sum"])
             train_tokens += float(parts["token_count"])
 
-        trainable_params = [param for group in param_groups for param in group["params"]]
+        trainable_params = [*mask_params, *d_params]
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip_norm)
-        optimizer.step()
+        mirror_stats: dict[str, float] = {}
+        if mask_optimizer in {"mirror", "mirror_descent", "mirror_descend"}:
+            eta = schedule_value(
+                start=float(training_cfg.get("mirror_eta", training_cfg.get("lr", 1e-3))),
+                end=float(training_cfg.get("mirror_eta_end", training_cfg.get("mirror_eta", training_cfg.get("lr", 1e-3)))),
+                step=step - 1,
+                total=max(train_steps - 1, 1),
+                mode=str(training_cfg.get("mirror_eta_schedule", "linear")),
+            )
+            mirror_stats = mirror_update_candidate_logits(
+                current,
+                tau=tau,
+                eta=eta,
+                eps=float(training_cfg.get("mirror_eps", 1e-8)),
+                normalize=str(training_cfg.get("mirror_normalize", "std")),
+                clamp_abs=clamp_abs,
+            )
+            if optimizer is not None:
+                optimizer.step()
+        elif optimizer is not None:
+            optimizer.step()
         cleanup_all_logits(current, clamp_abs=clamp_abs)
 
-        train_value_key = "train_local_nmse" if objective == "mlp_output" else "train_kl"
+        train_value_key = "train_local_nmse" if local_objective else "train_kl"
         train_payload = {
             "phase": "train",
             "layer": layer_index,
             "step": step,
+            "mask_optimizer": mask_optimizer,
             "tau": tau,
             "gumbel_scale": gumbel,
             train_value_key: train_kl_sum / max(train_tokens, 1.0),
             "grad_norm_logits": float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm),
             "token_count": train_tokens,
         }
+        train_payload.update(mirror_stats)
         train_payload.update(candidate_diagnostics(current, tau=tau))
         train_payload.update(d_transform_diagnostics(d_transform))
         append_jsonl(metrics_path, train_payload)
@@ -562,6 +616,7 @@ def train_one_layer(
                 completed=completed,
                 current=current,
                 mlp_module=mlp_module,
+                block_module=block_module,
                 val_batches=val_batches,
                 tokenizer=tokenizer,
                 cfg=cfg,
@@ -570,12 +625,13 @@ def train_one_layer(
                 objective=objective,
                 current_mode="hard",
             )
-            if objective == "mlp_output" and bool(eval_cfg.get("include_soft_local_eval", True)):
+            if local_objective and bool(eval_cfg.get("include_soft_local_eval", True)):
                 soft_metrics = evaluate_layer_objective(
                     model,
                     completed=completed,
                     current=current,
                     mlp_module=mlp_module,
+                    block_module=block_module,
                     val_batches=val_batches,
                     tokenizer=tokenizer,
                     cfg=cfg,
@@ -589,7 +645,7 @@ def train_one_layer(
             metrics.update(d_transform_diagnostics(d_transform))
             payload = {"phase": "eval", "layer": layer_index, "step": step, "tau": tau, **metrics}
             append_jsonl(metrics_path, payload)
-            if objective == "mlp_output":
+            if local_objective:
                 print(
                     "[maskshift] "
                     f"layer={layer_index} step={step} "
@@ -625,6 +681,7 @@ def train_one_layer(
         completed=completed,
         current=current,
         mlp_module=mlp_module,
+        block_module=block_module,
         val_batches=val_batches,
         tokenizer=tokenizer,
         cfg=cfg,
@@ -685,12 +742,28 @@ def get_current_mlp_module(
     return get_module(model, next(iter(parent_names)))
 
 
+def get_current_block_module(
+    model: torch.nn.Module,
+    current: list[CandidateSwapMaskedLinear],
+) -> torch.nn.Module:
+    block_paths: set[str] = set()
+    for wrapper in current:
+        match = LAYER_RE.search(wrapper.name)
+        if match is None:
+            raise ValueError(f"Cannot infer transformer block from module name: {wrapper.name}")
+        block_paths.add(wrapper.name[: match.end() - 1])
+    if len(block_paths) != 1:
+        raise ValueError(f"Expected one transformer block for current layer, got {sorted(block_paths)}")
+    return get_module(model, next(iter(block_paths)))
+
+
 def evaluate_layer_objective(
     model: torch.nn.Module,
     *,
     completed: list[FixedMaskedLinear],
     current: list[CandidateSwapMaskedLinear],
     mlp_module: torch.nn.Module | None,
+    block_module: torch.nn.Module | None,
     val_batches: list[dict[str, Any]],
     tokenizer: Any,
     cfg: dict[str, Any],
@@ -705,6 +778,21 @@ def evaluate_layer_objective(
         return evaluate_mlp_local(
             model,
             mlp_module=mlp_module,
+            completed=completed,
+            current=current,
+            val_batches=val_batches,
+            tokenizer=tokenizer,
+            cfg=cfg,
+            device=device,
+            max_sequences=max_sequences,
+            current_mode=current_mode,
+        )
+    if objective in BLOCK_OUTPUT_OBJECTIVES:
+        if block_module is None:
+            raise RuntimeError("block_module is required for block output objective.")
+        return evaluate_block_local(
+            model,
+            block_module=block_module,
             completed=completed,
             current=current,
             val_batches=val_batches,
@@ -759,6 +847,38 @@ def mlp_teacher_student_loss(
     return loss, {"kl_sum": float(stats["train_local_nmse_sum"]), "token_count": float(stats["train_local_token_count"])}
 
 
+def block_teacher_student_loss(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batch: dict[str, torch.Tensor],
+    tau: float,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    block_inputs, block_kwargs, teacher_output = capture_dense_module_io(
+        model,
+        module=block_module,
+        completed=completed,
+        current=current,
+        batch=batch,
+        amp_dtype=amp_dtype,
+    )
+    set_tau(current, tau)
+    set_mask_mode(current, "soft_st")
+    with amp_context(batch=batch, amp_dtype=amp_dtype):
+        student_raw = block_module(*block_inputs, **block_kwargs)
+    student_output = first_tensor_output(student_raw)
+    loss, stats = local_output_loss(
+        teacher_output=teacher_output,
+        student_output=student_output,
+        attention_mask=batch.get("attention_mask"),
+        prefix="train",
+    )
+    return loss, {"kl_sum": float(stats["train_local_nmse_sum"]), "token_count": float(stats["train_local_token_count"])}
+
+
 @torch.no_grad()
 def evaluate_mlp_local(
     model: torch.nn.Module,
@@ -801,6 +921,48 @@ def evaluate_mlp_local(
 
 
 @torch.no_grad()
+def evaluate_block_local(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    val_batches: list[dict[str, Any]],
+    tokenizer: Any,
+    cfg: dict[str, Any],
+    device: torch.device,
+    max_sequences: int,
+    current_mode: str,
+) -> dict[str, float]:
+    eval_cfg = cfg.get("eval", {})
+    micro_batch_size = int(eval_cfg.get("micro_batch_size", 1))
+    amp_dtype = resolve_amp_dtype(cfg.get("training", {}).get("amp_dtype"))
+    totals = LocalOutputTotals()
+    limit = min(max_sequences, len(val_batches))
+    for start in range(0, limit, micro_batch_size):
+        items = val_batches[start : start + micro_batch_size]
+        batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+        block_inputs, block_kwargs, teacher_output = capture_dense_module_io(
+            model,
+            module=block_module,
+            completed=completed,
+            current=current,
+            batch=batch,
+            amp_dtype=amp_dtype,
+        )
+        set_gumbel_scale(current, 0.0)
+        set_mask_mode(current, current_mode)
+        with amp_context(batch=batch, amp_dtype=amp_dtype):
+            student_raw = block_module(*block_inputs, **block_kwargs)
+        student_output = first_tensor_output(student_raw)
+        totals.add(teacher_output=teacher_output, student_output=student_output, attention_mask=batch.get("attention_mask"))
+    prefix = "val_hard" if current_mode == "hard" else f"val_{current_mode}"
+    result = totals.to_metrics(prefix=prefix)
+    result[f"{prefix}_sequence_count"] = float(limit)
+    return result
+
+
+@torch.no_grad()
 def capture_dense_mlp_io(
     model: torch.nn.Module,
     *,
@@ -829,6 +991,63 @@ def capture_dense_mlp_io(
     if "input" not in captured or "output" not in captured:
         raise RuntimeError("Failed to capture MLP input/output.")
     return captured["input"], captured["output"]
+
+
+@torch.no_grad()
+def capture_dense_module_io(
+    model: torch.nn.Module,
+    *,
+    module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batch: dict[str, torch.Tensor],
+    amp_dtype: torch.dtype | None,
+) -> tuple[tuple[Any, ...], dict[str, Any], torch.Tensor]:
+    captured: dict[str, Any] = {}
+
+    def hook(
+        _module: torch.nn.Module,
+        inputs: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        output: Any,
+    ) -> None:
+        captured["inputs"] = detach_tree(inputs)
+        captured["kwargs"] = detach_tree(kwargs)
+        captured["output"] = first_tensor_output(output).detach()
+
+    handle = module.register_forward_hook(hook, with_kwargs=True)
+    set_mask_mode(completed, "dense")
+    set_mask_mode(current, "dense")
+    try:
+        with amp_context(batch=batch, amp_dtype=amp_dtype):
+            model_forward(model, batch)
+    finally:
+        handle.remove()
+    if "inputs" not in captured or "kwargs" not in captured or "output" not in captured:
+        raise RuntimeError("Failed to capture transformer block input/output.")
+    return captured["inputs"], captured["kwargs"], captured["output"]
+
+
+def first_tensor_output(output: Any) -> torch.Tensor:
+    if torch.is_tensor(output):
+        return output
+    if isinstance(output, (tuple, list)):
+        for item in output:
+            if torch.is_tensor(item):
+                return item
+    raise TypeError(f"Expected module output to contain a tensor, got {type(output).__name__}.")
+
+
+def detach_tree(value: Any) -> Any:
+    if torch.is_tensor(value):
+        return value.detach()
+    if isinstance(value, tuple):
+        return tuple(detach_tree(item) for item in value)
+    if isinstance(value, list):
+        return [detach_tree(item) for item in value]
+    if isinstance(value, dict):
+        return {key: detach_tree(item) for key, item in value.items()}
+    return value
 
 
 def local_output_loss(
@@ -1004,6 +1223,55 @@ def candidate_diagnostics(wrappers: list[CandidateSwapMaskedLinear], *, tau: flo
         for key, value in diag.items():
             weighted[key] = weighted.get(key, 0.0) + float(value) * weight
     return {key: value / max(total, 1) for key, value in weighted.items()}
+
+
+@torch.no_grad()
+def mirror_update_candidate_logits(
+    wrappers: list[CandidateSwapMaskedLinear],
+    *,
+    tau: float,
+    eta: float,
+    eps: float,
+    normalize: str,
+    clamp_abs: float,
+) -> dict[str, float]:
+    total = 0
+    weighted_update_rms = 0.0
+    weighted_gain_std = 0.0
+    weighted_gain_abs = 0.0
+    mode = normalize.lower()
+    for wrapper in wrappers:
+        grad = wrapper.mask_logits.grad
+        if grad is None:
+            continue
+        logits = wrapper.mask_logits.detach().float()
+        probs = torch.softmax(logits / max(float(tau), 1e-6), dim=-1).clamp_min(float(eps))
+        gain = -max(float(tau), 1e-6) * grad.detach().float() / probs
+        gain = gain - gain.mean(dim=-1, keepdim=True)
+        if mode in {"std", "zscore", "normalized", "normalize"}:
+            gain = gain / gain.std(dim=-1, keepdim=True, unbiased=False).clamp_min(float(eps))
+        elif mode in {"max", "maxabs"}:
+            gain = gain / gain.abs().amax(dim=-1, keepdim=True).clamp_min(float(eps))
+        elif mode in {"none", "raw"}:
+            pass
+        else:
+            raise ValueError(f"Unsupported mirror_normalize mode: {normalize!r}")
+        update = float(eta) * gain
+        wrapper.mask_logits.add_(update.to(device=wrapper.mask_logits.device, dtype=wrapper.mask_logits.dtype))
+        wrapper.cleanup_logits(clamp_abs=clamp_abs)
+
+        weight = int(wrapper.mask_logits.numel())
+        total += weight
+        weighted_update_rms += float(update.pow(2).mean().sqrt().item()) * weight
+        weighted_gain_std += float(gain.std(unbiased=False).item()) * weight
+        weighted_gain_abs += float(gain.abs().mean().item()) * weight
+    denom = max(total, 1)
+    return {
+        "mirror_eta": float(eta),
+        "mirror_update_rms": weighted_update_rms / denom,
+        "mirror_gain_std": weighted_gain_std / denom,
+        "mirror_gain_abs_mean": weighted_gain_abs / denom,
+    }
 
 
 def clone_logits(wrappers: list[CandidateSwapMaskedLinear]) -> dict[str, torch.Tensor]:

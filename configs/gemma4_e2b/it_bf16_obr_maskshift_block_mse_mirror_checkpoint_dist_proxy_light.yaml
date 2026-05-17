@@ -1,0 +1,31 @@
+run:
+  name: gemma4_e2b_it_bf16_obr_maskshift_block_mse_mirror_checkpoint_dist_proxy_light
+  seed: 48
+
+pipeline:
+  - step: load
+    name: load_model
+    use: maskshift_block_mse_mirror_checkpoint
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+
+load:
+  maskshift_block_mse_mirror_checkpoint:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/logs/gemma4_e2b_it_bf16_obr_maskshift_block_mse_mirror_full_checkpoint_noeval/steps/save_checkpoint/model_state_dict.pt
+      strict: false
+
+eval:
+  dist_proxy_light:
+    method: distribution_proxy
+    profile: light
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
