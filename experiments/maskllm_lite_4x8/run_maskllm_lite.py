@@ -118,7 +118,7 @@ def main() -> int:
 
     baselines = evaluate_baselines(model, wrappers, val_batches, tokenizer, cfg, device=device, seed=seed)
     write_json(run_dir / "baselines.json", baselines)
-    apply_baseline_mask(wrappers, kind="wanda", seed=seed)
+    reset_to_initial_logits(wrappers)
 
     training_cfg = cfg.get("training", {})
     eval_cfg = cfg.get("eval", {})
@@ -474,6 +474,12 @@ def apply_baseline_mask(wrappers: list[MaskedLinear], *, kind: str, seed: int) -
         else:
             raise ValueError(f"Unsupported baseline kind: {kind!r}")
         wrapper.set_logits_from_grouped_mask(mask.to(wrapper.mask_logits.device), margin=1.0)
+
+
+@torch.no_grad()
+def reset_to_initial_logits(wrappers: list[MaskedLinear]) -> None:
+    for wrapper in wrappers:
+        wrapper.reset_to_initial_logits()
 
 
 def teacher_student_loss(

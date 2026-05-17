@@ -34,15 +34,22 @@ if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
 fi
 
 RUN_SMOKE=0
+RUN_AGGRESSIVE_SMOKE=0
 RUN_A=0
 RUN_B=0
+RUN_A_AGGRESSIVE=0
+RUN_B_AGGRESSIVE=0
 FORCE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --smoke) RUN_SMOKE=1 ;;
+    --aggressive-smoke) RUN_AGGRESSIVE_SMOKE=1 ;;
     --run-a) RUN_A=1 ;;
     --run-b) RUN_B=1 ;;
+    --run-a-aggressive) RUN_A_AGGRESSIVE=1 ;;
+    --run-b-aggressive) RUN_B_AGGRESSIVE=1 ;;
+    --aggressive) RUN_AGGRESSIVE_SMOKE=1; RUN_A_AGGRESSIVE=1; RUN_B_AGGRESSIVE=1 ;;
     --all) RUN_SMOKE=1; RUN_A=1; RUN_B=1 ;;
     --force) FORCE=1 ;;
     *)
@@ -53,7 +60,12 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "${RUN_SMOKE}" -eq 0 ] && [ "${RUN_A}" -eq 0 ] && [ "${RUN_B}" -eq 0 ]; then
+if [ "${RUN_SMOKE}" -eq 0 ] \
+  && [ "${RUN_AGGRESSIVE_SMOKE}" -eq 0 ] \
+  && [ "${RUN_A}" -eq 0 ] \
+  && [ "${RUN_B}" -eq 0 ] \
+  && [ "${RUN_A_AGGRESSIVE}" -eq 0 ] \
+  && [ "${RUN_B_AGGRESSIVE}" -eq 0 ]; then
   RUN_SMOKE=1
   RUN_A=1
   RUN_B=1
@@ -82,10 +94,18 @@ run_one() {
 if [ "${RUN_SMOKE}" -eq 1 ]; then
   run_one experiments/maskllm_lite_4x8/configs/e2b_smoke.yaml
 fi
+if [ "${RUN_AGGRESSIVE_SMOKE}" -eq 1 ]; then
+  run_one experiments/maskllm_lite_4x8/configs/e2b_aggressive_smoke.yaml
+fi
 if [ "${RUN_A}" -eq 1 ]; then
   run_one experiments/maskllm_lite_4x8/configs/e2b_downproj.yaml
 fi
 if [ "${RUN_B}" -eq 1 ]; then
   run_one experiments/maskllm_lite_4x8/configs/e2b_all_mlp.yaml
 fi
-
+if [ "${RUN_A_AGGRESSIVE}" -eq 1 ]; then
+  run_one experiments/maskllm_lite_4x8/configs/e2b_downproj_aggressive.yaml
+fi
+if [ "${RUN_B_AGGRESSIVE}" -eq 1 ]; then
+  run_one experiments/maskllm_lite_4x8/configs/e2b_all_mlp_aggressive.yaml
+fi

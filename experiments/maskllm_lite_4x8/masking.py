@@ -69,6 +69,11 @@ class MaskedLinear(nn.Module):
             init_mask_grouped.to(device=linear.weight.device, dtype=torch.bool),
             persistent=True,
         )
+        self.register_buffer(
+            "init_logits_grouped",
+            logits.detach().clone(),
+            persistent=True,
+        )
 
     @property
     def in_features(self) -> int:
@@ -149,6 +154,10 @@ class MaskedLinear(nn.Module):
         logits = margin * (2.0 * mask.to(torch.float32) - 1.0)
         logits = logits - logits.mean(dim=-1, keepdim=True)
         self.mask_logits.data.copy_(logits.to(device=self.mask_logits.device, dtype=self.mask_logits.dtype))
+
+    @torch.no_grad()
+    def reset_to_initial_logits(self) -> None:
+        self.mask_logits.data.copy_(self.init_logits_grouped.to(dtype=self.mask_logits.dtype))
 
     @torch.no_grad()
     def cleanup_logits(self, *, clamp_abs: float = 10.0) -> None:
