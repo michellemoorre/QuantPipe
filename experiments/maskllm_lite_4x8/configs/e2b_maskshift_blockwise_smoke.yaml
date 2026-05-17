@@ -6,7 +6,7 @@ model:
   hf_id: google/gemma-4-E2B-it
   dtype: bfloat16
   device: cuda
-  processor: auto
+  processor: tokenizer
 
 target:
   include_patterns:
