@@ -140,21 +140,24 @@ def main() -> int:
     selected_layers = select_layer_order(layers, cfg.get("blockwise", {}))
     if not selected_layers:
         raise RuntimeError("No transformer layers selected for blockwise MaskShift.")
+    selected_target_names = [name for index in selected_layers for name in layers[index]]
     write_json(
         run_dir / "target_modules.json",
         {
-            "modules": target_names,
+            "modules": selected_target_names,
+            "all_matching_module_count": len(target_names),
             "layers": {str(index): layers[index] for index in selected_layers},
         },
     )
     print(
-        f"[maskshift] selected {len(target_names)} modules across {len(selected_layers)} layers",
+        f"[maskshift] selected {len(selected_target_names)} modules across {len(selected_layers)} layers "
+        f"({len(target_names)} matching modules total)",
         flush=True,
     )
 
     rms = collect_activation_rms(
         model,
-        target_names,
+        selected_target_names,
         train_batches,
         tokenizer=tokenizer,
         device=device,
