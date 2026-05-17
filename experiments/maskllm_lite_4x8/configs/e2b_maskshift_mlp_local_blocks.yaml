@@ -28,7 +28,7 @@ mask:
 
 candidate:
   candidates_per_group: 8
-  no_op_margin: 0.0
+  no_op_margin: 0.35
   pair_gain_beta: 0.0
 
 wanda:
@@ -83,18 +83,18 @@ data:
 training:
   objective: mlp_output
   use_best_checkpoint: false
-  train_steps_per_layer: 80
+  train_steps_per_layer: 100
   micro_batch_size: 1
   grad_accum_steps: 4
-  lr: 0.003
+  lr: 0.006
   betas: [0.9, 0.999]
   eps: 1.0e-8
   weight_decay: 0.0
   grad_clip_norm: 1.0
-  tau_start: 2.0
-  tau_end: 0.2
+  tau_start: 1.0
+  tau_end: 0.1
   tau_schedule: linear
-  gumbel_noise_start: 0.5
+  gumbel_noise_start: 0.08
   gumbel_noise_end: 0.0
   gumbel_schedule: linear
   teacher_temperature: 2.0

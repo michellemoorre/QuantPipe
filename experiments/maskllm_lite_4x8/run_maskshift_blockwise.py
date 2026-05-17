@@ -337,6 +337,24 @@ def train_one_layer(
     initial.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_start", 2.0))))
     best = {"step": 0, "layer": layer_index, "logits": clone_logits(current), **initial}
     append_jsonl(metrics_path, {"phase": "eval", "layer": layer_index, "step": 0, **strip_tensors(best)})
+    if objective == "mlp_output":
+        print(
+            "[maskshift] "
+            f"layer={layer_index} step=0 "
+            f"nmse={initial['val_hard_local_nmse']:.6f} "
+            f"rel_rms={initial['val_hard_local_rel_rms']:.4f} "
+            f"cos={initial['val_hard_local_cosine']:.4f} "
+            f"change={initial.get('mask_change_rate_vs_init', 0.0):.4f}",
+            flush=True,
+        )
+    else:
+        print(
+            "[maskshift] "
+            f"layer={layer_index} step=0 val_kl={initial['val_hard_kl']:.6f} "
+            f"val_ppl={initial['val_hard_ppl']:.4f} "
+            f"change={initial.get('mask_change_rate_vs_init', 0.0):.4f}",
+            flush=True,
+        )
 
     for step in range(1, train_steps + 1):
         tau = schedule_value(
