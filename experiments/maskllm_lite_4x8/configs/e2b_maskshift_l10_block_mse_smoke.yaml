@@ -1,0 +1,80 @@
+run:
+  name: gemma4_e2b_maskshift_l10_block_mse_smoke
+  seed: 48
+
+model:
+  hf_id: google/gemma-4-E2B-it
+  dtype: bfloat16
+  device: cuda
+  processor: tokenizer
+
+target:
+  include_patterns:
+    - "*.self_attn.q_proj"
+    - "*.self_attn.k_proj"
+    - "*.self_attn.v_proj"
+    - "*.self_attn.o_proj"
+    - "*.mlp.gate_proj"
+    - "*.mlp.up_proj"
+    - "*.mlp.down_proj"
+  exclude_patterns:
+    - "lm_head"
+    - "*.embed_tokens"
+  require_in_features_multiple_of: 8
+
+blockwise:
+  layer_indices: [10]
+
+mask:
+  group_size: 8
+  keep: 4
+  logit_dtype: float32
+
+candidate:
+  candidates_per_group: 8
+  no_op_margin: 0.35
+  pair_gain_beta: 0.0
+
+d_transform:
+  enabled: false
+
+wanda:
+  max_sequences: 8
+  micro_batch_size: 1
+
+data:
+  seq_len: 128
+  sources:
+    - name: wikitext2_raw
+      kind: hf
+      dataset: wikitext2-raw
+      train_split: train
+      val_split: validation
+      sample_mode: joined_random_windows
+      train_sequences: 8
+      val_sequences: 4
+
+training:
+  objective: block_output_mse
+  mask_optimizer: adamw
+  use_best_checkpoint: true
+  train_steps_per_layer: 1
+  micro_batch_size: 1
+  grad_accum_steps: 1
+  lr: 0.0015
+  grad_clip_norm: 1.0
+  tau_start: 1.0
+  tau_end: 1.0
+  tau_schedule: linear
+  gumbel_noise_start: 0.0
+  gumbel_noise_end: 0.0
+  gumbel_schedule: linear
+  logit_clamp_abs: 10.0
+  eval_every: 1
+  amp_dtype: bfloat16
+
+eval:
+  micro_batch_size: 1
+  max_sequences: 2
+  final_max_sequences: 2
+  include_soft_local_eval: true
