@@ -143,6 +143,7 @@ def main() -> int:
         mask_parameters(wrappers),
         lr=float(training_cfg.get("lr", 3e-3)),
         betas=tuple(training_cfg.get("betas", [0.9, 0.999])),
+        eps=float(training_cfg.get("eps", 1e-8)),
         weight_decay=float(training_cfg.get("weight_decay", 0.0)),
     )
     iterator = BatchIterator(train_batches, seed=seed + 404)

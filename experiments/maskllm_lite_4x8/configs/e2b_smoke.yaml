@@ -20,7 +20,7 @@ target:
 mask:
   group_size: 8
   keep: 4
-  logit_dtype: float16
+  logit_dtype: float32
   bisection_iters: 10
 
 wanda:
@@ -51,6 +51,7 @@ training:
   grad_accum_steps: 1
   lr: 0.003
   betas: [0.9, 0.999]
+  eps: 1.0e-8
   weight_decay: 0.0
   grad_clip_norm: 1.0
   tau_start: 2.0
@@ -71,4 +72,3 @@ eval:
 export:
   save_logits: true
   save_mask_bool: false
-
