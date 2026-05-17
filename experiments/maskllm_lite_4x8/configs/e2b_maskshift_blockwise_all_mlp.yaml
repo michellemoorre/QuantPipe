@@ -28,8 +28,8 @@ mask:
 
 candidate:
   candidates_per_group: 8
-  no_op_margin: 0.5
-  pair_gain_beta: 0.05
+  no_op_margin: 0.0
+  pair_gain_beta: 0.0
 
 wanda:
   max_sequences: 256
@@ -81,18 +81,18 @@ data:
       val_sequences: 32
 
 training:
-  train_steps_per_layer: 30
+  train_steps_per_layer: 40
   micro_batch_size: 1
   grad_accum_steps: 4
-  lr: 0.001
+  lr: 0.003
   betas: [0.9, 0.999]
   eps: 1.0e-8
   weight_decay: 0.0
   grad_clip_norm: 1.0
-  tau_start: 2.5
-  tau_end: 0.3
+  tau_start: 2.0
+  tau_end: 0.2
   tau_schedule: linear
-  gumbel_noise_start: 0.03
+  gumbel_noise_start: 1.0
   gumbel_noise_end: 0.0
   gumbel_schedule: linear
   teacher_temperature: 2.0
