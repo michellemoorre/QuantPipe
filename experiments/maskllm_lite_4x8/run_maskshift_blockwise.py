@@ -5,6 +5,7 @@ import argparse
 import gc
 import json
 import re
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,10 @@ from typing import Any
 
 import torch
 from safetensors.torch import save_file
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from experiments.maskllm_lite_4x8.data import collate_token_batches, load_data_mixture
 from experiments.maskllm_lite_4x8.masking import (
