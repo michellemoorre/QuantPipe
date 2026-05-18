@@ -20,6 +20,7 @@ from pipeline.evaluation.distribution_proxy import (
     compute_position_metrics_from_teacher_entry,
     load_distribution_prompt_records,
     resolve_distribution_proxy_config,
+    run_distribution_proxy_eval,
 )
 from pipeline.steps.eval import eval_step
 
@@ -262,6 +263,56 @@ def test_teacher_cache_roundtrip(tmp_path: Path) -> None:
     assert loaded["meta"]["n_prompts"] == 1
     torch.testing.assert_close(loaded["entries"][0]["top_logp"], entry["top_logp"])
     assert _load_teacher_cache(path=path, cache_key="other") is None
+
+
+def test_distribution_proxy_teacher_cache_hit_skips_teacher_load(tmp_path: Path, monkeypatch) -> None:
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text(
+        json.dumps({"id": "p0", "slice": "synthetic", "input_ids": [1, 2]}) + "\n",
+        encoding="utf-8",
+    )
+    load_calls = {"count": 0}
+
+    def fake_load_hf_model(**_kwargs):
+        load_calls["count"] += 1
+        return SimpleNamespace(), TinyProxyLM(), "fake-token"
+
+    monkeypatch.setattr("pipeline.steps.load._load_hf_model", fake_load_hf_model)
+    config = {
+        "teacher": {"hf_id": "fake-teacher", "dtype": "float32"},
+        "data": {"prompt_file": str(prompt_file)},
+        "generation": {"path_length": 2, "stop_token_ids": []},
+        "metrics": {"top_k": 3, "compute_lcp": False},
+        "teacher_cache": {"dir": str(tmp_path / "teacher-cache")},
+    }
+
+    first = run_distribution_proxy_eval(
+        candidate_model=TinyProxyLM(),
+        tokenizer=RenderingTokenizer(),
+        processor=None,
+        config=config,
+        device="cpu",
+        seed=7,
+    )
+    assert first["teacher"]["cache_hit"] is False
+    assert load_calls["count"] == 1
+
+    def fail_load_hf_model(**_kwargs):
+        raise AssertionError("teacher should not be loaded on cache hit")
+
+    monkeypatch.setattr("pipeline.steps.load._load_hf_model", fail_load_hf_model)
+    second = run_distribution_proxy_eval(
+        candidate_model=TinyProxyLM(),
+        tokenizer=RenderingTokenizer(),
+        processor=None,
+        config=config,
+        device="cpu",
+        seed=7,
+    )
+
+    assert second["teacher"]["cache_hit"] is True
+    assert second["results"]["config"]["teacher_cache"]["hit"] is True
+    assert second["metrics"] == pytest.approx(first["metrics"])
 
 
 def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> None:
