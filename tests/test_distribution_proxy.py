@@ -53,6 +53,10 @@ class RenderingTokenizer:
         assert messages[-1]["role"] == "user"
         return {"input_ids": [11, 12, 13]}
 
+    def encode(self, token, add_special_tokens=False):
+        del token, add_special_tokens
+        return []
+
 
 def _artifacts(tmp_path: Path) -> StepArtifacts:
     step_dir = tmp_path / "run" / "steps" / "eval"
