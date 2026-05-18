@@ -62,6 +62,7 @@ from experiments.maskllm_lite_4x8.run_maskllm_lite import (
 )
 from obr_standalone.backends._pcg_hvp_helpers import resolve_preconditioner_inv
 from obr_standalone.backends.eoq_joint1_core import _pcg_delta
+from obr_standalone.obr_math import hessian_nm_pruning
 
 
 LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
@@ -138,6 +139,22 @@ def main() -> int:
         processor=processor,
         seed=seed,
     )
+    fixed_hessian_cfg = resolve_fixed_hessian_config(cfg)
+    fixed_hessian_batches = None
+    fixed_hessian_snapshot = None
+    if fixed_hessian_cfg is not None:
+        fixed_hessian_batches, _unused_val, fixed_hessian_snapshot = load_data_mixture(
+            fixed_hessian_cfg["data"],
+            tokenizer=tokenizer,
+            processor=processor,
+            seed=seed + 271828,
+        )
+        write_json(run_dir / "fixed_hessian_data_snapshot.json", fixed_hessian_snapshot)
+        print(
+            f"[maskshift] fixed_hessian train={len(fixed_hessian_batches)} "
+            f"seq_len={fixed_hessian_snapshot['seq_len']}",
+            flush=True,
+        )
     write_json(run_dir / "data_snapshot.json", data_snapshot)
     print(
         f"[maskshift] data train={len(train_batches)} val={len(val_batches)} seq_len={data_snapshot['seq_len']}",
@@ -180,7 +197,39 @@ def main() -> int:
 
     for layer_position, layer_index in enumerate(selected_layers):
         names = layers[layer_index]
-        current = wrap_candidate_layer(model, names, rms, cfg)
+        fixed_hessians = None
+        init_masks = None
+        if fixed_hessian_cfg is not None:
+            block_module = get_block_module_for_names(model, names)
+            fixed_hessians = collect_fixed_block_hessians(
+                model,
+                block_module=block_module,
+                target_names=names,
+                completed=completed,
+                batches=fixed_hessian_batches or [],
+                tokenizer=tokenizer,
+                device=device,
+                amp_dtype=resolve_amp_dtype(cfg.get("training", {}).get("amp_dtype")),
+                max_sequences=int(fixed_hessian_cfg.get("max_sequences", len(fixed_hessian_batches or []))),
+                micro_batch_size=int(fixed_hessian_cfg.get("micro_batch_size", 1)),
+                percdamp=float(fixed_hessian_cfg.get("percdamp", cfg.get("training", {}).get("envelope_pcg", {}).get("percdamp", 0.01))),
+                max_tokens=fixed_hessian_cfg.get("max_hessian_tokens"),
+            )
+            if str(fixed_hessian_cfg.get("init_mask", "schur")).lower() == "schur":
+                init_masks = build_schur_init_masks(
+                    model,
+                    target_names=names,
+                    hessians=fixed_hessians,
+                    group_size=int(cfg.get("mask", {}).get("group_size", 8)),
+                    keep=int(cfg.get("mask", {}).get("keep", 4)),
+                    row_chunk=int(fixed_hessian_cfg.get("schur_row_chunk", 512)),
+                )
+            write_json(
+                run_dir / f"layer_{layer_index:03d}_fixed_hessian.json",
+                fixed_hessian_summary(fixed_hessians, init_masks=init_masks),
+            )
+
+        current = wrap_candidate_layer(model, names, rms, cfg, init_masks_by_name=init_masks)
         write_json(
             run_dir / f"layer_{layer_index:03d}_masked_modules.json",
             {"modules": [asdict(wrapper.summary()) for wrapper in current]},
@@ -203,6 +252,7 @@ def main() -> int:
             seed=seed + 100003 * (layer_position + 1),
             layer_index=layer_index,
             metrics_path=metrics_path,
+            fixed_envelope_hessians=fixed_hessians,
         )
         restore_candidate_logits(current, layer_best["logits"])
         fixed = freeze_current_layer(model, current)
@@ -290,6 +340,177 @@ def select_layer_order(layers: dict[int, list[str]], block_cfg: dict[str, Any]) 
     return selected
 
 
+def resolve_fixed_hessian_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    raw = cfg.get("fixed_hessian")
+    if raw is None:
+        raw = cfg.get("training", {}).get("fixed_hessian")
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("fixed_hessian must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+    if "data" not in raw:
+        raise ValueError("fixed_hessian.enabled=true requires fixed_hessian.data.")
+    return dict(raw)
+
+
+def get_block_module_for_names(model: torch.nn.Module, target_names: list[str]) -> torch.nn.Module:
+    block_paths: set[str] = set()
+    for name in target_names:
+        match = LAYER_RE.search(name)
+        if match is None:
+            raise ValueError(f"Cannot infer transformer block from module name: {name}")
+        block_paths.add(name[: match.end() - 1])
+    if len(block_paths) != 1:
+        raise ValueError(f"Expected one transformer block for current names, got {sorted(block_paths)}")
+    return get_module(model, next(iter(block_paths)))
+
+
+@torch.no_grad()
+def collect_fixed_block_hessians(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    target_names: list[str],
+    completed: list[FixedMaskedLinear],
+    batches: list[dict[str, Any]],
+    tokenizer: Any,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    max_sequences: int,
+    micro_batch_size: int,
+    percdamp: float,
+    max_tokens: Any,
+) -> dict[str, torch.Tensor]:
+    stats: dict[str, dict[str, Any]] = {}
+    for name in target_names:
+        module = get_module(model, name)
+        if not isinstance(module, torch.nn.Linear):
+            raise TypeError(f"{name} is not a torch.nn.Linear.")
+        stats[name] = {
+            "xtx": torch.zeros(
+                module.in_features,
+                module.in_features,
+                device=device,
+                dtype=torch.float32,
+            ),
+            "count": 0,
+        }
+
+    active_attention_mask: dict[str, torch.Tensor | None] = {"value": None}
+
+    def make_hook(module_name: str):
+        def hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
+            if not inputs:
+                return
+            x = inputs[0]
+            if not torch.is_tensor(x):
+                return
+            flat = flatten_envelope_input(
+                x,
+                attention_mask=active_attention_mask["value"],
+                max_tokens=max_tokens,
+            )
+            if flat.numel() == 0:
+                return
+            payload = stats[module_name]
+            payload["xtx"].add_(flat.t().matmul(flat))
+            payload["count"] = int(payload["count"]) + int(flat.shape[0])
+
+        return hook
+
+    handles = [get_module(model, name).register_forward_pre_hook(make_hook(name)) for name in target_names]
+    set_model_cache(model, enabled=False)
+    try:
+        limit = min(int(max_sequences), len(batches))
+        for start in range(0, limit, max(int(micro_batch_size), 1)):
+            items = batches[start : start + max(int(micro_batch_size), 1)]
+            batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+            active_attention_mask["value"] = batch.get("attention_mask")
+            set_mask_mode(completed, "hard")
+            with amp_context(batch=batch, amp_dtype=amp_dtype):
+                model_forward(model, batch)
+    finally:
+        active_attention_mask["value"] = None
+        for handle in handles:
+            handle.remove()
+
+    hessians: dict[str, torch.Tensor] = {}
+    for name, payload in stats.items():
+        count = int(payload["count"])
+        if count <= 0:
+            raise RuntimeError(f"Collected zero fixed-H tokens for {name}.")
+        hessians[name] = finalize_envelope_hessian(
+            payload["xtx"],
+            count=count,
+            percdamp=float(percdamp),
+        )
+    return hessians
+
+
+@torch.no_grad()
+def build_schur_init_masks(
+    model: torch.nn.Module,
+    *,
+    target_names: list[str],
+    hessians: dict[str, torch.Tensor],
+    group_size: int,
+    keep: int,
+    row_chunk: int,
+) -> dict[str, torch.Tensor]:
+    masks: dict[str, torch.Tensor] = {}
+    prune_n = int(group_size) - int(keep)
+    for name in target_names:
+        module = get_module(model, name)
+        if not isinstance(module, torch.nn.Linear):
+            raise TypeError(f"{name} is not a torch.nn.Linear.")
+        weight = module.weight.detach().float()
+        H = hessians[name].to(device=weight.device, dtype=torch.float32)
+        mask_flat = hessian_nm_pruning(
+            weight,
+            H,
+            prune_n=prune_n,
+            prune_m=int(group_size),
+            score_mode="schur",
+            row_chunk=int(row_chunk),
+            dtype=torch.float32,
+        )
+        masks[name] = mask_flat.bool().reshape(module.out_features, module.in_features // int(group_size), int(group_size))
+    return masks
+
+
+def fixed_hessian_summary(
+    hessians: dict[str, torch.Tensor] | None,
+    *,
+    init_masks: dict[str, torch.Tensor] | None,
+) -> dict[str, Any]:
+    if hessians is None:
+        return {"enabled": False}
+    modules: dict[str, Any] = {}
+    for name, H in sorted(hessians.items()):
+        diag = H.diagonal().detach().float()
+        payload: dict[str, Any] = {
+            "shape": list(H.shape),
+            "diag_mean": float(diag.mean().item()),
+            "diag_min": float(diag.min().item()),
+            "diag_max": float(diag.max().item()),
+        }
+        if init_masks is not None and name in init_masks:
+            mask = init_masks[name].detach().to(torch.bool)
+            payload.update(
+                {
+                    "init_mask_keep_frac": float(mask.float().mean().item()),
+                    "init_mask_min_keep_per_group": float(mask.sum(dim=-1).min().item()),
+                    "init_mask_max_keep_per_group": float(mask.sum(dim=-1).max().item()),
+                }
+            )
+        modules[name] = payload
+    return {"enabled": True, "modules": modules}
+
+
 def attach_d_transform_if_enabled(
     current: list[CandidateSwapMaskedLinear],
     cfg: dict[str, Any],
@@ -374,6 +595,8 @@ def wrap_candidate_layer(
     target_names: list[str],
     rms: dict[str, torch.Tensor],
     cfg: dict[str, Any],
+    *,
+    init_masks_by_name: dict[str, torch.Tensor] | None = None,
 ) -> list[CandidateSwapMaskedLinear]:
     mask_cfg = cfg.get("mask", {})
     candidate_cfg = cfg.get("candidate", {})
@@ -392,7 +615,15 @@ def wrap_candidate_layer(
         weight = linear.weight.detach()
         rms_device = rms[name].to(device=weight.device, dtype=torch.float32)
         score = weight.abs().float() * rms_device.reshape(1, -1)
-        mask = make_grouped_topk_mask(score, group_size=group_size, keep=keep)
+        if init_masks_by_name is not None and name in init_masks_by_name:
+            mask = init_masks_by_name[name].to(device=weight.device, dtype=torch.bool)
+            expected = (linear.out_features, linear.in_features // group_size, group_size)
+            if tuple(mask.shape) != expected:
+                raise ValueError(f"{name}: external init mask shape {tuple(mask.shape)} != {expected}")
+            if not torch.all(mask.sum(dim=-1) == keep):
+                raise ValueError(f"{name}: external init mask is not {keep}:{group_size}.")
+        else:
+            mask = make_grouped_topk_mask(score, group_size=group_size, keep=keep)
         score_grouped = score.reshape(linear.out_features, linear.in_features // group_size, group_size)
         wrapper = CandidateSwapMaskedLinear(
             name=name,
@@ -425,6 +656,7 @@ def train_one_layer(
     seed: int,
     layer_index: int,
     metrics_path: Path,
+    fixed_envelope_hessians: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     training_cfg = cfg.get("training", {})
     d_transform = attach_d_transform_if_enabled(current, cfg, device=device)
@@ -467,6 +699,15 @@ def train_one_layer(
     envelope_pcg_cfg = resolve_envelope_pcg_config(training_cfg)
     if envelope_pcg_cfg is not None and objective not in BLOCK_OUTPUT_OBJECTIVES:
         raise ValueError("training.envelope_pcg currently supports only block output objectives.")
+    if fixed_envelope_hessians is not None and (
+        envelope_pcg_cfg is None
+        or not bool(envelope_pcg_cfg.get("accumulate_hessian_over_grad_accum", False))
+        or objective not in BLOCK_OUTPUT_OBJECTIVES
+    ):
+        raise ValueError(
+            "fixed_envelope_hessians requires block output objective and "
+            "training.envelope_pcg.accumulate_hessian_over_grad_accum=true."
+        )
     use_best_checkpoint = bool(training_cfg.get("use_best_checkpoint", not local_objective))
     metric_key = "val_hard_local_nmse" if local_objective else "val_hard_kl"
     mlp_module = get_current_mlp_module(model, current) if objective == "mlp_output" else None
@@ -549,16 +790,29 @@ def train_one_layer(
                 collate_token_batches(iterator.next(micro_batch_size), tokenizer=tokenizer, device=device)
                 for _ in range(grad_accum_steps)
             ]
-            parts = block_teacher_student_loss_envelope_pcg_accumulated(
-                model,
-                block_module=block_module,
-                completed=completed,
-                current=current,
-                batches=batches,
-                tau=tau,
-                amp_dtype=amp_dtype,
-                envelope_cfg=envelope_pcg_cfg,
-            )
+            if fixed_envelope_hessians is not None:
+                parts = block_teacher_student_loss_fixed_hessian_envelope_pcg_accumulated(
+                    model,
+                    block_module=block_module,
+                    completed=completed,
+                    current=current,
+                    batches=batches,
+                    tau=tau,
+                    amp_dtype=amp_dtype,
+                    envelope_cfg=envelope_pcg_cfg,
+                    hessians=fixed_envelope_hessians,
+                )
+            else:
+                parts = block_teacher_student_loss_envelope_pcg_accumulated(
+                    model,
+                    block_module=block_module,
+                    completed=completed,
+                    current=current,
+                    batches=batches,
+                    tau=tau,
+                    amp_dtype=amp_dtype,
+                    envelope_cfg=envelope_pcg_cfg,
+                )
             train_kl_sum += float(parts["kl_sum"])
             train_tokens += float(parts["token_count"])
             for key, value in parts.items():
@@ -1131,6 +1385,98 @@ def block_teacher_student_loss_envelope_pcg_accumulated(
         "token_count": token_count,
         "envelope_capture_s": capture_s,
         "envelope_hessian_s": hessian_s,
+        "envelope_pcg_s": pcg_s,
+        "envelope_student_forward_s": student_forward_s,
+        "envelope_pcg_calls": float(len(current)),
+        "envelope_accumulated_microbatches": float(len(records)),
+    }
+
+
+def block_teacher_student_loss_fixed_hessian_envelope_pcg_accumulated(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batches: list[dict[str, torch.Tensor]],
+    tau: float,
+    amp_dtype: torch.dtype | None,
+    envelope_cfg: dict[str, Any],
+    hessians: dict[str, torch.Tensor],
+) -> dict[str, float]:
+    records: list[dict[str, Any]] = []
+    capture_s = 0.0
+    for batch in batches:
+        capture_start = timed_start()
+        block_inputs, block_kwargs, teacher_output = capture_dense_module_io(
+            model,
+            module=block_module,
+            completed=completed,
+            current=current,
+            batch=batch,
+            amp_dtype=amp_dtype,
+        )
+        capture_s += timed_elapsed(capture_start)
+        records.append(
+            {
+                "batch": batch,
+                "block_inputs": block_inputs,
+                "block_kwargs": block_kwargs,
+                "teacher_output": teacher_output,
+            }
+        )
+
+    pcg_s = 0.0
+    corrections: dict[str, torch.Tensor] = {}
+    for wrapper in current:
+        if wrapper.name not in hessians:
+            raise RuntimeError(f"Missing fixed envelope Hessian for {wrapper.name}.")
+        pcg_start = timed_start()
+        W = wrapper.linear.weight.detach().float()
+        H = hessians[wrapper.name].to(device=W.device, dtype=torch.float32)
+        preconditioner_inv = resolve_preconditioner_inv(H, str(envelope_cfg["preconditioner"]))
+        mask = wrapper.hard_mask_flat().to(device=W.device, dtype=torch.bool)
+        with torch.no_grad():
+            delta = _pcg_delta(
+                W,
+                H,
+                mask,
+                pcg_iters=int(envelope_cfg["pcg_iters"]),
+                preconditioner_inv=preconditioner_inv,
+                row_batch_size=int(envelope_cfg["row_batch_size"]),
+            )
+        corrections[wrapper.name] = delta.to(device=wrapper.linear.weight.device, dtype=wrapper.linear.weight.dtype)
+        pcg_s += timed_elapsed(pcg_start)
+        del preconditioner_inv, delta
+
+    set_tau(current, tau)
+    set_mask_mode(current, "soft_st")
+    student_forward_s = 0.0
+    kl_sum = 0.0
+    token_count = 0.0
+    with temporary_corrected_weights(current, corrections):
+        for record in records:
+            forward_start = timed_start()
+            with amp_context(batch=record["batch"], amp_dtype=amp_dtype):
+                student_raw = block_module(*record["block_inputs"], **record["block_kwargs"])
+            student_output = first_tensor_output(student_raw)
+            loss, stats = local_output_loss(
+                teacher_output=record["teacher_output"],
+                student_output=student_output,
+                attention_mask=record["batch"].get("attention_mask"),
+                prefix="train",
+            )
+            student_forward_s += timed_elapsed(forward_start)
+            (loss / float(max(len(records), 1))).backward()
+            kl_sum += float(stats["train_local_nmse_sum"])
+            token_count += float(stats["train_local_token_count"])
+
+    return {
+        "kl_sum": kl_sum,
+        "token_count": token_count,
+        "fixed_hessian": 1.0,
+        "envelope_capture_s": capture_s,
+        "envelope_hessian_s": 0.0,
         "envelope_pcg_s": pcg_s,
         "envelope_student_forward_s": student_forward_s,
         "envelope_pcg_calls": float(len(current)),
