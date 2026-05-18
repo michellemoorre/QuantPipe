@@ -726,6 +726,8 @@ def train_one_layer(
         max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
         objective=objective,
         current_mode="hard",
+        fixed_envelope_hessians=fixed_envelope_hessians,
+        envelope_pcg_cfg=envelope_pcg_cfg,
     )
     initial.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_start", 2.0))))
     initial.update(d_transform_diagnostics(d_transform))
@@ -942,6 +944,8 @@ def train_one_layer(
                 max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
                 objective=objective,
                 current_mode="hard",
+                fixed_envelope_hessians=fixed_envelope_hessians,
+                envelope_pcg_cfg=envelope_pcg_cfg,
             )
             if local_objective and bool(eval_cfg.get("include_soft_local_eval", True)):
                 soft_metrics = evaluate_layer_objective(
@@ -957,6 +961,8 @@ def train_one_layer(
                     max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
                     objective=objective,
                     current_mode="soft",
+                    fixed_envelope_hessians=fixed_envelope_hessians,
+                    envelope_pcg_cfg=envelope_pcg_cfg,
                 )
                 metrics.update({key.replace("val_hard_", "val_soft_"): value for key, value in soft_metrics.items()})
             metrics.update(candidate_diagnostics(current, tau=tau))
@@ -1007,6 +1013,8 @@ def train_one_layer(
         max_sequences=int(eval_cfg.get("max_sequences", len(val_batches))),
         objective=objective,
         current_mode="hard",
+        fixed_envelope_hessians=fixed_envelope_hessians,
+        envelope_pcg_cfg=envelope_pcg_cfg,
     )
     final_metrics.update(candidate_diagnostics(current, tau=float(training_cfg.get("tau_end", 0.2))))
     final_metrics.update(d_transform_diagnostics(d_transform))
@@ -1089,6 +1097,8 @@ def evaluate_layer_objective(
     max_sequences: int,
     objective: str,
     current_mode: str,
+    fixed_envelope_hessians: dict[str, torch.Tensor] | None = None,
+    envelope_pcg_cfg: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     if objective == "mlp_output":
         if mlp_module is None:
@@ -1108,6 +1118,23 @@ def evaluate_layer_objective(
     if objective in BLOCK_OUTPUT_OBJECTIVES:
         if block_module is None:
             raise RuntimeError("block_module is required for block output objective.")
+        if fixed_envelope_hessians is not None:
+            if envelope_pcg_cfg is None:
+                raise RuntimeError("fixed envelope eval requires envelope_pcg_cfg.")
+            return evaluate_block_local_fixed_hessian_envelope_pcg(
+                model,
+                block_module=block_module,
+                completed=completed,
+                current=current,
+                hessians=fixed_envelope_hessians,
+                envelope_cfg=envelope_pcg_cfg,
+                val_batches=val_batches,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                device=device,
+                max_sequences=max_sequences,
+                current_mode=current_mode,
+            )
         return evaluate_block_local(
             model,
             block_module=block_module,
@@ -1426,28 +1453,11 @@ def block_teacher_student_loss_fixed_hessian_envelope_pcg_accumulated(
             }
         )
 
-    pcg_s = 0.0
-    corrections: dict[str, torch.Tensor] = {}
-    for wrapper in current:
-        if wrapper.name not in hessians:
-            raise RuntimeError(f"Missing fixed envelope Hessian for {wrapper.name}.")
-        pcg_start = timed_start()
-        W = wrapper.linear.weight.detach().float()
-        H = hessians[wrapper.name].to(device=W.device, dtype=torch.float32)
-        preconditioner_inv = resolve_preconditioner_inv(H, str(envelope_cfg["preconditioner"]))
-        mask = wrapper.hard_mask_flat().to(device=W.device, dtype=torch.bool)
-        with torch.no_grad():
-            delta = _pcg_delta(
-                W,
-                H,
-                mask,
-                pcg_iters=int(envelope_cfg["pcg_iters"]),
-                preconditioner_inv=preconditioner_inv,
-                row_batch_size=int(envelope_cfg["row_batch_size"]),
-            )
-        corrections[wrapper.name] = delta.to(device=wrapper.linear.weight.device, dtype=wrapper.linear.weight.dtype)
-        pcg_s += timed_elapsed(pcg_start)
-        del preconditioner_inv, delta
+    corrections, pcg_s = build_fixed_envelope_corrections(
+        current,
+        hessians=hessians,
+        envelope_cfg=envelope_cfg,
+    )
 
     set_tau(current, tau)
     set_mask_mode(current, "soft_st")
@@ -1482,6 +1492,37 @@ def block_teacher_student_loss_fixed_hessian_envelope_pcg_accumulated(
         "envelope_pcg_calls": float(len(current)),
         "envelope_accumulated_microbatches": float(len(records)),
     }
+
+
+@torch.no_grad()
+def build_fixed_envelope_corrections(
+    current: list[CandidateSwapMaskedLinear],
+    *,
+    hessians: dict[str, torch.Tensor],
+    envelope_cfg: dict[str, Any],
+) -> tuple[dict[str, torch.Tensor], float]:
+    pcg_s = 0.0
+    corrections: dict[str, torch.Tensor] = {}
+    for wrapper in current:
+        if wrapper.name not in hessians:
+            raise RuntimeError(f"Missing fixed envelope Hessian for {wrapper.name}.")
+        pcg_start = timed_start()
+        W = wrapper.linear.weight.detach().float()
+        H = hessians[wrapper.name].to(device=W.device, dtype=torch.float32)
+        preconditioner_inv = resolve_preconditioner_inv(H, str(envelope_cfg["preconditioner"]))
+        mask = wrapper.hard_mask_flat().to(device=W.device, dtype=torch.bool)
+        delta = _pcg_delta(
+            W,
+            H,
+            mask,
+            pcg_iters=int(envelope_cfg["pcg_iters"]),
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=int(envelope_cfg["row_batch_size"]),
+        )
+        corrections[wrapper.name] = delta.to(device=wrapper.linear.weight.device, dtype=wrapper.linear.weight.dtype)
+        pcg_s += timed_elapsed(pcg_start)
+        del preconditioner_inv, delta
+    return corrections, pcg_s
 
 
 def resolve_envelope_pcg_config(training_cfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -1591,6 +1632,82 @@ def evaluate_block_local(
     prefix = "val_hard" if current_mode == "hard" else f"val_{current_mode}"
     result = totals.to_metrics(prefix=prefix)
     result[f"{prefix}_sequence_count"] = float(limit)
+    return result
+
+
+@torch.no_grad()
+def evaluate_block_local_fixed_hessian_envelope_pcg(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    hessians: dict[str, torch.Tensor],
+    envelope_cfg: dict[str, Any],
+    val_batches: list[dict[str, Any]],
+    tokenizer: Any,
+    cfg: dict[str, Any],
+    device: torch.device,
+    max_sequences: int,
+    current_mode: str,
+) -> dict[str, float]:
+    eval_cfg = cfg.get("eval", {})
+    micro_batch_size = int(eval_cfg.get("micro_batch_size", 1))
+    amp_dtype = resolve_amp_dtype(cfg.get("training", {}).get("amp_dtype"))
+    totals = LocalOutputTotals()
+    limit = min(max_sequences, len(val_batches))
+    records: list[dict[str, Any]] = []
+    capture_s = 0.0
+    for start in range(0, limit, micro_batch_size):
+        items = val_batches[start : start + micro_batch_size]
+        batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+        capture_start = timed_start()
+        block_inputs, block_kwargs, teacher_output = capture_dense_module_io(
+            model,
+            module=block_module,
+            completed=completed,
+            current=current,
+            batch=batch,
+            amp_dtype=amp_dtype,
+        )
+        capture_s += timed_elapsed(capture_start)
+        records.append(
+            {
+                "batch": batch,
+                "block_inputs": block_inputs,
+                "block_kwargs": block_kwargs,
+                "teacher_output": teacher_output,
+            }
+        )
+
+    corrections, pcg_s = build_fixed_envelope_corrections(
+        current,
+        hessians=hessians,
+        envelope_cfg=envelope_cfg,
+    )
+    student_forward_s = 0.0
+    with temporary_corrected_weights(current, corrections):
+        for record in records:
+            batch = record["batch"]
+            set_gumbel_scale(current, 0.0)
+            set_mask_mode(current, current_mode)
+            forward_start = timed_start()
+            with amp_context(batch=batch, amp_dtype=amp_dtype):
+                student_raw = block_module(*record["block_inputs"], **record["block_kwargs"])
+            student_forward_s += timed_elapsed(forward_start)
+            student_output = first_tensor_output(student_raw)
+            totals.add(
+                teacher_output=record["teacher_output"],
+                student_output=student_output,
+                attention_mask=batch.get("attention_mask"),
+            )
+    prefix = "val_hard" if current_mode == "hard" else f"val_{current_mode}"
+    result = totals.to_metrics(prefix=prefix)
+    result[f"{prefix}_sequence_count"] = float(limit)
+    result[f"{prefix}_fixed_hessian"] = 1.0
+    result[f"{prefix}_envelope_pcg_s"] = pcg_s
+    result[f"{prefix}_envelope_capture_s"] = capture_s
+    result[f"{prefix}_envelope_student_forward_s"] = student_forward_s
     return result
 
 
