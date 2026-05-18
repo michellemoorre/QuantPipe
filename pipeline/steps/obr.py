@@ -2159,7 +2159,7 @@ def _propagate_obr_layer_samples(
 
     next_samples: list[Any] = []
     batches = _chunked_compatible_obr_samples(samples, batch_size)
-    with torch.inference_mode():
+    with torch.no_grad():
         for chunk in log.progress(batches, progress_label, total=len(batches)):
             batched_sample = _collate_obr_layer_samples(chunk)
             output, updated_kwargs = forward_layer_sample_with_kwargs(
@@ -2352,7 +2352,7 @@ def _run_standalone_group(
     collect_batches = len(sample_batches)
     collect_start = time.perf_counter()
     try:
-        with torch.inference_mode():
+        with torch.no_grad():
             for sample_batch in log.progress(
                 sample_batches,
                 f"obr collect L{layer_index} G{group_index}",
