@@ -2034,13 +2034,22 @@ def _collate_obr_layer_samples(samples: list[Any]) -> Any:
             raise ValueError("Cannot batch OBR samples with different attention mask keys.")
 
     return sample_cls(
-        hidden_state=_collate_obr_values([sample.hidden_state for sample in samples]),
+        hidden_state=_collate_obr_values(
+            [sample.hidden_state for sample in samples],
+            stack_nonleading_tensors=True,
+        ),
         args_tail=tuple(
-            _collate_obr_values([sample.args_tail[index] for sample in samples])
+            _collate_obr_values(
+                [sample.args_tail[index] for sample in samples],
+                stack_nonleading_tensors=True,
+            )
             for index in range(args_len)
         ),
         kwargs={
-            key: _collate_obr_values([sample.kwargs[key] for sample in samples])
+            key: _collate_obr_values(
+                [sample.kwargs[key] for sample in samples],
+                stack_nonleading_tensors=True,
+            )
             for key in first.kwargs
         },
         position_embeddings_by_type={
@@ -2051,11 +2060,14 @@ def _collate_obr_layer_samples(samples: list[Any]) -> Any:
             key: _collate_obr_values([sample.attention_mask_by_type[key] for sample in samples])
             for key in first.attention_mask_by_type
         },
-        per_layer_inputs=_collate_obr_values([sample.per_layer_inputs for sample in samples]),
+        per_layer_inputs=_collate_obr_values(
+            [sample.per_layer_inputs for sample in samples],
+            stack_nonleading_tensors=True,
+        ),
     )
 
 
-def _collate_obr_values(values: list[Any]) -> Any:
+def _collate_obr_values(values: list[Any], *, stack_nonleading_tensors: bool = False) -> Any:
     import torch
 
     first = values[0]
@@ -2072,32 +2084,46 @@ def _collate_obr_values(values: list[Any]) -> Any:
             return first
         if all(value.shape == first.shape and int(value.shape[0]) == 1 for value in values):
             return torch.cat(values, dim=0)
-        if all(value.shape == first.shape for value in values) and first.ndim >= 2:
+        if all(value.shape == first.shape and torch.equal(value, first) for value in values[1:]):
+            return first
+        if (
+            stack_nonleading_tensors
+            and all(value.shape == first.shape for value in values)
+            and first.ndim >= 2
+        ):
             return torch.stack(values, dim=0)
-        if not all(value.shape == first.shape and torch.equal(value, first) for value in values[1:]):
-            raise ValueError(
-                "Cannot batch non-leading-batch OBR tensors unless they are identical."
-            )
-        return first
+        raise ValueError("Cannot batch non-leading-batch OBR tensors unless they are identical.")
     if isinstance(first, tuple):
         if not all(isinstance(value, tuple) and len(value) == len(first) for value in values):
             raise ValueError("Cannot batch OBR tuples with different lengths.")
         return tuple(
-            _collate_obr_values([value[index] for value in values])
+            _collate_obr_values(
+                [value[index] for value in values],
+                stack_nonleading_tensors=stack_nonleading_tensors,
+            )
             for index in range(len(first))
         )
     if isinstance(first, list):
         if not all(isinstance(value, list) and len(value) == len(first) for value in values):
             raise ValueError("Cannot batch OBR lists with different lengths.")
         return [
-            _collate_obr_values([value[index] for value in values])
+            _collate_obr_values(
+                [value[index] for value in values],
+                stack_nonleading_tensors=stack_nonleading_tensors,
+            )
             for index in range(len(first))
         ]
     if isinstance(first, dict):
         keys = set(first)
         if not all(isinstance(value, dict) and set(value) == keys for value in values):
             raise ValueError("Cannot batch OBR dicts with different keys.")
-        return {key: _collate_obr_values([value[key] for value in values]) for key in first}
+        return {
+            key: _collate_obr_values(
+                [value[key] for value in values],
+                stack_nonleading_tensors=stack_nonleading_tensors,
+            )
+            for key in first
+        }
     if not all(value == first for value in values[1:]):
         raise ValueError(f"Cannot batch differing non-tensor OBR values of type {type(first)!r}.")
     return first
@@ -2133,7 +2159,7 @@ def _propagate_obr_layer_samples(
 
     next_samples: list[Any] = []
     batches = _chunked_compatible_obr_samples(samples, batch_size)
-    with torch.no_grad():
+    with torch.inference_mode():
         for chunk in log.progress(batches, progress_label, total=len(batches)):
             batched_sample = _collate_obr_layer_samples(chunk)
             output, updated_kwargs = forward_layer_sample_with_kwargs(
@@ -2323,9 +2349,10 @@ def _run_standalone_group(
 
     collect_batch_size = max(1, int(collect_batch_size))
     sample_batches = _chunked_compatible_obr_samples(samples, collect_batch_size)
+    collect_batches = len(sample_batches)
     collect_start = time.perf_counter()
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             for sample_batch in log.progress(
                 sample_batches,
                 f"obr collect L{layer_index} G{group_index}",
@@ -2419,7 +2446,8 @@ def _run_standalone_group(
             f"label={standalone_config.backend.name} "
             f"group={group_index} modules={','.join(relative_names)} "
             f"collect_s={collect_s:.6f} solve_s={solve_s:.6f} "
-            f"collect_batch_size={collect_batch_size}",
+            f"collect_batch_size={collect_batch_size} "
+            f"collect_batches={collect_batches}",
             flush=True,
         )
 
@@ -2432,6 +2460,10 @@ def _run_standalone_group(
             "collect_s": collect_s,
             "solve_s": solve_s,
             "collect_batch_size": collect_batch_size,
+            "collect_batches": collect_batches,
+            "collect_effective_batch_size": (
+                float(len(samples)) / float(collect_batches) if collect_batches else 0.0
+            ),
             "collect_samples_per_s": float(len(samples) / collect_s) if collect_s > 0 else None,
             "module_results": module_results,
             "gsq_polish": gsq_meta,
