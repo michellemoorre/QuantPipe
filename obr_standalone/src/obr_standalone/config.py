@@ -47,6 +47,7 @@ class CompressionConfig:
     obr_alpha: float = 0.5
     obr_alpha_final: Optional[float] = None
     qep_alpha: float = 0.5
+    pruning_only: bool = False
     quant_fit_mode: str = "post_prune_comp"
     gptq_quant_mode: str = "full"
     prune_score: str = "wanda"

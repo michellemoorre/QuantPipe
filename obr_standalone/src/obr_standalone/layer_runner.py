@@ -230,6 +230,7 @@ def obr_kwargs(config: StandaloneConfig) -> dict[str, object]:
         "permutation_reverse": config.compression.permutation_reverse,
         "quant_fit_mode": config.compression.quant_fit_mode,
         "qep_alpha": config.compression.qep_alpha,
+        "pruning_only": config.compression.pruning_only,
         "prune_score_mode": config.compression.prune_score,
         "ria_alpha": config.compression.ria_alpha,
         "debug_sync": config.compression.debug_sync,

@@ -90,11 +90,14 @@ def _fallback_exact_quantopt(
     permutation_reverse,
     quant_fit_mode,
     qep_alpha,
+    pruning_only,
     prune_score_mode,
     ria_alpha,
     debug_sync,
     external_mask=None,
 ):
+    if pruning_only:
+        raise ValueError("pcg_hvp pruning_only requires quant_fit_mode=post_prune_comp and split_mode=retained.")
     return optimal_brain_restoration_exact_quantopt(
         wrapper,
         percdamp=percdamp,
@@ -135,6 +138,7 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
     permutation_reverse=False,
     quant_fit_mode="dense",
     qep_alpha=0.5,
+    pruning_only=False,
     prune_score_mode="wanda",
     ria_alpha=0.5,
     debug_sync=False,
@@ -171,6 +175,7 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
             permutation_reverse,
             quant_fit_mode,
             qep_alpha,
+            pruning_only,
             prune_score_mode,
             ria_alpha,
             debug_sync,
@@ -368,6 +373,26 @@ def _optimal_brain_restoration_pcg_hvp_buffered_quantopt(
                 Delta_prune[rows] = delta_prune
 
         W_prune = W_bar + Delta_prune
+    if pruning_only:
+        q = (W_prune * W_mask_bool.to(dtype=W.dtype))[:, inv_perm]
+        final_mask = W_mask_bool[:, inv_perm]
+        wrapper._obr_structural_mask = final_mask.detach().clone()
+        wrapper.experimental_sparse_quantopt_stats = {
+            "pruning_only": True,
+            "qep_enabled": bool(use_qep),
+            "qep_alpha": float(qep_scale if use_qep else 0.0),
+            "prune_score_mode": str(prune_score_mode),
+            "pcg_iters": int(pcg_iters),
+            "pcg_preconditioner": str(pcg_preconditioner),
+        }
+        wrapper.layer.weight.data = q.reshape(wrapper.layer.weight.shape).to(
+            wrapper.layer.weight.data.dtype
+        )
+        wrapper._obr_quantopt_v2_nan_flag = torch.isnan(wrapper.layer.weight.data).any()
+        if bool(wrapper._obr_quantopt_v2_nan_flag.item()):
+            logging.warning("NaN in weights")
+            raise ValueError("NaN in weights")
+        return
     with _nvtx_range(
         _profile_label("quant_fit_s", nvtx_layer_idx, module_name, "find_params", shape=f"{W_prune.shape[0]}x{W_prune.shape[1]}"),
         detail_nvtx,

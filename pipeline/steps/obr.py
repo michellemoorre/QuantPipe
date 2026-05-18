@@ -385,6 +385,13 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         "artifacts_dir": artifacts.step_dir,
         "state_path": None,
     }
+    if bool(getattr(standalone_config.compression, "pruning_only", False)):
+        quantization_meta["pruning_only"] = True
+        quantization_meta["weights"] = {
+            "type": "float",
+            "n_bit": 16,
+            "module_weight_specs": {},
+        }
     if schedule_meta is not None:
         quantization_meta["weight_schedule"] = schedule_meta
     if embedding_prepass_meta is not None:
@@ -472,6 +479,9 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
     artifacts.metrics["sparsity"] = sparsity
     artifacts.metrics["density"] = 1.0 - sparsity
     artifacts.metrics["weight_bits"] = float(standalone_config.compression.w_bits)
+    artifacts.metrics["pruning_only"] = float(
+        bool(getattr(standalone_config.compression, "pruning_only", False))
+    )
     artifacts.metrics["calibration_iterations"] = float(len(calibration_batches))
     artifacts.metrics["obr_alpha"] = float(standalone_config.compression.obr_alpha)
     artifacts.metrics["qep_alpha"] = float(standalone_config.compression.qep_alpha)
