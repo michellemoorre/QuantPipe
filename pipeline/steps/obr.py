@@ -1959,6 +1959,58 @@ def _chunked(items: list[Any], batch_size: int) -> list[list[Any]]:
     return [items[start : start + batch_size] for start in range(0, len(items), batch_size)]
 
 
+def _chunked_compatible_obr_samples(samples: list[Any], batch_size: int) -> list[list[Any]]:
+    batch_size = max(1, int(batch_size))
+    batches: list[list[Any]] = []
+    current: list[Any] = []
+    current_signature: Any = None
+    for sample in samples:
+        signature = _obr_sample_batch_signature(sample)
+        if current and (len(current) >= batch_size or signature != current_signature):
+            batches.append(current)
+            current = []
+            current_signature = None
+        if not current:
+            current_signature = signature
+        current.append(sample)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _obr_sample_batch_signature(sample: Any) -> Any:
+    return (
+        _obr_value_batch_signature(sample.hidden_state),
+        _obr_value_batch_signature(sample.args_tail),
+        _obr_value_batch_signature(sample.kwargs),
+        _obr_value_batch_signature(sample.position_embeddings_by_type),
+        _obr_value_batch_signature(sample.attention_mask_by_type),
+        _obr_value_batch_signature(sample.per_layer_inputs),
+    )
+
+
+def _obr_value_batch_signature(value: Any) -> Any:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return ("tensor", tuple(int(dim) for dim in value.shape), str(value.dtype))
+    if value is None:
+        return ("none",)
+    if isinstance(value, tuple):
+        return ("tuple", tuple(_obr_value_batch_signature(item) for item in value))
+    if isinstance(value, list):
+        return ("list", tuple(_obr_value_batch_signature(item) for item in value))
+    if isinstance(value, dict):
+        return (
+            "dict",
+            tuple(
+                (key, _obr_value_batch_signature(value[key]))
+                for key in sorted(value)
+            ),
+        )
+    return ("value", type(value).__name__, value)
+
+
 def _collate_obr_layer_samples(samples: list[Any]) -> Any:
     if not samples:
         raise ValueError("Cannot collate an empty OBR sample batch.")
@@ -2080,7 +2132,7 @@ def _propagate_obr_layer_samples(
         )
 
     next_samples: list[Any] = []
-    batches = _chunked(samples, batch_size)
+    batches = _chunked_compatible_obr_samples(samples, batch_size)
     with torch.no_grad():
         for chunk in log.progress(batches, progress_label, total=len(batches)):
             batched_sample = _collate_obr_layer_samples(chunk)
@@ -2270,7 +2322,7 @@ def _run_standalone_group(
             )
 
     collect_batch_size = max(1, int(collect_batch_size))
-    sample_batches = _chunked(samples, collect_batch_size)
+    sample_batches = _chunked_compatible_obr_samples(samples, collect_batch_size)
     collect_start = time.perf_counter()
     try:
         with torch.no_grad():
