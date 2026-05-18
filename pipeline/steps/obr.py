@@ -2020,6 +2020,8 @@ def _collate_obr_values(values: list[Any]) -> Any:
             return first
         if all(value.shape == first.shape and int(value.shape[0]) == 1 for value in values):
             return torch.cat(values, dim=0)
+        if all(value.shape == first.shape for value in values) and first.ndim >= 2:
+            return torch.stack(values, dim=0)
         if not all(value.shape == first.shape and torch.equal(value, first) for value in values[1:]):
             raise ValueError(
                 "Cannot batch non-leading-batch OBR tensors unless they are identical."
