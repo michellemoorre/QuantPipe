@@ -28,13 +28,16 @@ class OBRWrapper:
         inp: torch.Tensor,
         out: torch.Tensor,
         target_inp: torch.Tensor | None = None,
+        sample_count: int | None = None,
     ) -> None:
         del out
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         if target_inp is not None and len(target_inp.shape) == 2:
             target_inp = target_inp.unsqueeze(0)
-        tmp = inp.shape[0]
+        tmp = int(sample_count) if sample_count is not None else int(inp.shape[0])
+        if tmp < 1:
+            raise ValueError(f"sample_count must be >= 1, got {tmp}")
         if len(inp.shape) == 3:
             inp = inp.reshape((-1, inp.shape[-1]))
         if target_inp is not None and len(target_inp.shape) == 3:

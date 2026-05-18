@@ -72,6 +72,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         _capture_decoder_inputs,
         _extract_layer_hidden_state,
         _forward_layer_sample,
+        _forward_layer_sample_with_kwargs,
         _propagate_layer_samples,
         _resolve_decoder_layers,
         _resolve_decoder_parent,
@@ -233,7 +234,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
         layer_prefix = f"{layers_prefix}.{layer_index}"
         selected_groups = selected_groups_by_layer[layer_index]
         if not selected_groups:
-            layer_samples = _propagate_layer_samples(
+            layer_samples = _propagate_obr_layer_samples(
                 layer=layer,
                 decoder_parent=decoder_parent,
                 layer_index=layer_index,
@@ -241,6 +242,10 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                 device=str(device),
                 cache_device=str(execution["cache_device"]),
                 progress_label=f"obr standalone propagate L{layer_index}",
+                batch_size=int(execution["propagate_batch_size"]),
+                forward_layer_sample_with_kwargs=_forward_layer_sample_with_kwargs,
+                extract_layer_hidden_state=_extract_layer_hidden_state,
+                fallback_propagate_layer_samples=_propagate_layer_samples,
             )
             continue
 
@@ -320,6 +325,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                     sync_device=sync_device,
                     cleanup_memory=cleanup_memory,
                     profile_stdout=bool(execution["profile_stdout"]),
+                    collect_batch_size=int(execution["collect_batch_size"]),
                     gsq_config=gsq_cfg,
                     external_masks=learned_masks,
                 )
@@ -350,7 +356,7 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
                 module_meta[full_name].update(_numeric_nm_stats(weight, prune_n=4, prune_m=8))
 
         layer_results.append(layer_result)
-        layer_samples = _propagate_layer_samples(
+        layer_samples = _propagate_obr_layer_samples(
             layer=layer,
             decoder_parent=decoder_parent,
             layer_index=layer_index,
@@ -358,6 +364,10 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             device=str(device),
             cache_device=str(execution["cache_device"]),
             progress_label=f"obr standalone propagate L{layer_index}",
+            batch_size=int(execution["propagate_batch_size"]),
+            forward_layer_sample_with_kwargs=_forward_layer_sample_with_kwargs,
+            extract_layer_hidden_state=_extract_layer_hidden_state,
+            fallback_propagate_layer_samples=_propagate_layer_samples,
         )
         cleanup_memory()
 
@@ -1379,12 +1389,22 @@ def _resolve_execution_options(config: dict[str, Any], *, layer_runner_options_c
         "only_modules",
         "compare_samples",
         "forward_batch_size",
+        "collect_batch_size",
+        "propagate_batch_size",
         "profile_stdout",
         "cache_device",
     }
     unknown = sorted(set(raw) - known)
     if unknown:
         raise ValueError(f"Unknown step: obr execution keys: {unknown}")
+    collect_batch_size = int(raw.get("collect_batch_size") or 1)
+    propagate_batch_size = int(raw.get("propagate_batch_size") or collect_batch_size)
+    if collect_batch_size < 1:
+        raise ValueError(f"step: obr execution.collect_batch_size must be >= 1, got {collect_batch_size}")
+    if propagate_batch_size < 1:
+        raise ValueError(
+            f"step: obr execution.propagate_batch_size must be >= 1, got {propagate_batch_size}"
+        )
     groups = _resolve_group_indices(raw.get("groups"))
     modules = _resolve_module_names(raw.get("only_modules"))
     options = layer_runner_options_cls(
@@ -1399,6 +1419,8 @@ def _resolve_execution_options(config: dict[str, Any], *, layer_runner_options_c
         "selected_modules": options.selected_modules,
         "compare_samples": options.compare_samples,
         "forward_batch_size": options.forward_batch_size,
+        "collect_batch_size": collect_batch_size,
+        "propagate_batch_size": propagate_batch_size,
         "profile_stdout": options.profile_stdout,
         "cache_device": str(raw.get("cache_device") or "cpu"),
     }
@@ -1932,6 +1954,239 @@ def _numeric_nm_stats(weight: Any, *, prune_n: int, prune_m: int) -> dict[str, A
     return stats
 
 
+def _chunked(items: list[Any], batch_size: int) -> list[list[Any]]:
+    batch_size = max(1, int(batch_size))
+    return [items[start : start + batch_size] for start in range(0, len(items), batch_size)]
+
+
+def _collate_obr_layer_samples(samples: list[Any]) -> Any:
+    if not samples:
+        raise ValueError("Cannot collate an empty OBR sample batch.")
+    if len(samples) == 1:
+        return samples[0]
+
+    first = samples[0]
+    sample_cls = first.__class__
+    args_len = len(first.args_tail)
+    if any(len(sample.args_tail) != args_len for sample in samples):
+        raise ValueError("Cannot batch OBR samples with different positional arg counts.")
+    kwargs_keys = set(first.kwargs)
+    pos_keys = set(first.position_embeddings_by_type)
+    mask_keys = set(first.attention_mask_by_type)
+    for sample in samples[1:]:
+        if set(sample.kwargs) != kwargs_keys:
+            raise ValueError("Cannot batch OBR samples with different kwarg keys.")
+        if set(sample.position_embeddings_by_type) != pos_keys:
+            raise ValueError("Cannot batch OBR samples with different position embedding keys.")
+        if set(sample.attention_mask_by_type) != mask_keys:
+            raise ValueError("Cannot batch OBR samples with different attention mask keys.")
+
+    return sample_cls(
+        hidden_state=_collate_obr_values([sample.hidden_state for sample in samples]),
+        args_tail=tuple(
+            _collate_obr_values([sample.args_tail[index] for sample in samples])
+            for index in range(args_len)
+        ),
+        kwargs={
+            key: _collate_obr_values([sample.kwargs[key] for sample in samples])
+            for key in first.kwargs
+        },
+        position_embeddings_by_type={
+            key: _collate_obr_values([sample.position_embeddings_by_type[key] for sample in samples])
+            for key in first.position_embeddings_by_type
+        },
+        attention_mask_by_type={
+            key: _collate_obr_values([sample.attention_mask_by_type[key] for sample in samples])
+            for key in first.attention_mask_by_type
+        },
+        per_layer_inputs=_collate_obr_values([sample.per_layer_inputs for sample in samples]),
+    )
+
+
+def _collate_obr_values(values: list[Any]) -> Any:
+    import torch
+
+    first = values[0]
+    if first is None:
+        if any(value is not None for value in values):
+            raise ValueError("Cannot batch mixed None/non-None OBR values.")
+        return None
+    if isinstance(first, torch.Tensor):
+        if not all(isinstance(value, torch.Tensor) for value in values):
+            raise ValueError("Cannot batch mixed tensor/non-tensor OBR values.")
+        if first.ndim == 0:
+            if not all(torch.equal(value, first) for value in values[1:]):
+                raise ValueError("Cannot batch different scalar OBR tensors.")
+            return first
+        if all(value.shape == first.shape and int(value.shape[0]) == 1 for value in values):
+            return torch.cat(values, dim=0)
+        if not all(value.shape == first.shape and torch.equal(value, first) for value in values[1:]):
+            raise ValueError(
+                "Cannot batch non-leading-batch OBR tensors unless they are identical."
+            )
+        return first
+    if isinstance(first, tuple):
+        if not all(isinstance(value, tuple) and len(value) == len(first) for value in values):
+            raise ValueError("Cannot batch OBR tuples with different lengths.")
+        return tuple(
+            _collate_obr_values([value[index] for value in values])
+            for index in range(len(first))
+        )
+    if isinstance(first, list):
+        if not all(isinstance(value, list) and len(value) == len(first) for value in values):
+            raise ValueError("Cannot batch OBR lists with different lengths.")
+        return [
+            _collate_obr_values([value[index] for value in values])
+            for index in range(len(first))
+        ]
+    if isinstance(first, dict):
+        keys = set(first)
+        if not all(isinstance(value, dict) and set(value) == keys for value in values):
+            raise ValueError("Cannot batch OBR dicts with different keys.")
+        return {key: _collate_obr_values([value[key] for value in values]) for key in first}
+    if not all(value == first for value in values[1:]):
+        raise ValueError(f"Cannot batch differing non-tensor OBR values of type {type(first)!r}.")
+    return first
+
+
+def _propagate_obr_layer_samples(
+    *,
+    layer: Any,
+    decoder_parent: Any,
+    layer_index: int,
+    samples: list[Any],
+    device: str,
+    cache_device: str,
+    progress_label: str,
+    batch_size: int,
+    forward_layer_sample_with_kwargs: Any,
+    extract_layer_hidden_state: Any,
+    fallback_propagate_layer_samples: Any,
+) -> list[Any]:
+    import torch
+
+    batch_size = max(1, int(batch_size))
+    if batch_size == 1:
+        return fallback_propagate_layer_samples(
+            layer=layer,
+            decoder_parent=decoder_parent,
+            layer_index=layer_index,
+            samples=samples,
+            device=device,
+            cache_device=cache_device,
+            progress_label=progress_label,
+        )
+
+    next_samples: list[Any] = []
+    batches = _chunked(samples, batch_size)
+    with torch.no_grad():
+        for chunk in log.progress(batches, progress_label, total=len(batches)):
+            batched_sample = _collate_obr_layer_samples(chunk)
+            output, updated_kwargs = forward_layer_sample_with_kwargs(
+                layer,
+                batched_sample,
+                decoder_parent=decoder_parent,
+                layer_index=layer_index,
+                device=device,
+            )
+            hidden_state = extract_layer_hidden_state(output).detach()
+            if hidden_state.shape[0] != len(chunk):
+                raise RuntimeError(
+                    "Batched OBR propagation returned unexpected batch size: "
+                    f"got {hidden_state.shape[0]}, expected {len(chunk)}."
+                )
+            for index, sample in enumerate(chunk):
+                next_samples.append(
+                    sample.__class__(
+                        hidden_state=_cache_obr_value_for_sample(
+                            hidden_state,
+                            index=index,
+                            batch_size=len(chunk),
+                            cache_device=cache_device,
+                        ),
+                        args_tail=sample.args_tail,
+                        kwargs=_cache_obr_updated_kwargs_for_sample(
+                            original=sample.kwargs,
+                            updated=updated_kwargs,
+                            index=index,
+                            batch_size=len(chunk),
+                            cache_device=cache_device,
+                        ),
+                        position_embeddings_by_type=sample.position_embeddings_by_type,
+                        attention_mask_by_type=sample.attention_mask_by_type,
+                        per_layer_inputs=sample.per_layer_inputs,
+                    )
+                )
+    return next_samples
+
+
+def _cache_obr_updated_kwargs_for_sample(
+    *,
+    original: dict[str, Any],
+    updated: dict[str, Any],
+    index: int,
+    batch_size: int,
+    cache_device: str,
+) -> dict[str, Any]:
+    cached: dict[str, Any] = {}
+    derived_keys = {"attention_mask", "position_embeddings", "per_layer_input"}
+    for key, value in updated.items():
+        if key in derived_keys:
+            continue
+        if key in original or key == "shared_kv_states":
+            cached[key] = _cache_obr_value_for_sample(
+                value,
+                index=index,
+                batch_size=batch_size,
+                cache_device=cache_device,
+            )
+    for key, value in original.items():
+        if key not in cached:
+            cached[key] = value
+    return cached
+
+
+def _cache_obr_value_for_sample(value: Any, *, index: int, batch_size: int, cache_device: str) -> Any:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        if value.ndim > 0 and int(value.shape[0]) == int(batch_size):
+            value = value[index : index + 1]
+        target_device = value.device if cache_device == "module" else torch.device(cache_device)
+        return value.detach().to(device=target_device).clone()
+    if isinstance(value, tuple):
+        return tuple(
+            _cache_obr_value_for_sample(
+                item,
+                index=index,
+                batch_size=batch_size,
+                cache_device=cache_device,
+            )
+            for item in value
+        )
+    if isinstance(value, list):
+        return [
+            _cache_obr_value_for_sample(
+                item,
+                index=index,
+                batch_size=batch_size,
+                cache_device=cache_device,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _cache_obr_value_for_sample(
+                item,
+                index=index,
+                batch_size=batch_size,
+                cache_device=cache_device,
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
 def _run_standalone_group(
     *,
     layer: Any,
@@ -1954,6 +2209,7 @@ def _run_standalone_group(
     sync_device: Any,
     cleanup_memory: Any,
     profile_stdout: bool,
+    collect_batch_size: int,
     gsq_config: dict[str, Any] | None,
     external_masks: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -1964,6 +2220,7 @@ def _run_standalone_group(
     handles = []
     reference_handles = []
     use_qep = reference_layer is not None
+    active_sample_count = {"value": 1}
 
     def _capture_target(_module: Any, inputs: tuple[Any, ...], _output: Any, *, name: str) -> None:
         if inputs:
@@ -1976,6 +2233,7 @@ def _run_standalone_group(
             inputs[0].detach(),
             output.detach() if hasattr(output, "detach") else output,
             target_inp=target_inputs.get(name) if use_qep else None,
+            sample_count=int(active_sample_count["value"]),
         )
 
     for relative_name in relative_names:
@@ -2009,14 +2267,18 @@ def _run_standalone_group(
                 )
             )
 
+    collect_batch_size = max(1, int(collect_batch_size))
+    sample_batches = _chunked(samples, collect_batch_size)
     collect_start = time.perf_counter()
     try:
         with torch.no_grad():
-            for sample in log.progress(
-                samples,
+            for sample_batch in log.progress(
+                sample_batches,
                 f"obr collect L{layer_index} G{group_index}",
-                total=len(samples),
+                total=len(sample_batches),
             ):
+                active_sample_count["value"] = len(sample_batch)
+                sample = _collate_obr_layer_samples(sample_batch)
                 target_inputs.clear()
                 if reference_layer is not None:
                     forward_layer_sample(
@@ -2102,7 +2364,8 @@ def _run_standalone_group(
             "OBR_STANDALONE_ONE_BLOCK "
             f"label={standalone_config.backend.name} "
             f"group={group_index} modules={','.join(relative_names)} "
-            f"collect_s={collect_s:.6f} solve_s={solve_s:.6f}",
+            f"collect_s={collect_s:.6f} solve_s={solve_s:.6f} "
+            f"collect_batch_size={collect_batch_size}",
             flush=True,
         )
 
@@ -2114,6 +2377,8 @@ def _run_standalone_group(
             "modules": [f"{layer_prefix}.{name}" for name in relative_names],
             "collect_s": collect_s,
             "solve_s": solve_s,
+            "collect_batch_size": collect_batch_size,
+            "collect_samples_per_s": float(len(samples) / collect_s) if collect_s > 0 else None,
             "module_results": module_results,
             "gsq_polish": gsq_meta,
         },

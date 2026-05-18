@@ -1,0 +1,79 @@
+run:
+  name: gemma4_e2b_it_bf16_obr_pruneonly_wanda_l2_serial_noeval
+  seed: 48
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: obr
+    name: obr_pruneonly_wanda_l2_serial
+    use: obr_pruneonly_wanda_l2_serial
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+obr:
+  obr_pruneonly_wanda_l2_serial:
+    include_module_patterns:
+      - "model.language_model.layers.*.self_attn.k_proj"
+      - "model.language_model.layers.*.self_attn.v_proj"
+      - "model.language_model.layers.*.self_attn.q_proj"
+      - "model.language_model.layers.*.self_attn.o_proj"
+      - "model.language_model.layers.*.mlp.gate_proj"
+      - "model.language_model.layers.*.mlp.up_proj"
+      - "model.language_model.layers.*.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 64
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.5
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: wanda
+      max_obr_layers: 2
+      profile_stdout: true
+    backend:
+      name: pcg_hvp
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+    execution:
+      groups: [0, 1, 2, 3]
+      cache_device: cpu
+      collect_batch_size: 1
+      propagate_batch_size: 1
+      profile_stdout: true

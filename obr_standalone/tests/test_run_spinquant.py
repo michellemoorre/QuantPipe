@@ -151,6 +151,63 @@ def test_standalone_obr_wrapper_matches_spinquant_stats():
     torch.testing.assert_close(wrapper.scaler_row, reference.scaler_row)
 
 
+def test_standalone_obr_wrapper_batched_matches_serial_stats():
+    import torch
+
+    from obr_standalone.obr import OBRWrapper
+
+    torch.manual_seed(1)
+    layer = torch.nn.Linear(6, 4, bias=False)
+    serial_layer = torch.nn.Linear(6, 4, bias=False)
+    serial_layer.load_state_dict(layer.state_dict())
+    batched = OBRWrapper(layer)
+    serial = OBRWrapper(serial_layer)
+
+    inp = torch.randn(4, 7, 6)
+    out = layer(inp)
+    target_inp = inp + 0.05 * torch.randn_like(inp)
+    batched.add_batch(inp, out, target_inp=target_inp)
+    for index in range(inp.shape[0]):
+        serial.add_batch(
+            inp[index : index + 1],
+            out[index : index + 1],
+            target_inp=target_inp[index : index + 1],
+        )
+
+    assert batched.nsamples == serial.nsamples == inp.shape[0]
+    torch.testing.assert_close(batched.H, serial.H)
+    torch.testing.assert_close(batched.qep_cross, serial.qep_cross)
+    torch.testing.assert_close(batched.scaler_row, serial.scaler_row)
+
+
+def test_standalone_obr_wrapper_flattened_batch_uses_explicit_sample_count():
+    import torch
+
+    from obr_standalone.obr import OBRWrapper
+
+    torch.manual_seed(2)
+    layer = torch.nn.Linear(5, 3, bias=False)
+    batched = OBRWrapper(layer)
+    flattened = OBRWrapper(torch.nn.Linear(5, 3, bias=False))
+    flattened.layer.load_state_dict(layer.state_dict())
+
+    inp = torch.randn(3, 11, 5)
+    target_inp = inp + 0.1 * torch.randn_like(inp)
+    out = layer(inp)
+    batched.add_batch(inp, out, target_inp=target_inp)
+    flattened.add_batch(
+        inp.reshape(-1, inp.shape[-1]),
+        out.reshape(-1, out.shape[-1]),
+        target_inp=target_inp.reshape(-1, target_inp.shape[-1]),
+        sample_count=inp.shape[0],
+    )
+
+    assert flattened.nsamples == batched.nsamples == inp.shape[0]
+    torch.testing.assert_close(flattened.H, batched.H)
+    torch.testing.assert_close(flattened.qep_cross, batched.qep_cross)
+    torch.testing.assert_close(flattened.scaler_row, batched.scaler_row)
+
+
 def test_standalone_obr_math_matches_spinquant_helpers():
     import torch
 

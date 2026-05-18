@@ -38,6 +38,9 @@ fi
 export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 export WORKSPACE_VENV="${WORKSPACE_VENV}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${MISC_ROOT}/cache/uv}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${MISC_ROOT}/cache/torchinductor}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${MISC_ROOT}/cache/triton}"
+export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-${MISC_ROOT}/cache/cuda}"
 
 if [ ! -x "${WORKSPACE_VENV}/bin/python" ]; then
   echo "Missing ${WORKSPACE_VENV}/bin/python"
@@ -53,5 +56,8 @@ mkdir -p "${HUGGINGFACE_HUB_CACHE:-${MISC_ROOT}/cache/huggingface/hub}"
 mkdir -p "${HF_DATASETS_CACHE:-${MISC_ROOT}/cache/huggingface/datasets}"
 mkdir -p "${TRANSFORMERS_CACHE:-${MISC_ROOT}/cache/huggingface/transformers}"
 mkdir -p "${UV_CACHE_DIR}"
+mkdir -p "${TORCHINDUCTOR_CACHE_DIR}"
+mkdir -p "${TRITON_CACHE_DIR}"
+mkdir -p "${CUDA_CACHE_PATH}"
 
 "${WORKSPACE_VENV}/bin/python" scripts/run_pipeline.py --config "${CONFIG_PATH}" "$@"
