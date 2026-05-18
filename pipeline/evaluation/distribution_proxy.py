@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -16,6 +17,8 @@ LCP_THRESHOLDS = (1, 4, 8, 16, 32, 64)
 MARGIN_THRESHOLDS = (0.5, 1.0, 2.0)
 EPS = 1e-30
 DEFAULT_PROMPT_DIR = "/workspace/misc/gemma4_dist_proxy"
+DEFAULT_TEACHER_CACHE_DIR = f"{DEFAULT_PROMPT_DIR}/teacher_cache"
+TEACHER_CACHE_SCHEMA_VERSION = 1
 DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
     "ultrafast": {
         "prompt_set": "ultrafast",
@@ -84,28 +87,6 @@ def run_distribution_proxy_eval(
     teacher_hf_id = teacher_cfg["hf_id"]
     teacher_dtype_name = str(teacher_cfg.get("dtype", config.get("dtype", "bfloat16")))
     teacher_device = str(teacher_cfg.get("device", device))
-    teacher_dtype = getattr(torch, teacher_dtype_name)
-    teacher_loader_cls = _resolve_model_loader_class(
-        transformers_module=transformers,
-        model_class_name=teacher_cfg.get("model_class"),
-        default_class=AutoModelForCausalLM,
-    )
-    tokens = _resolve_hf_tokens(teacher_cfg, env=os.environ, cached_token=hf_get_token())
-
-    log.info(f"teacher: {teacher_hf_id}  [{teacher_dtype_name} -> {teacher_device}]")
-    teacher_bundle, teacher_model, used_token = _load_hf_model(
-        hf_id=teacher_hf_id,
-        dtype=teacher_dtype,
-        tokens=tokens,
-        auto_tokenizer_cls=AutoTokenizer,
-        auto_processor_cls=getattr(transformers, "AutoProcessor", None),
-        processor_mode="none",
-        model_loader_cls=teacher_loader_cls,
-    )
-    del teacher_bundle
-    teacher_model.eval()
-    teacher_model.to(teacher_device)
-
     data_cfg = dict(config["data"])
     generation_cfg = dict(config.get("generation") or {})
     metric_cfg = dict(config.get("metrics") or {})
@@ -124,6 +105,61 @@ def run_distribution_proxy_eval(
         seed=seed,
     )
     stop_token_ids = _resolve_stop_token_ids(tokenizer=tokenizer, generation_cfg=generation_cfg)
+    teacher_cache_cfg = _resolve_teacher_cache_config(config.get("teacher_cache"))
+    teacher_cache_key = _teacher_cache_key(
+        teacher_cfg=teacher_cfg,
+        teacher_dtype_name=teacher_dtype_name,
+        prompt_records=prompt_records,
+        top_k=top_k,
+        path_length=path_length,
+        stop_token_ids=stop_token_ids,
+    )
+    teacher_cache_path = _teacher_cache_path(
+        cache_cfg=teacher_cache_cfg,
+        cache_key=teacher_cache_key,
+    )
+    teacher_cache_payload = (
+        _load_teacher_cache(path=teacher_cache_path, cache_key=teacher_cache_key)
+        if teacher_cache_path is not None
+        else None
+    )
+    teacher_entries = None
+    teacher_cache_hit = False
+    if teacher_cache_payload is not None:
+        entries = teacher_cache_payload.get("entries")
+        if isinstance(entries, list) and len(entries) == len(prompt_records):
+            teacher_entries = entries
+            teacher_cache_hit = True
+        else:
+            log.info("dist proxy teacher cache ignored: prompt count mismatch")
+
+    teacher_loader_cls = None
+    teacher_model = None
+    used_token = None
+    if teacher_cache_hit:
+        log.info(f"teacher: {teacher_hf_id}  [{teacher_dtype_name} -> {teacher_device}] cache-hit")
+    else:
+        teacher_dtype = getattr(torch, teacher_dtype_name)
+        teacher_loader_cls = _resolve_model_loader_class(
+            transformers_module=transformers,
+            model_class_name=teacher_cfg.get("model_class"),
+            default_class=AutoModelForCausalLM,
+        )
+        tokens = _resolve_hf_tokens(teacher_cfg, env=os.environ, cached_token=hf_get_token())
+
+        log.info(f"teacher: {teacher_hf_id}  [{teacher_dtype_name} -> {teacher_device}]")
+        teacher_bundle, teacher_model, used_token = _load_hf_model(
+            hf_id=teacher_hf_id,
+            dtype=teacher_dtype,
+            tokens=tokens,
+            auto_tokenizer_cls=AutoTokenizer,
+            auto_processor_cls=getattr(transformers, "AutoProcessor", None),
+            processor_mode="none",
+            model_loader_cls=teacher_loader_cls,
+        )
+        del teacher_bundle
+        teacher_model.eval()
+        teacher_model.to(teacher_device)
 
     log.info(f"dist prompts: {len(prompt_records)} from {data_snapshot['prompt_file']}")
     log.info(f"dist proxy:   top_k={top_k}  path_length={path_length}  compute_lcp={compute_lcp}")
@@ -132,17 +168,30 @@ def run_distribution_proxy_eval(
     candidate_model.eval()
     accumulators: dict[str, _ProxyAccumulator] = defaultdict(_ProxyAccumulator)
     per_prompt: list[dict[str, Any]] = []
+    new_teacher_entries: list[dict[str, Any]] = []
 
     with torch.inference_mode():
-        for record in log.progress(prompt_records, "dist proxy", total=len(prompt_records)):
-            prompt_result = _evaluate_prompt(
+        for index, record in enumerate(log.progress(prompt_records, "dist proxy", total=len(prompt_records))):
+            if teacher_entries is not None:
+                teacher_entry = teacher_entries[index]
+            else:
+                if teacher_model is None:
+                    raise RuntimeError("Teacher cache miss without a loaded teacher model.")
+                teacher_entry = _compute_teacher_proxy_entry(
+                    record=record,
+                    teacher_model=teacher_model,
+                    teacher_device=teacher_device,
+                    top_k=top_k,
+                    path_length=path_length,
+                    stop_token_ids=stop_token_ids,
+                )
+                new_teacher_entries.append(teacher_entry)
+            prompt_result = _evaluate_prompt_from_teacher_entry(
                 record=record,
-                teacher_model=teacher_model,
+                teacher_entry=teacher_entry,
                 candidate_model=candidate_model,
-                teacher_device=teacher_device,
                 candidate_device=device,
                 top_k=top_k,
-                path_length=path_length,
                 stop_token_ids=stop_token_ids,
                 compute_lcp=compute_lcp,
             )
@@ -153,6 +202,21 @@ def run_distribution_proxy_eval(
 
     if was_training:
         candidate_model.train()
+
+    if not teacher_cache_hit and teacher_cache_path is not None:
+        _save_teacher_cache(
+            path=teacher_cache_path,
+            cache_key=teacher_cache_key,
+            entries=new_teacher_entries,
+            meta={
+                "teacher_hf_id": teacher_hf_id,
+                "teacher_dtype": teacher_dtype_name,
+                "n_prompts": len(new_teacher_entries),
+                "top_k": top_k,
+                "path_length": path_length,
+                "stop_token_ids": sorted(stop_token_ids),
+            },
+        )
 
     by_slice = {
         name: accumulator.finalize(slice_name=name)
@@ -168,15 +232,28 @@ def run_distribution_proxy_eval(
             "path_length": path_length,
             "stop_token_ids": sorted(stop_token_ids),
             "compute_lcp": compute_lcp,
+            "teacher_cache": _teacher_cache_result_meta(
+                cache_cfg=teacher_cache_cfg,
+                cache_path=teacher_cache_path,
+                cache_key=teacher_cache_key,
+                hit=teacher_cache_hit,
+            ),
         },
     }
     return {
         "teacher": {
             "hf_id": teacher_hf_id,
-            "model_class": _describe_model_loader_class(teacher_loader_cls),
+            "model_class": (
+                _describe_model_loader_class(teacher_loader_cls)
+                if teacher_loader_cls is not None
+                else str(teacher_cfg.get("model_class") or "AutoModelForCausalLM")
+            ),
             "dtype": teacher_dtype_name,
             "device": teacher_device,
-            "hf_token_source": _describe_token_source(used_token),
+            "hf_token_source": (
+                _describe_token_source(used_token) if used_token is not None else "not_loaded_cache_hit"
+            ),
+            "cache_hit": teacher_cache_hit,
         },
         "data_snapshot": data_snapshot,
         "results": results,
@@ -217,6 +294,123 @@ def resolve_distribution_proxy_config(config: dict[str, Any]) -> dict[str, Any]:
     resolved["generation"] = generation_cfg
     resolved["metrics"] = metric_cfg
     return resolved
+
+
+def _resolve_teacher_cache_config(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        raw = {}
+    if isinstance(raw, bool):
+        raw = {"enabled": raw}
+    if not isinstance(raw, dict):
+        raise ValueError("distribution_proxy teacher_cache must be a mapping or bool.")
+    known = {"enabled", "dir"}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ValueError(f"Unknown distribution_proxy teacher_cache keys: {unknown}")
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "dir": str(raw.get("dir") or DEFAULT_TEACHER_CACHE_DIR),
+    }
+
+
+def _teacher_cache_key(
+    *,
+    teacher_cfg: dict[str, Any],
+    teacher_dtype_name: str,
+    prompt_records: list[dict[str, Any]],
+    top_k: int,
+    path_length: int,
+    stop_token_ids: set[int],
+) -> str:
+    payload = {
+        "schema": TEACHER_CACHE_SCHEMA_VERSION,
+        "teacher_hf_id": str(teacher_cfg["hf_id"]),
+        "teacher_model_class": str(teacher_cfg.get("model_class") or "AutoModelForCausalLM"),
+        "teacher_dtype": teacher_dtype_name,
+        "prompt_fingerprint": _prompt_records_fingerprint(prompt_records),
+        "top_k": int(top_k),
+        "path_length": int(path_length),
+        "stop_token_ids": sorted(int(item) for item in stop_token_ids),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _prompt_records_fingerprint(prompt_records: list[dict[str, Any]]) -> str:
+    digest = hashlib.sha256()
+    for record in prompt_records:
+        payload = {
+            "id": record.get("id"),
+            "slice": record.get("slice"),
+            "source": record.get("source"),
+            "source_id": record.get("source_id"),
+            "input_ids": list(record["input_ids"]),
+        }
+        digest.update(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _teacher_cache_path(*, cache_cfg: dict[str, Any], cache_key: str) -> Path | None:
+    if not bool(cache_cfg.get("enabled", True)):
+        return None
+    cache_dir = Path(str(cache_cfg["dir"])).expanduser()
+    return cache_dir / f"{cache_key}.pt"
+
+
+def _load_teacher_cache(*, path: Path, cache_key: str) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        import torch
+
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+        except TypeError:  # pragma: no cover - older torch compatibility.
+            payload = torch.load(path, map_location="cpu")
+    except Exception as exc:  # pragma: no cover - corrupt caches are runtime-only.
+        log.info(f"dist proxy teacher cache load failed, ignoring {path}: {exc}")
+        return None
+    if not isinstance(payload, dict) or payload.get("key") != cache_key:
+        log.info(f"dist proxy teacher cache ignored: key mismatch at {path}")
+        return None
+    return payload
+
+
+def _save_teacher_cache(
+    *,
+    path: Path,
+    cache_key: str,
+    entries: list[dict[str, Any]],
+    meta: dict[str, Any],
+) -> None:
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    payload = {
+        "schema": TEACHER_CACHE_SCHEMA_VERSION,
+        "key": cache_key,
+        "entries": entries,
+        "meta": meta,
+    }
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _teacher_cache_result_meta(
+    *,
+    cache_cfg: dict[str, Any],
+    cache_path: Path | None,
+    cache_key: str,
+    hit: bool,
+) -> dict[str, Any]:
+    return {
+        "enabled": bool(cache_cfg.get("enabled", True)),
+        "hit": bool(hit),
+        "path": str(cache_path) if cache_path is not None else None,
+        "key": cache_key,
+    }
 
 
 def load_distribution_prompt_records(
@@ -339,11 +533,38 @@ def _evaluate_prompt(
     stop_token_ids: set[int],
     compute_lcp: bool,
 ) -> dict[str, Any]:
+    teacher_entry = _compute_teacher_proxy_entry(
+        record=record,
+        teacher_model=teacher_model,
+        teacher_device=teacher_device,
+        top_k=top_k,
+        path_length=path_length,
+        stop_token_ids=stop_token_ids,
+    )
+    return _evaluate_prompt_from_teacher_entry(
+        record=record,
+        teacher_entry=teacher_entry,
+        candidate_model=candidate_model,
+        candidate_device=candidate_device,
+        top_k=top_k,
+        stop_token_ids=stop_token_ids,
+        compute_lcp=compute_lcp,
+    )
+
+
+def _compute_teacher_proxy_entry(
+    *,
+    record: dict[str, Any],
+    teacher_model: Any,
+    teacher_device: str,
+    top_k: int,
+    path_length: int,
+    stop_token_ids: set[int],
+) -> dict[str, Any]:
     import torch
 
     prompt_ids = torch.tensor([record["input_ids"]], dtype=torch.long)
     teacher_prompt = prompt_ids.to(teacher_device)
-    candidate_prompt = prompt_ids.to(candidate_device)
     bf16_tokens = _greedy_tokens(
         model=teacher_model,
         input_ids=teacher_prompt,
@@ -351,49 +572,102 @@ def _evaluate_prompt(
         stop_token_ids=stop_token_ids,
         device=teacher_device,
     )
+    if not bf16_tokens:
+        raise RuntimeError(f"Prompt {record.get('id')} produced an empty BF16 greedy path.")
+
+    teacher_context = _append_tokens(teacher_prompt, bf16_tokens, device=teacher_device)
+    teacher_logits = _forward_logits(
+        model=teacher_model,
+        input_ids=teacher_context,
+        device=teacher_device,
+    ).to(dtype=torch.float32)
+    prompt_len = int(prompt_ids.shape[1])
+    start = prompt_len - 1
+    end = start + len(bf16_tokens)
+    teacher_path_logits = teacher_logits[0, start:end, :]
+    targets = torch.tensor(bf16_tokens, dtype=torch.long, device=teacher_path_logits.device)
+    vocab_size = int(teacher_path_logits.shape[-1])
+    k = min(int(top_k), vocab_size)
+    teacher_logz = torch.logsumexp(teacher_path_logits, dim=-1, keepdim=True)
+    top_values, top_indices = torch.topk(teacher_path_logits, k=k, dim=-1)
+    top_logp = top_values - teacher_logz
+    top_p = top_logp.exp()
+    p_tail = torch.clamp(1.0 - top_p.sum(dim=-1), min=EPS)
+    teacher_top = torch.topk(teacher_path_logits, k=min(2, vocab_size), dim=-1)
+    teacher_top1 = teacher_path_logits.argmax(dim=-1)
+    if vocab_size > 1:
+        margin = teacher_top.values[:, 0] - teacher_top.values[:, 1]
+    else:
+        margin = torch.zeros_like(teacher_top.values[:, 0])
+    teacher_top1_logp = (
+        teacher_path_logits.gather(-1, teacher_top1[:, None]) - teacher_logz
+    ).squeeze(-1)
+    target_logp = (
+        teacher_path_logits.gather(-1, targets[:, None]) - teacher_logz
+    ).squeeze(-1)
+    return {
+        "prompt_len": prompt_len,
+        "requested_path_length": int(path_length),
+        "bf16_tokens": [int(token) for token in bf16_tokens],
+        "vocab_size": vocab_size,
+        "top_indices": top_indices.detach().cpu(),
+        "top_logp": top_logp.detach().cpu(),
+        "p_tail": p_tail.detach().cpu(),
+        "teacher_top1": teacher_top1.detach().cpu(),
+        "teacher_top1_logp": teacher_top1_logp.detach().cpu(),
+        "target_logp": target_logp.detach().cpu(),
+        "margin": margin.detach().cpu(),
+    }
+
+
+def _evaluate_prompt_from_teacher_entry(
+    *,
+    record: dict[str, Any],
+    teacher_entry: dict[str, Any],
+    candidate_model: Any,
+    candidate_device: str,
+    top_k: int,
+    stop_token_ids: set[int],
+    compute_lcp: bool,
+) -> dict[str, Any]:
+    import torch
+
+    del top_k
+    prompt_ids = torch.tensor([record["input_ids"]], dtype=torch.long)
+    candidate_prompt = prompt_ids.to(candidate_device)
+    bf16_tokens = [int(token) for token in teacher_entry["bf16_tokens"]]
     candidate_tokens = (
         _greedy_tokens(
             model=candidate_model,
             input_ids=candidate_prompt,
-            max_new_tokens=path_length,
+            max_new_tokens=int(teacher_entry.get("requested_path_length", len(bf16_tokens))),
             stop_token_ids=stop_token_ids,
             device=candidate_device,
         )
         if compute_lcp
         else None
     )
-    if not bf16_tokens:
-        raise RuntimeError(f"Prompt {record.get('id')} produced an empty BF16 greedy path.")
-
-    teacher_context = _append_tokens(teacher_prompt, bf16_tokens, device=teacher_device)
     candidate_context = _append_tokens(candidate_prompt, bf16_tokens, device=candidate_device)
-    teacher_logits = _forward_logits(
-        model=teacher_model,
-        input_ids=teacher_context,
-        device=teacher_device,
-    ).to(candidate_device, dtype=torch.float32)
     candidate_logits = _forward_logits(
         model=candidate_model,
         input_ids=candidate_context,
         device=candidate_device,
     ).to(torch.float32)
-    if teacher_logits.shape != candidate_logits.shape:
+    if int(candidate_logits.shape[-1]) != int(teacher_entry["vocab_size"]):
         raise RuntimeError(
-            "Teacher and candidate logits have different shapes: "
-            f"teacher={tuple(teacher_logits.shape)}, candidate={tuple(candidate_logits.shape)}"
+            "Cached teacher and candidate logits have different vocab sizes: "
+            f"teacher={teacher_entry['vocab_size']}, candidate={int(candidate_logits.shape[-1])}"
         )
 
     prompt_len = int(prompt_ids.shape[1])
     start = prompt_len - 1
     end = start + len(bf16_tokens)
-    teacher_path_logits = teacher_logits[0, start:end, :]
     candidate_path_logits = candidate_logits[0, start:end, :]
     targets = torch.tensor(bf16_tokens, dtype=torch.long, device=candidate_device)
-    position_stats = compute_position_metrics(
-        teacher_logits=teacher_path_logits,
+    position_stats = compute_position_metrics_from_teacher_entry(
+        teacher_entry=teacher_entry,
         candidate_logits=candidate_path_logits,
         targets=targets,
-        top_k=top_k,
     )
     weights = [_position_weight(index) for index in range(len(bf16_tokens))]
     lcp = (
@@ -414,6 +688,67 @@ def _evaluate_prompt(
         "position_stats": position_stats,
         "lcp": lcp,
         "summary": summary,
+    }
+
+
+def compute_position_metrics_from_teacher_entry(
+    *,
+    teacher_entry: dict[str, Any],
+    candidate_logits: Any,
+    targets: Any,
+) -> dict[str, list[float]]:
+    import torch
+
+    if candidate_logits.ndim != 2:
+        raise ValueError("compute_position_metrics_from_teacher_entry expects [positions, vocab].")
+    if targets.shape[0] != candidate_logits.shape[0]:
+        raise ValueError("targets length must match number of positions.")
+
+    device = candidate_logits.device
+    vocab_size = int(teacher_entry["vocab_size"])
+    if int(candidate_logits.shape[-1]) != vocab_size:
+        raise ValueError("candidate logits vocab size must match cached teacher entry.")
+
+    top_indices = teacher_entry["top_indices"].to(device=device, dtype=torch.long)
+    top_logp = teacher_entry["top_logp"].to(device=device, dtype=torch.float32)
+    p_tail = teacher_entry["p_tail"].to(device=device, dtype=torch.float32)
+    teacher_top1 = teacher_entry["teacher_top1"].to(device=device, dtype=torch.long)
+    teacher_top1_logp = teacher_entry["teacher_top1_logp"].to(device=device, dtype=torch.float32)
+    target_logp = teacher_entry["target_logp"].to(device=device, dtype=torch.float32)
+    margin = teacher_entry["margin"].to(device=device, dtype=torch.float32)
+
+    k = int(top_indices.shape[-1])
+    candidate_logz = torch.logsumexp(candidate_logits, dim=-1, keepdim=True)
+    top_p = top_logp.exp()
+    top_logq = candidate_logits.gather(-1, top_indices) - candidate_logz
+    top_q = top_logq.exp()
+    kl = (top_p * (top_logp - top_logq)).sum(dim=-1)
+    ear = torch.minimum(top_p, top_q).sum(dim=-1)
+    if k < vocab_size:
+        q_tail = torch.clamp(1.0 - top_q.sum(dim=-1), min=EPS)
+        kl = kl + p_tail * (torch.log(p_tail) - torch.log(q_tail))
+        ear = ear + torch.minimum(p_tail, q_tail)
+
+    candidate_top1 = candidate_logits.argmax(dim=-1)
+    top1_agree = teacher_top1.eq(candidate_top1).to(torch.float32)
+    candidate_teacher_top1_logq = (
+        candidate_logits.gather(-1, teacher_top1[:, None]) - candidate_logz
+    ).squeeze(-1)
+    top1_logprob_drop = teacher_top1_logp - candidate_teacher_top1_logq
+    q_rank_bf16_top1 = _candidate_rank(candidate_logits, teacher_top1).to(torch.float32)
+
+    target_logq = (candidate_logits.gather(-1, targets[:, None]) - candidate_logz).squeeze(-1)
+    target_rank = _candidate_rank(candidate_logits, targets).to(torch.float32)
+
+    return {
+        "kl": _tensor_to_float_list(kl),
+        "ear": _tensor_to_float_list(ear),
+        "top1_agree": _tensor_to_float_list(top1_agree),
+        "margin": _tensor_to_float_list(margin),
+        "q_rank_of_bf16_top1": _tensor_to_float_list(q_rank_bf16_top1),
+        "logprob_drop_bf16_top1": _tensor_to_float_list(top1_logprob_drop),
+        "bf16_path_nll_gap": _tensor_to_float_list(target_logp - target_logq),
+        "bf16_path_token_rank": _tensor_to_float_list(target_rank),
     }
 
 

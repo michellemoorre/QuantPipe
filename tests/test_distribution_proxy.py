@@ -9,10 +9,15 @@ import torch
 
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.evaluation.distribution_proxy import (
+    _compute_teacher_proxy_entry,
     _evaluate_prompt,
+    _evaluate_prompt_from_teacher_entry,
     _flatten_proxy_metrics,
+    _load_teacher_cache,
     _longest_common_prefix,
+    _save_teacher_cache,
     compute_position_metrics,
+    compute_position_metrics_from_teacher_entry,
     load_distribution_prompt_records,
     resolve_distribution_proxy_config,
 )
@@ -143,6 +148,120 @@ def test_evaluate_prompt_can_skip_lcp_candidate_greedy_path() -> None:
     assert result["lcp"] is None
     assert candidate.forward_calls == 1
     assert teacher.forward_calls == 3
+
+
+def test_cached_teacher_entry_matches_direct_prompt_eval() -> None:
+    teacher = TinyProxyLM()
+    candidate = TinyProxyLM()
+    record = {"id": "p0", "slice": "synthetic", "input_ids": [1, 2]}
+
+    direct = _evaluate_prompt(
+        record=record,
+        teacher_model=teacher,
+        candidate_model=candidate,
+        teacher_device="cpu",
+        candidate_device="cpu",
+        top_k=3,
+        path_length=2,
+        stop_token_ids=set(),
+        compute_lcp=True,
+    )
+    entry = _compute_teacher_proxy_entry(
+        record=record,
+        teacher_model=teacher,
+        teacher_device="cpu",
+        top_k=3,
+        path_length=2,
+        stop_token_ids=set(),
+    )
+    cached = _evaluate_prompt_from_teacher_entry(
+        record=record,
+        teacher_entry=entry,
+        candidate_model=candidate,
+        candidate_device="cpu",
+        top_k=3,
+        stop_token_ids=set(),
+        compute_lcp=True,
+    )
+
+    assert cached["summary"].keys() == direct["summary"].keys()
+    for key, value in direct["summary"].items():
+        if isinstance(value, float):
+            assert cached["summary"][key] == pytest.approx(value)
+        else:
+            assert cached["summary"][key] == value
+    assert cached["weights"] == direct["weights"]
+    assert cached["lcp"] == direct["lcp"]
+    for key, values in direct["position_stats"].items():
+        assert cached["position_stats"][key] == pytest.approx(values)
+
+
+def test_cached_teacher_position_metrics_match_full_logits() -> None:
+    teacher_logits = torch.tensor([[4.0, 3.0, 0.0], [0.0, 2.0, 1.0]])
+    candidate_logits = torch.tensor([[3.0, 4.0, 0.0], [0.0, 1.0, 2.0]])
+    targets = torch.tensor([0, 1])
+    teacher_logz = torch.logsumexp(teacher_logits, dim=-1, keepdim=True)
+    top_values, top_indices = torch.topk(teacher_logits, k=2, dim=-1)
+    top_logp = top_values - teacher_logz
+    teacher_top = torch.topk(teacher_logits, k=2, dim=-1)
+    teacher_top1 = teacher_logits.argmax(dim=-1)
+    entry = {
+        "bf16_tokens": [0, 1],
+        "vocab_size": 3,
+        "top_indices": top_indices,
+        "top_logp": top_logp,
+        "p_tail": torch.clamp(1.0 - top_logp.exp().sum(dim=-1), min=1e-30),
+        "teacher_top1": teacher_top1,
+        "teacher_top1_logp": (
+            teacher_logits.gather(-1, teacher_top1[:, None]) - teacher_logz
+        ).squeeze(-1),
+        "target_logp": (teacher_logits.gather(-1, targets[:, None]) - teacher_logz).squeeze(-1),
+        "margin": teacher_top.values[:, 0] - teacher_top.values[:, 1],
+    }
+
+    full = compute_position_metrics(
+        teacher_logits=teacher_logits,
+        candidate_logits=candidate_logits,
+        targets=targets,
+        top_k=2,
+    )
+    cached = compute_position_metrics_from_teacher_entry(
+        teacher_entry=entry,
+        candidate_logits=candidate_logits,
+        targets=targets,
+    )
+
+    for key, values in full.items():
+        assert cached[key] == pytest.approx(values)
+
+
+def test_teacher_cache_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "teacher-cache.pt"
+    entry = {
+        "bf16_tokens": [1, 2],
+        "vocab_size": 5,
+        "top_indices": torch.tensor([[1, 2]]),
+        "top_logp": torch.tensor([[-0.1, -1.0]]),
+        "p_tail": torch.tensor([0.1]),
+        "teacher_top1": torch.tensor([1]),
+        "teacher_top1_logp": torch.tensor([-0.1]),
+        "target_logp": torch.tensor([-0.2]),
+        "margin": torch.tensor([0.9]),
+    }
+
+    _save_teacher_cache(
+        path=path,
+        cache_key="abc",
+        entries=[entry],
+        meta={"n_prompts": 1},
+    )
+    loaded = _load_teacher_cache(path=path, cache_key="abc")
+
+    assert loaded is not None
+    assert loaded["key"] == "abc"
+    assert loaded["meta"]["n_prompts"] == 1
+    torch.testing.assert_close(loaded["entries"][0]["top_logp"], entry["top_logp"])
+    assert _load_teacher_cache(path=path, cache_key="other") is None
 
 
 def test_prompt_records_load_stored_or_rendered_input_ids(tmp_path: Path) -> None:
