@@ -281,7 +281,7 @@ def test_distribution_proxy_teacher_cache_hit_skips_teacher_load(tmp_path: Path,
     config = {
         "teacher": {"hf_id": "fake-teacher", "dtype": "float32"},
         "data": {"prompt_file": str(prompt_file)},
-        "generation": {"path_length": 2, "stop_token_ids": []},
+        "generation": {"path_length": 2, "stop_token_ids": [], "stop_tokens": []},
         "metrics": {"top_k": 3, "compute_lcp": False},
         "teacher_cache": {"dir": str(tmp_path / "teacher-cache")},
     }
