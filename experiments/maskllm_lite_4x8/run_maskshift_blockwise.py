@@ -27,6 +27,7 @@ if str(OBR_SRC) not in sys.path:
 from experiments.maskllm_lite_4x8.data import collate_token_batches, load_data_mixture
 from experiments.maskllm_lite_4x8.masking import (
     CandidateSwapMaskedLinear,
+    CandidateSubset70MaskedLinear,
     FixedMaskedLinear,
     cleanup_all_logits,
     get_module,
@@ -600,6 +601,7 @@ def wrap_candidate_layer(
 ) -> list[CandidateSwapMaskedLinear]:
     mask_cfg = cfg.get("mask", {})
     candidate_cfg = cfg.get("candidate", {})
+    candidate_mode = str(candidate_cfg.get("mode", candidate_cfg.get("candidate_mode", "one_swap"))).lower()
     group_size = int(mask_cfg.get("group_size", 8))
     keep = int(mask_cfg.get("keep", 4))
     logit_dtype = resolve_torch_dtype(mask_cfg.get("logit_dtype", "float32"))
@@ -625,19 +627,37 @@ def wrap_candidate_layer(
         else:
             mask = make_grouped_topk_mask(score, group_size=group_size, keep=keep)
         score_grouped = score.reshape(linear.out_features, linear.in_features // group_size, group_size)
-        wrapper = CandidateSwapMaskedLinear(
-            name=name,
-            linear=linear,
-            init_mask_grouped=mask,
-            score_grouped=score_grouped,
-            candidates_per_group=int(candidate_cfg.get("candidates_per_group", 8)),
-            no_op_margin=float(candidate_cfg.get("no_op_margin", 1.0)),
-            pair_gain_beta=float(candidate_cfg.get("pair_gain_beta", 0.0)),
-            group_size=group_size,
-            keep=keep,
-            logit_dtype=logit_dtype,
-            tau=float(cfg.get("training", {}).get("tau_start", 2.0)),
-        )
+        if candidate_mode in {"full70", "full_70", "subset70", "all70"}:
+            wrapper = CandidateSubset70MaskedLinear(
+                name=name,
+                linear=linear,
+                init_mask_grouped=mask,
+                score_grouped=score_grouped,
+                no_op_margin=float(candidate_cfg.get("no_op_margin", 1.0)),
+                candidate_score_beta=float(
+                    candidate_cfg.get("candidate_score_beta", candidate_cfg.get("pair_gain_beta", 0.0))
+                ),
+                group_size=group_size,
+                keep=keep,
+                logit_dtype=logit_dtype,
+                tau=float(cfg.get("training", {}).get("tau_start", 2.0)),
+            )
+        elif candidate_mode in {"one_swap", "swap", "top_one_swap"}:
+            wrapper = CandidateSwapMaskedLinear(
+                name=name,
+                linear=linear,
+                init_mask_grouped=mask,
+                score_grouped=score_grouped,
+                candidates_per_group=int(candidate_cfg.get("candidates_per_group", 8)),
+                no_op_margin=float(candidate_cfg.get("no_op_margin", 1.0)),
+                pair_gain_beta=float(candidate_cfg.get("pair_gain_beta", 0.0)),
+                group_size=group_size,
+                keep=keep,
+                logit_dtype=logit_dtype,
+                tau=float(cfg.get("training", {}).get("tau_start", 2.0)),
+            )
+        else:
+            raise ValueError(f"Unsupported candidate.mode: {candidate_mode!r}")
         replace_module(model, name, wrapper)
         wrappers.append(wrapper)
     return wrappers
