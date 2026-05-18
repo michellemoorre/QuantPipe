@@ -1453,7 +1453,7 @@ def _resolve_execution_options(config: dict[str, Any], *, layer_runner_options_c
 
 def _resolve_qep_reference_cache_config(raw: Any) -> dict[str, Any]:
     if raw is None:
-        raw = {}
+        raw = {"enabled": False}
     if isinstance(raw, bool):
         raw = {"enabled": raw}
     if not isinstance(raw, dict):
