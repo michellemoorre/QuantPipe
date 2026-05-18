@@ -7,6 +7,8 @@ import json
 import math
 import re
 import sys
+import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,9 @@ from safetensors.torch import save_file
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+OBR_SRC = ROOT / "obr_standalone" / "src"
+if str(OBR_SRC) not in sys.path:
+    sys.path.insert(0, str(OBR_SRC))
 
 from experiments.maskllm_lite_4x8.data import collate_token_batches, load_data_mixture
 from experiments.maskllm_lite_4x8.masking import (
@@ -55,6 +60,8 @@ from experiments.maskllm_lite_4x8.run_maskllm_lite import (
     write_json,
     write_yaml,
 )
+from obr_standalone.backends._pcg_hvp_helpers import resolve_preconditioner_inv
+from obr_standalone.backends.eoq_joint1_core import _pcg_delta
 
 
 LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
@@ -457,6 +464,9 @@ def train_one_layer(
     amp_dtype = resolve_amp_dtype(training_cfg.get("amp_dtype"))
     objective = str(training_cfg.get("objective", "final_logits_kl"))
     local_objective = objective in LOCAL_OUTPUT_OBJECTIVES
+    envelope_pcg_cfg = resolve_envelope_pcg_config(training_cfg)
+    if envelope_pcg_cfg is not None and objective not in BLOCK_OUTPUT_OBJECTIVES:
+        raise ValueError("training.envelope_pcg currently supports only block output objectives.")
     use_best_checkpoint = bool(training_cfg.get("use_best_checkpoint", not local_objective))
     metric_key = "val_hard_local_nmse" if local_objective else "val_hard_kl"
     mlp_module = get_current_mlp_module(model, current) if objective == "mlp_output" else None
@@ -527,6 +537,7 @@ def train_one_layer(
             param.grad = None
         train_kl_sum = 0.0
         train_tokens = 0.0
+        train_extra_sums: dict[str, float] = {}
         for _ in range(grad_accum_steps):
             items = iterator.next(micro_batch_size)
             batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
@@ -545,15 +556,27 @@ def train_one_layer(
             elif objective in BLOCK_OUTPUT_OBJECTIVES:
                 if block_module is None:
                     raise RuntimeError("block_module is required for block output objective.")
-                loss, parts = block_teacher_student_loss(
-                    model,
-                    block_module=block_module,
-                    completed=completed,
-                    current=current,
-                    batch=batch,
-                    tau=tau,
-                    amp_dtype=amp_dtype,
-                )
+                if envelope_pcg_cfg is None:
+                    loss, parts = block_teacher_student_loss(
+                        model,
+                        block_module=block_module,
+                        completed=completed,
+                        current=current,
+                        batch=batch,
+                        tau=tau,
+                        amp_dtype=amp_dtype,
+                    )
+                else:
+                    loss, parts = block_teacher_student_loss_envelope_pcg(
+                        model,
+                        block_module=block_module,
+                        completed=completed,
+                        current=current,
+                        batch=batch,
+                        tau=tau,
+                        amp_dtype=amp_dtype,
+                        envelope_cfg=envelope_pcg_cfg,
+                    )
             else:
                 loss, parts = blockwise_teacher_student_loss(
                     model,
@@ -567,6 +590,11 @@ def train_one_layer(
             (loss / float(grad_accum_steps)).backward()
             train_kl_sum += float(parts["kl_sum"])
             train_tokens += float(parts["token_count"])
+            for key, value in parts.items():
+                if key in {"kl_sum", "token_count"}:
+                    continue
+                if isinstance(value, (int, float)):
+                    train_extra_sums[key] = train_extra_sums.get(key, 0.0) + float(value)
 
         trainable_params = [*mask_params, *d_params]
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip_norm)
@@ -605,6 +633,8 @@ def train_one_layer(
             "grad_norm_logits": float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm),
             "token_count": train_tokens,
         }
+        for key, value in train_extra_sums.items():
+            train_payload[key] = value / max(float(grad_accum_steps), 1.0)
         train_payload.update(mirror_stats)
         train_payload.update(candidate_diagnostics(current, tau=tau))
         train_payload.update(d_transform_diagnostics(d_transform))
@@ -879,6 +909,105 @@ def block_teacher_student_loss(
     return loss, {"kl_sum": float(stats["train_local_nmse_sum"]), "token_count": float(stats["train_local_token_count"])}
 
 
+def block_teacher_student_loss_envelope_pcg(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batch: dict[str, torch.Tensor],
+    tau: float,
+    amp_dtype: torch.dtype | None,
+    envelope_cfg: dict[str, Any],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    capture_start = timed_start()
+    block_inputs, block_kwargs, teacher_output, linear_inputs = capture_dense_module_io_with_linear_inputs(
+        model,
+        module=block_module,
+        completed=completed,
+        current=current,
+        batch=batch,
+        amp_dtype=amp_dtype,
+    )
+    capture_s = timed_elapsed(capture_start)
+
+    hessian_s = 0.0
+    pcg_s = 0.0
+    corrections: dict[str, torch.Tensor] = {}
+    for wrapper in current:
+        linear_input = linear_inputs.get(wrapper.name)
+        if linear_input is None:
+            raise RuntimeError(f"Envelope-PCG MaskShift failed to capture input for {wrapper.name}.")
+        h_start = timed_start()
+        H = build_envelope_hessian(
+            linear_input,
+            attention_mask=batch.get("attention_mask"),
+            percdamp=float(envelope_cfg["percdamp"]),
+            max_tokens=envelope_cfg.get("max_hessian_tokens"),
+        )
+        preconditioner_inv = resolve_preconditioner_inv(H, str(envelope_cfg["preconditioner"]))
+        hessian_s += timed_elapsed(h_start)
+
+        pcg_start = timed_start()
+        W = wrapper.linear.weight.detach().float()
+        mask = wrapper.hard_mask_flat().to(device=W.device, dtype=torch.bool)
+        delta = _pcg_delta(
+            W,
+            H,
+            mask,
+            pcg_iters=int(envelope_cfg["pcg_iters"]),
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=int(envelope_cfg["row_batch_size"]),
+        )
+        corrections[wrapper.name] = delta.to(device=wrapper.linear.weight.device, dtype=wrapper.linear.weight.dtype)
+        pcg_s += timed_elapsed(pcg_start)
+        del H, preconditioner_inv, delta
+
+    set_tau(current, tau)
+    set_mask_mode(current, "soft_st")
+    forward_start = timed_start()
+    with temporary_corrected_weights(current, corrections):
+        with amp_context(batch=batch, amp_dtype=amp_dtype):
+            student_raw = block_module(*block_inputs, **block_kwargs)
+        student_output = first_tensor_output(student_raw)
+        loss, stats = local_output_loss(
+            teacher_output=teacher_output,
+            student_output=student_output,
+            attention_mask=batch.get("attention_mask"),
+            prefix="train",
+        )
+    student_forward_s = timed_elapsed(forward_start)
+    return loss, {
+        "kl_sum": float(stats["train_local_nmse_sum"]),
+        "token_count": float(stats["train_local_token_count"]),
+        "envelope_capture_s": capture_s,
+        "envelope_hessian_s": hessian_s,
+        "envelope_pcg_s": pcg_s,
+        "envelope_student_forward_s": student_forward_s,
+    }
+
+
+def resolve_envelope_pcg_config(training_cfg: dict[str, Any]) -> dict[str, Any] | None:
+    raw = training_cfg.get("envelope_pcg")
+    if raw is None:
+        raw = training_cfg.get("envelope")
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("training.envelope_pcg must be a mapping, true, false, or omitted.")
+    if not bool(raw.get("enabled", True)):
+        return None
+    return {
+        "pcg_iters": int(raw.get("pcg_iters", 8)),
+        "row_batch_size": int(raw.get("row_batch_size", 1024)),
+        "percdamp": float(raw.get("percdamp", 0.01)),
+        "preconditioner": str(raw.get("preconditioner", "jacobi")),
+        "max_hessian_tokens": raw.get("max_hessian_tokens"),
+    }
+
+
 @torch.no_grad()
 def evaluate_mlp_local(
     model: torch.nn.Module,
@@ -1026,6 +1155,106 @@ def capture_dense_module_io(
     if "inputs" not in captured or "kwargs" not in captured or "output" not in captured:
         raise RuntimeError("Failed to capture transformer block input/output.")
     return captured["inputs"], captured["kwargs"], captured["output"]
+
+
+@torch.no_grad()
+def capture_dense_module_io_with_linear_inputs(
+    model: torch.nn.Module,
+    *,
+    module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batch: dict[str, torch.Tensor],
+    amp_dtype: torch.dtype | None,
+) -> tuple[tuple[Any, ...], dict[str, Any], torch.Tensor, dict[str, torch.Tensor]]:
+    captured: dict[str, Any] = {}
+    linear_inputs: dict[str, torch.Tensor] = {}
+
+    def block_hook(
+        _module: torch.nn.Module,
+        inputs: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        output: Any,
+    ) -> None:
+        captured["inputs"] = detach_tree(inputs)
+        captured["kwargs"] = detach_tree(kwargs)
+        captured["output"] = first_tensor_output(output).detach()
+
+    def make_linear_hook(module_name: str):
+        def hook(_module: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
+            if inputs:
+                linear_inputs[module_name] = inputs[0].detach()
+
+        return hook
+
+    handles = [module.register_forward_hook(block_hook, with_kwargs=True)]
+    handles.extend(wrapper.register_forward_pre_hook(make_linear_hook(wrapper.name)) for wrapper in current)
+    set_mask_mode(completed, "dense")
+    set_mask_mode(current, "dense")
+    try:
+        with amp_context(batch=batch, amp_dtype=amp_dtype):
+            model_forward(model, batch)
+    finally:
+        for handle in handles:
+            handle.remove()
+    if "inputs" not in captured or "kwargs" not in captured or "output" not in captured:
+        raise RuntimeError("Failed to capture transformer block input/output.")
+    return captured["inputs"], captured["kwargs"], captured["output"], linear_inputs
+
+
+def build_envelope_hessian(
+    linear_input: torch.Tensor,
+    *,
+    attention_mask: torch.Tensor | None,
+    percdamp: float,
+    max_tokens: Any,
+) -> torch.Tensor:
+    x = linear_input.detach()
+    if attention_mask is not None and x.ndim >= 3 and tuple(attention_mask.shape) == tuple(x.shape[:2]):
+        valid = attention_mask.to(device=x.device, dtype=torch.bool)
+        flat = x.reshape(-1, x.shape[-1])[valid.reshape(-1)].float()
+    else:
+        flat = x.reshape(-1, x.shape[-1]).float()
+    if max_tokens is not None:
+        limit = int(max_tokens)
+        if limit > 0 and flat.shape[0] > limit:
+            flat = flat[:limit]
+    denom = max(int(flat.shape[0]), 1)
+    H = flat.t().matmul(flat)
+    H.div_(float(denom))
+    damp = float(percdamp) * H.diagonal().mean().clamp_min(1e-8)
+    H.diagonal().add_(damp)
+    return H
+
+
+@contextmanager
+def temporary_corrected_weights(
+    wrappers: list[CandidateSwapMaskedLinear],
+    corrections: dict[str, torch.Tensor],
+):
+    originals: list[tuple[CandidateSwapMaskedLinear, torch.Tensor]] = []
+    try:
+        with torch.no_grad():
+            for wrapper in wrappers:
+                originals.append((wrapper, wrapper.linear.weight.detach().clone()))
+                wrapper.linear.weight.data.add_(corrections[wrapper.name])
+        yield
+    finally:
+        with torch.no_grad():
+            for wrapper, original in originals:
+                wrapper.linear.weight.data.copy_(original)
+
+
+def timed_start() -> float:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return time.perf_counter()
+
+
+def timed_elapsed(started: float) -> float:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return time.perf_counter() - started
 
 
 def first_tensor_output(output: Any) -> torch.Tensor:
