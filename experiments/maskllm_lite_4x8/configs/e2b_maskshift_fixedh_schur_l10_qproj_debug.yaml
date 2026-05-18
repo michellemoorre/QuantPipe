@@ -1,0 +1,97 @@
+run:
+  name: gemma4_e2b_maskshift_fixedh_l10_qproj_debug
+  seed: 58
+
+model:
+  hf_id: google/gemma-4-E2B-it
+  dtype: bfloat16
+  device: cuda
+  processor: tokenizer
+
+target:
+  include_patterns:
+    - "model.language_model.layers.10.self_attn.q_proj"
+  exclude_patterns:
+    - "lm_head"
+    - "*.embed_tokens"
+  require_in_features_multiple_of: 8
+
+blockwise:
+  layer_indices: [10]
+
+mask:
+  group_size: 8
+  keep: 4
+  logit_dtype: float32
+
+candidate:
+  candidates_per_group: 17
+  no_op_margin: 0.10
+  pair_gain_beta: 0.0
+
+d_transform:
+  enabled: false
+
+wanda:
+  max_sequences: 128
+  micro_batch_size: 4
+
+fixed_hessian:
+  enabled: true
+  init_mask: schur
+  max_sequences: 16
+  micro_batch_size: 1
+  percdamp: 0.01
+  schur_row_chunk: 256
+  data:
+    seq_len: 5120
+    sources:
+      - name: ultimate_views
+        kind: row_views_sliced
+        path: /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+        train_sequences: 16
+        val_sequences: 0
+
+data:
+  seq_len: 512
+  sources:
+    - name: ultimate_views
+      kind: row_views_sliced
+      path: /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      train_sequences: 256
+      val_sequences: 64
+
+training:
+  objective: block_output_mse
+  mask_optimizer: adamw
+  envelope_pcg:
+    enabled: true
+    pcg_iters: 8
+    row_batch_size: 1024
+    percdamp: 0.01
+    preconditioner: jacobi
+    accumulate_hessian_over_grad_accum: true
+  use_best_checkpoint: false
+  train_steps_per_layer: 80
+  micro_batch_size: 4
+  grad_accum_steps: 4
+  lr: 0.003
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  grad_clip_norm: 1.0
+  tau_start: 1.2
+  tau_end: 0.08
+  tau_schedule: linear
+  gumbel_noise_start: 0.08
+  gumbel_noise_end: 0.0
+  gumbel_schedule: linear
+  logit_clamp_abs: 12.0
+  eval_every: 20
+  amp_dtype: bfloat16
+
+eval:
+  micro_batch_size: 4
+  max_sequences: 64
+  final_max_sequences: 64
+  include_soft_local_eval: false
