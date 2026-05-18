@@ -61,7 +61,7 @@ training:
     percdamp: 0.01
     preconditioner: jacobi
     accumulate_hessian_over_grad_accum: true
-  use_best_checkpoint: true
+  use_best_checkpoint: false
   train_steps_per_layer: 120
   micro_batch_size: 4
   grad_accum_steps: 4
