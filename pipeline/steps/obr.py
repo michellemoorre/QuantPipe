@@ -302,11 +302,32 @@ def obr_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifac
             layer_result["ffn_gauge_pd"] = gauge_meta
         if mask_learning_meta is not None:
             layer_result["mask_learning"] = mask_learning_meta
+        qep_reference_cache = None
+        qep_reference_cache_meta = None
+        if reference_layer is not None and bool(execution["qep_reference_cache"]["enabled"]):
+            qep_reference_cache, qep_reference_cache_meta = _collect_obr_qep_reference_cache(
+                reference_layer=reference_layer,
+                layer_prefix=layer_prefix,
+                layer_index=layer_index,
+                selected_groups=selected_groups,
+                samples=layer_samples,
+                decoder_parent=decoder_parent,
+                device=str(device),
+                cache_device=str(execution["cache_device"]),
+                collect_batch_size=int(execution["collect_batch_size"]),
+                max_bytes=execution["qep_reference_cache"]["max_bytes"],
+                resolve_module=resolve_module,
+                forward_layer_sample=_forward_layer_sample,
+                sync_device=sync_device,
+            )
+            layer_result["qep_reference_cache"] = qep_reference_cache_meta
+            total_collect_s += float(qep_reference_cache_meta.get("collect_s") or 0.0)
         try:
             for group_index, relative_names in selected_groups:
                 group_result = _run_standalone_group(
                     layer=layer,
                     reference_layer=reference_layer,
+                    qep_reference_cache=qep_reference_cache,
                     layer_prefix=layer_prefix,
                     layer_index=layer_index,
                     relative_names=relative_names,
@@ -1391,6 +1412,7 @@ def _resolve_execution_options(config: dict[str, Any], *, layer_runner_options_c
         "forward_batch_size",
         "collect_batch_size",
         "propagate_batch_size",
+        "qep_reference_cache",
         "profile_stdout",
         "cache_device",
     }
@@ -1421,8 +1443,29 @@ def _resolve_execution_options(config: dict[str, Any], *, layer_runner_options_c
         "forward_batch_size": options.forward_batch_size,
         "collect_batch_size": collect_batch_size,
         "propagate_batch_size": propagate_batch_size,
+        "qep_reference_cache": _resolve_qep_reference_cache_config(
+            raw.get("qep_reference_cache")
+        ),
         "profile_stdout": options.profile_stdout,
         "cache_device": str(raw.get("cache_device") or "cpu"),
+    }
+
+
+def _resolve_qep_reference_cache_config(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        raw = {}
+    if isinstance(raw, bool):
+        raw = {"enabled": raw}
+    if not isinstance(raw, dict):
+        raise ValueError("step: obr execution.qep_reference_cache must be a mapping or bool.")
+    known = {"enabled", "max_bytes"}
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        raise ValueError(f"Unknown step: obr execution.qep_reference_cache keys: {unknown}")
+    max_bytes = raw.get("max_bytes", 24_000_000_000)
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "max_bytes": None if max_bytes is None else int(max_bytes),
     }
 
 
@@ -1960,11 +2003,15 @@ def _chunked(items: list[Any], batch_size: int) -> list[list[Any]]:
 
 
 def _chunked_compatible_obr_samples(samples: list[Any], batch_size: int) -> list[list[Any]]:
+    return [[samples[index] for index in batch] for batch in _chunked_compatible_obr_sample_indices(samples, batch_size)]
+
+
+def _chunked_compatible_obr_sample_indices(samples: list[Any], batch_size: int) -> list[list[int]]:
     batch_size = max(1, int(batch_size))
-    batches: list[list[Any]] = []
-    current: list[Any] = []
+    batches: list[list[int]] = []
+    current: list[int] = []
     current_signature: Any = None
-    for sample in samples:
+    for index, sample in enumerate(samples):
         signature = _obr_sample_batch_signature(sample)
         if current and (len(current) >= batch_size or signature != current_signature):
             batches.append(current)
@@ -1972,7 +2019,7 @@ def _chunked_compatible_obr_samples(samples: list[Any], batch_size: int) -> list
             current_signature = None
         if not current:
             current_signature = signature
-        current.append(sample)
+        current.append(index)
     if current:
         batches.append(current)
     return batches
@@ -2267,10 +2314,161 @@ def _cache_obr_value_for_sample(value: Any, *, index: int, batch_size: int, cach
     return value
 
 
+def _obr_value_nbytes(value: Any) -> int:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return int(value.numel() * value.element_size())
+    if isinstance(value, tuple):
+        return sum(_obr_value_nbytes(item) for item in value)
+    if isinstance(value, list):
+        return sum(_obr_value_nbytes(item) for item in value)
+    if isinstance(value, dict):
+        return sum(_obr_value_nbytes(item) for item in value.values())
+    return 0
+
+
+def _collect_obr_qep_reference_cache(
+    *,
+    reference_layer: Any,
+    layer_prefix: str,
+    layer_index: int,
+    selected_groups: list[tuple[int, list[str]]],
+    samples: list[Any],
+    decoder_parent: Any,
+    device: str,
+    cache_device: str,
+    collect_batch_size: int,
+    max_bytes: int | None,
+    resolve_module: Any,
+    forward_layer_sample: Any,
+    sync_device: Any,
+) -> tuple[dict[str, list[Any]] | None, dict[str, Any]]:
+    import torch
+
+    relative_names = sorted(
+        {
+            relative_name
+            for _group_index, group_relative_names in selected_groups
+            for relative_name in group_relative_names
+        }
+    )
+    if not relative_names:
+        return None, {
+            "enabled": False,
+            "reason": "no_selected_modules",
+            "collect_s": 0.0,
+            "bytes": 0,
+        }
+
+    cache: dict[str, list[Any]] = {name: [None] * len(samples) for name in relative_names}
+    captured: dict[str, Any] = {}
+    handles = []
+    total_bytes = 0
+    batches = _chunked_compatible_obr_sample_indices(samples, collect_batch_size)
+    collect_start = time.perf_counter()
+
+    def _capture_target(_module: Any, inputs: tuple[Any, ...], _output: Any, *, name: str) -> None:
+        if inputs:
+            captured[name] = inputs[0].detach()
+
+    try:
+        for relative_name in relative_names:
+            reference_module = resolve_module(reference_layer, relative_name)
+            handles.append(
+                reference_module.register_forward_hook(
+                    lambda module, inputs, output, name=relative_name: _capture_target(
+                        module,
+                        inputs,
+                        output,
+                        name=name,
+                    )
+                )
+            )
+        with torch.no_grad():
+            for sample_indices in log.progress(
+                batches,
+                f"obr qep reference cache L{layer_index}",
+                total=len(batches),
+            ):
+                sample_batch = [samples[index] for index in sample_indices]
+                sample = _collate_obr_layer_samples(sample_batch)
+                captured.clear()
+                forward_layer_sample(
+                    reference_layer,
+                    sample,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+                missing = [name for name in relative_names if name not in captured]
+                if missing:
+                    raise RuntimeError(
+                        "OBR QEP reference cache did not capture target inputs for "
+                        f"{missing} in {layer_prefix}."
+                    )
+                for relative_name in relative_names:
+                    value = captured[relative_name]
+                    for local_index, sample_index in enumerate(sample_indices):
+                        cached = _cache_obr_value_for_sample(
+                            value,
+                            index=local_index,
+                            batch_size=len(sample_indices),
+                            cache_device=cache_device,
+                        )
+                        total_bytes += _obr_value_nbytes(cached)
+                        if max_bytes is not None and total_bytes > int(max_bytes):
+                            collect_s = time.perf_counter() - collect_start
+                            return None, {
+                                "enabled": False,
+                                "reason": "max_bytes_exceeded",
+                                "collect_s": collect_s,
+                                "bytes": total_bytes,
+                                "max_bytes": int(max_bytes),
+                                "modules": [f"{layer_prefix}.{name}" for name in relative_names],
+                                "collect_batches": len(batches),
+                            }
+                        cache[relative_name][sample_index] = cached
+        sync_device(torch.device(device))
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    collect_s = time.perf_counter() - collect_start
+    return cache, {
+        "enabled": True,
+        "collect_s": collect_s,
+        "bytes": total_bytes,
+        "max_bytes": None if max_bytes is None else int(max_bytes),
+        "modules": [f"{layer_prefix}.{name}" for name in relative_names],
+        "collect_batches": len(batches),
+        "collect_effective_batch_size": float(len(samples)) / float(len(batches)) if batches else 0.0,
+    }
+
+
+def _collate_obr_cached_targets(
+    cache: dict[str, list[Any]],
+    relative_names: list[str],
+    sample_indices: list[int],
+) -> dict[str, Any]:
+    targets: dict[str, Any] = {}
+    for relative_name in relative_names:
+        if relative_name not in cache:
+            raise RuntimeError(f"OBR QEP reference cache is missing module {relative_name!r}.")
+        values = [cache[relative_name][index] for index in sample_indices]
+        if any(value is None for value in values):
+            raise RuntimeError(
+                f"OBR QEP reference cache has incomplete samples for module {relative_name!r}."
+            )
+        targets[relative_name] = _collate_obr_values(values, stack_nonleading_tensors=True)
+    return targets
+
+
 def _run_standalone_group(
     *,
     layer: Any,
     reference_layer: Any | None,
+    qep_reference_cache: dict[str, list[Any]] | None,
     layer_prefix: str,
     layer_index: int,
     relative_names: list[str],
@@ -2299,7 +2497,8 @@ def _run_standalone_group(
     target_inputs: dict[str, Any] = {}
     handles = []
     reference_handles = []
-    use_qep = reference_layer is not None
+    use_qep = reference_layer is not None or qep_reference_cache is not None
+    use_cached_qep_reference = qep_reference_cache is not None
     active_sample_count = {"value": 1}
 
     def _capture_target(_module: Any, inputs: tuple[Any, ...], _output: Any, *, name: str) -> None:
@@ -2334,7 +2533,7 @@ def _run_standalone_group(
                 )
             )
         )
-        if reference_layer is not None:
+        if reference_layer is not None and not use_cached_qep_reference:
             reference_module = resolve_module(reference_layer, relative_name)
             reference_handles.append(
                 reference_module.register_forward_hook(
@@ -2348,20 +2547,29 @@ def _run_standalone_group(
             )
 
     collect_batch_size = max(1, int(collect_batch_size))
-    sample_batches = _chunked_compatible_obr_samples(samples, collect_batch_size)
-    collect_batches = len(sample_batches)
+    sample_batch_indices = _chunked_compatible_obr_sample_indices(samples, collect_batch_size)
+    collect_batches = len(sample_batch_indices)
     collect_start = time.perf_counter()
     try:
         with torch.no_grad():
-            for sample_batch in log.progress(
-                sample_batches,
+            for sample_indices in log.progress(
+                sample_batch_indices,
                 f"obr collect L{layer_index} G{group_index}",
-                total=len(sample_batches),
+                total=len(sample_batch_indices),
             ):
+                sample_batch = [samples[index] for index in sample_indices]
                 active_sample_count["value"] = len(sample_batch)
                 sample = _collate_obr_layer_samples(sample_batch)
                 target_inputs.clear()
-                if reference_layer is not None:
+                if use_cached_qep_reference:
+                    target_inputs.update(
+                        _collate_obr_cached_targets(
+                            qep_reference_cache,
+                            relative_names,
+                            sample_indices,
+                        )
+                    )
+                elif reference_layer is not None:
                     forward_layer_sample(
                         reference_layer,
                         sample,
@@ -2376,6 +2584,13 @@ def _run_standalone_group(
                     layer_index=layer_index,
                     device=device,
                 )
+                if use_qep:
+                    missing_targets = [name for name in relative_names if name not in target_inputs]
+                    if missing_targets:
+                        raise RuntimeError(
+                            "OBR QEP collect is missing target inputs for "
+                            f"{missing_targets} in {layer_prefix}."
+                        )
         sync_device(torch.device(device))
     finally:
         for handle in handles:
@@ -2461,6 +2676,7 @@ def _run_standalone_group(
             "solve_s": solve_s,
             "collect_batch_size": collect_batch_size,
             "collect_batches": collect_batches,
+            "qep_reference_cache_hit": bool(use_cached_qep_reference),
             "collect_effective_batch_size": (
                 float(len(samples)) / float(collect_batches) if collect_batches else 0.0
             ),
