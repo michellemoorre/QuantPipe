@@ -538,63 +538,97 @@ def train_one_layer(
         train_kl_sum = 0.0
         train_tokens = 0.0
         train_extra_sums: dict[str, float] = {}
-        for _ in range(grad_accum_steps):
-            items = iterator.next(micro_batch_size)
-            batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
-            if objective == "mlp_output":
-                if mlp_module is None:
-                    raise RuntimeError("mlp_module is required for mlp_output objective.")
-                loss, parts = mlp_teacher_student_loss(
-                    model,
-                    mlp_module=mlp_module,
-                    completed=completed,
-                    current=current,
-                    batch=batch,
-                    tau=tau,
-                    amp_dtype=amp_dtype,
-                )
-            elif objective in BLOCK_OUTPUT_OBJECTIVES:
-                if block_module is None:
-                    raise RuntimeError("block_module is required for block output objective.")
-                if envelope_pcg_cfg is None:
-                    loss, parts = block_teacher_student_loss(
-                        model,
-                        block_module=block_module,
-                        completed=completed,
-                        current=current,
-                        batch=batch,
-                        tau=tau,
-                        amp_dtype=amp_dtype,
-                    )
-                else:
-                    loss, parts = block_teacher_student_loss_envelope_pcg(
-                        model,
-                        block_module=block_module,
-                        completed=completed,
-                        current=current,
-                        batch=batch,
-                        tau=tau,
-                        amp_dtype=amp_dtype,
-                        envelope_cfg=envelope_pcg_cfg,
-                    )
-            else:
-                loss, parts = blockwise_teacher_student_loss(
-                    model,
-                    completed=completed,
-                    current=current,
-                    batch=batch,
-                    cfg=cfg,
-                    tau=tau,
-                    amp_dtype=amp_dtype,
-                )
-            (loss / float(grad_accum_steps)).backward()
+        if (
+            envelope_pcg_cfg is not None
+            and bool(envelope_pcg_cfg.get("accumulate_hessian_over_grad_accum", False))
+            and objective in BLOCK_OUTPUT_OBJECTIVES
+        ):
+            if block_module is None:
+                raise RuntimeError("block_module is required for block output objective.")
+            batches = [
+                collate_token_batches(iterator.next(micro_batch_size), tokenizer=tokenizer, device=device)
+                for _ in range(grad_accum_steps)
+            ]
+            parts = block_teacher_student_loss_envelope_pcg_accumulated(
+                model,
+                block_module=block_module,
+                completed=completed,
+                current=current,
+                batches=batches,
+                tau=tau,
+                amp_dtype=amp_dtype,
+                envelope_cfg=envelope_pcg_cfg,
+            )
             train_kl_sum += float(parts["kl_sum"])
             train_tokens += float(parts["token_count"])
             for key, value in parts.items():
                 if key in {"kl_sum", "token_count"}:
                     continue
                 if isinstance(value, (int, float)):
-                    train_extra_sums[key] = train_extra_sums.get(key, 0.0) + float(value)
+                    # The accumulated path already returns optimizer-step totals;
+                    # compensate for the common averaging below.
+                    train_extra_sums[key] = train_extra_sums.get(key, 0.0) + float(value) * float(
+                        max(grad_accum_steps, 1)
+                    )
+            del batches
+        else:
+            for _ in range(grad_accum_steps):
+                items = iterator.next(micro_batch_size)
+                batch = collate_token_batches(items, tokenizer=tokenizer, device=device)
+                if objective == "mlp_output":
+                    if mlp_module is None:
+                        raise RuntimeError("mlp_module is required for mlp_output objective.")
+                    loss, parts = mlp_teacher_student_loss(
+                        model,
+                        mlp_module=mlp_module,
+                        completed=completed,
+                        current=current,
+                        batch=batch,
+                        tau=tau,
+                        amp_dtype=amp_dtype,
+                    )
+                elif objective in BLOCK_OUTPUT_OBJECTIVES:
+                    if block_module is None:
+                        raise RuntimeError("block_module is required for block output objective.")
+                    if envelope_pcg_cfg is None:
+                        loss, parts = block_teacher_student_loss(
+                            model,
+                            block_module=block_module,
+                            completed=completed,
+                            current=current,
+                            batch=batch,
+                            tau=tau,
+                            amp_dtype=amp_dtype,
+                        )
+                    else:
+                        loss, parts = block_teacher_student_loss_envelope_pcg(
+                            model,
+                            block_module=block_module,
+                            completed=completed,
+                            current=current,
+                            batch=batch,
+                            tau=tau,
+                            amp_dtype=amp_dtype,
+                            envelope_cfg=envelope_pcg_cfg,
+                        )
+                else:
+                    loss, parts = blockwise_teacher_student_loss(
+                        model,
+                        completed=completed,
+                        current=current,
+                        batch=batch,
+                        cfg=cfg,
+                        tau=tau,
+                        amp_dtype=amp_dtype,
+                    )
+                (loss / float(grad_accum_steps)).backward()
+                train_kl_sum += float(parts["kl_sum"])
+                train_tokens += float(parts["token_count"])
+                for key, value in parts.items():
+                    if key in {"kl_sum", "token_count"}:
+                        continue
+                    if isinstance(value, (int, float)):
+                        train_extra_sums[key] = train_extra_sums.get(key, 0.0) + float(value)
 
         trainable_params = [*mask_params, *d_params]
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip_norm)
@@ -984,6 +1018,123 @@ def block_teacher_student_loss_envelope_pcg(
         "envelope_hessian_s": hessian_s,
         "envelope_pcg_s": pcg_s,
         "envelope_student_forward_s": student_forward_s,
+        "envelope_pcg_calls": float(len(current)),
+        "envelope_accumulated_microbatches": 1.0,
+    }
+
+
+def block_teacher_student_loss_envelope_pcg_accumulated(
+    model: torch.nn.Module,
+    *,
+    block_module: torch.nn.Module,
+    completed: list[FixedMaskedLinear],
+    current: list[CandidateSwapMaskedLinear],
+    batches: list[dict[str, torch.Tensor]],
+    tau: float,
+    amp_dtype: torch.dtype | None,
+    envelope_cfg: dict[str, Any],
+) -> dict[str, float]:
+    records: list[dict[str, Any]] = []
+    hessian_sums: dict[str, torch.Tensor] = {}
+    hessian_counts: dict[str, int] = {}
+    capture_s = 0.0
+    hessian_s = 0.0
+
+    for batch in batches:
+        capture_start = timed_start()
+        block_inputs, block_kwargs, teacher_output, linear_inputs = capture_dense_module_io_with_linear_inputs(
+            model,
+            module=block_module,
+            completed=completed,
+            current=current,
+            batch=batch,
+            amp_dtype=amp_dtype,
+        )
+        capture_s += timed_elapsed(capture_start)
+        records.append(
+            {
+                "batch": batch,
+                "block_inputs": block_inputs,
+                "block_kwargs": block_kwargs,
+                "teacher_output": teacher_output,
+            }
+        )
+
+        h_start = timed_start()
+        for wrapper in current:
+            linear_input = linear_inputs.get(wrapper.name)
+            if linear_input is None:
+                raise RuntimeError(f"Envelope-PCG MaskShift failed to capture input for {wrapper.name}.")
+            flat = flatten_envelope_input(
+                linear_input,
+                attention_mask=batch.get("attention_mask"),
+                max_tokens=envelope_cfg.get("max_hessian_tokens"),
+            )
+            xtx = flat.t().matmul(flat)
+            if wrapper.name not in hessian_sums:
+                hessian_sums[wrapper.name] = xtx
+                hessian_counts[wrapper.name] = int(flat.shape[0])
+            else:
+                hessian_sums[wrapper.name].add_(xtx)
+                hessian_counts[wrapper.name] += int(flat.shape[0])
+        hessian_s += timed_elapsed(h_start)
+        del linear_inputs
+
+    pcg_s = 0.0
+    corrections: dict[str, torch.Tensor] = {}
+    for wrapper in current:
+        H = finalize_envelope_hessian(
+            hessian_sums[wrapper.name],
+            count=hessian_counts[wrapper.name],
+            percdamp=float(envelope_cfg["percdamp"]),
+        )
+        preconditioner_inv = resolve_preconditioner_inv(H, str(envelope_cfg["preconditioner"]))
+        pcg_start = timed_start()
+        W = wrapper.linear.weight.detach().float()
+        mask = wrapper.hard_mask_flat().to(device=W.device, dtype=torch.bool)
+        delta = _pcg_delta(
+            W,
+            H,
+            mask,
+            pcg_iters=int(envelope_cfg["pcg_iters"]),
+            preconditioner_inv=preconditioner_inv,
+            row_batch_size=int(envelope_cfg["row_batch_size"]),
+        )
+        corrections[wrapper.name] = delta.to(device=wrapper.linear.weight.device, dtype=wrapper.linear.weight.dtype)
+        pcg_s += timed_elapsed(pcg_start)
+        del H, preconditioner_inv, delta
+
+    set_tau(current, tau)
+    set_mask_mode(current, "soft_st")
+    student_forward_s = 0.0
+    kl_sum = 0.0
+    token_count = 0.0
+    with temporary_corrected_weights(current, corrections):
+        for record in records:
+            forward_start = timed_start()
+            with amp_context(batch=record["batch"], amp_dtype=amp_dtype):
+                student_raw = block_module(*record["block_inputs"], **record["block_kwargs"])
+            student_output = first_tensor_output(student_raw)
+            loss, stats = local_output_loss(
+                teacher_output=record["teacher_output"],
+                student_output=student_output,
+                attention_mask=record["batch"].get("attention_mask"),
+                prefix="train",
+            )
+            student_forward_s += timed_elapsed(forward_start)
+            (loss / float(max(len(records), 1))).backward()
+            kl_sum += float(stats["train_local_nmse_sum"])
+            token_count += float(stats["train_local_token_count"])
+
+    return {
+        "kl_sum": kl_sum,
+        "token_count": token_count,
+        "envelope_capture_s": capture_s,
+        "envelope_hessian_s": hessian_s,
+        "envelope_pcg_s": pcg_s,
+        "envelope_student_forward_s": student_forward_s,
+        "envelope_pcg_calls": float(len(current)),
+        "envelope_accumulated_microbatches": float(len(records)),
     }
 
 
@@ -1005,6 +1156,12 @@ def resolve_envelope_pcg_config(training_cfg: dict[str, Any]) -> dict[str, Any] 
         "percdamp": float(raw.get("percdamp", 0.01)),
         "preconditioner": str(raw.get("preconditioner", "jacobi")),
         "max_hessian_tokens": raw.get("max_hessian_tokens"),
+        "accumulate_hessian_over_grad_accum": bool(
+            raw.get(
+                "accumulate_hessian_over_grad_accum",
+                raw.get("accumulate_hessian", raw.get("accumulate_over_grad_accum", False)),
+            )
+        ),
     }
 
 
@@ -1209,6 +1366,21 @@ def build_envelope_hessian(
     percdamp: float,
     max_tokens: Any,
 ) -> torch.Tensor:
+    flat = flatten_envelope_input(
+        linear_input,
+        attention_mask=attention_mask,
+        max_tokens=max_tokens,
+    )
+    xtx = flat.t().matmul(flat)
+    return finalize_envelope_hessian(xtx, count=int(flat.shape[0]), percdamp=percdamp)
+
+
+def flatten_envelope_input(
+    linear_input: torch.Tensor,
+    *,
+    attention_mask: torch.Tensor | None,
+    max_tokens: Any,
+) -> torch.Tensor:
     x = linear_input.detach()
     if attention_mask is not None and x.ndim >= 3 and tuple(attention_mask.shape) == tuple(x.shape[:2]):
         valid = attention_mask.to(device=x.device, dtype=torch.bool)
@@ -1219,9 +1391,17 @@ def build_envelope_hessian(
         limit = int(max_tokens)
         if limit > 0 and flat.shape[0] > limit:
             flat = flat[:limit]
-    denom = max(int(flat.shape[0]), 1)
-    H = flat.t().matmul(flat)
-    H.div_(float(denom))
+    return flat
+
+
+def finalize_envelope_hessian(
+    xtx_sum: torch.Tensor,
+    *,
+    count: int,
+    percdamp: float,
+) -> torch.Tensor:
+    H = xtx_sum.float().clone()
+    H.div_(float(max(int(count), 1)))
     damp = float(percdamp) * H.diagonal().mean().clamp_min(1e-8)
     H.diagonal().add_(damp)
     return H
