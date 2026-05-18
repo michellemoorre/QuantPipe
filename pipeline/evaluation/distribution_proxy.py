@@ -133,7 +133,7 @@ def run_distribution_proxy_eval(
     accumulators: dict[str, _ProxyAccumulator] = defaultdict(_ProxyAccumulator)
     per_prompt: list[dict[str, Any]] = []
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for record in log.progress(prompt_records, "dist proxy", total=len(prompt_records)):
             prompt_result = _evaluate_prompt(
                 record=record,
