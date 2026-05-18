@@ -1,0 +1,132 @@
+run:
+  name: gemma4_e2b_it_bf16_obr_maskshift_envelope_pcg8_accum_l10_smoke
+  seed: 48
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: obr
+    name: obr_maskshift_envelope_pcg8_accum_l10_smoke
+    use: obr_maskshift_envelope_pcg8_accum_l10_smoke
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+obr:
+  obr_maskshift_envelope_pcg8_accum_l10_smoke:
+    include_module_patterns:
+      - "model.language_model.layers.10.self_attn.k_proj"
+      - "model.language_model.layers.10.self_attn.v_proj"
+      - "model.language_model.layers.10.self_attn.q_proj"
+      - "model.language_model.layers.10.self_attn.o_proj"
+      - "model.language_model.layers.10.mlp.gate_proj"
+      - "model.language_model.layers.10.mlp.up_proj"
+      - "model.language_model.layers.10.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    require_selected_module_count: 7
+
+    embedding_prepass:
+      enabled: false
+
+    mask_learning:
+      enabled: true
+      require_distinct_data: true
+      seed: 58
+      data:
+        seq_len: 512
+        sources:
+          - name: ultimate_views
+            kind: row_views_sliced
+            path: /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+            train_sequences: 16
+            val_sequences: 8
+      wanda:
+        max_sequences: 16
+        micro_batch_size: 4
+      candidate:
+        candidates_per_group: 8
+        no_op_margin: 0.35
+        pair_gain_beta: 0.0
+      training:
+        objective: block_output_mse
+        mask_optimizer: adamw
+        envelope_pcg:
+          enabled: true
+          pcg_iters: 8
+          row_batch_size: 1024
+          percdamp: 0.01
+          preconditioner: jacobi
+          accumulate_hessian_over_grad_accum: true
+        use_best_checkpoint: false
+        train_steps_per_layer: 2
+        micro_batch_size: 2
+        grad_accum_steps: 2
+        lr: 0.0015
+        grad_clip_norm: 1.0
+        tau_start: 1.0
+        tau_end: 0.9
+        tau_schedule: linear
+        gumbel_noise_start: 0.0
+        gumbel_noise_end: 0.0
+        gumbel_schedule: linear
+        logit_clamp_abs: 10.0
+        eval_every: 1
+        amp_dtype: bfloat16
+      eval:
+        micro_batch_size: 2
+        max_sequences: 4
+        final_max_sequences: 4
+        include_soft_local_eval: false
+
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 8
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.5
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 11
+      profile_stdout: true
+    backend:
+      name: pcg_hvp
+      row_batch_size: 4096
+      pcg_iters: 4
+      pcg_preconditioner: jacobi
+    execution:
+      groups: [0, 1, 2, 3]
+      cache_device: cpu
+      profile_stdout: true
