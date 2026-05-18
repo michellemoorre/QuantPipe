@@ -1,0 +1,85 @@
+run:
+  name: gemma4_e2b_it_bf16_obr_pruneflow_l4_10_20_downproj_alpha100_noqep_noeval
+  seed: 48
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: obr
+    name: obr_pruneflow_l4_10_20_downproj_alpha100
+    use: obr_pruneflow_l4_10_20_downproj_alpha100
+  - step: materialize
+    name: save_checkpoint
+    use: save_model_state
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+obr:
+  obr_pruneflow_l4_10_20_downproj_alpha100:
+    include_module_patterns:
+      - "model.language_model.layers.4.mlp.down_proj"
+      - "model.language_model.layers.10.mlp.down_proj"
+      - "model.language_model.layers.20.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    require_selected_module_count: 3
+
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 256
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur_alpha
+      max_obr_layers: 21
+      profile_stdout: true
+    backend:
+      name: pcg_hvp_prune_flow
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+      prune_score_alpha: 1.0
+    execution:
+      groups: [3]
+      only_modules:
+        - "mlp.down_proj"
+      cache_device: cpu
+      profile_stdout: true
+
+materialize:
+  save_model_state:
+    save_model_state: true

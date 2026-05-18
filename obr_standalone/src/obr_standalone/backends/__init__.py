@@ -11,6 +11,7 @@ _BACKEND_MODULES = {
     "experimental_sparse_quantopt": "obr_standalone.backends.experimental_sparse_quantopt",
     "grad_kfac_pcg": "obr_standalone.backends.grad_kfac_pcg",
     "pcg_hvp": "obr_standalone.backends.pcg_hvp",
+    "pcg_hvp_prune_flow": "obr_standalone.backends.pcg_hvp_prune_flow",
     "pcg_hvp_strict": "obr_standalone.backends.pcg_hvp_strict",
 }
 

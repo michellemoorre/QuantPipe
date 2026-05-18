@@ -66,6 +66,13 @@ class BackendConfig:
     row_batch_size: int = 4096
     pcg_iters: int = 24
     pcg_preconditioner: str = "jacobi"
+    prune_score_alpha: float = 1.0
+    prune_flow_mode: str = "none"
+    prune_flow_steps: int = 0
+    prune_flow_eta: float = 0.1
+    prune_flow_refresh_every: int = 1
+    prune_flow_inner_pcg_iters: Optional[int] = None
+    prune_flow_log_interval: int = 0
     eoq_steps: int = 64
     eoq_lr_mask: float = 0.03
     eoq_lr_scale: float = 0.01
