@@ -231,7 +231,7 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     if scope not in {"shared_layer", "per_module"}:
         raise ValueError(f"Unsupported denoise rotator scope: {scope!r}")
     axis = str(raw["axis"])
-    if axis not in {"denoise_residual", "columns"}:
+    if axis not in {"denoise_residual", "columns", "attention_value_gauge"}:
         raise ValueError(f"Unsupported denoise rotator axis: {axis!r}")
     score = str(raw["score"])
     if score not in {"no_comp", "wanda", "magnitude"}:
@@ -309,7 +309,23 @@ def _train_and_apply_layer_rotation(
 
     hidden_size = _infer_hidden_size(layer)
     train_started = time.perf_counter()
-    if str(config["scope"]) == "per_module":
+    if str(config["axis"]) == "attention_value_gauge":
+        runtime_mode = "attention_value_gauge_folded"
+        train_result = _train_attention_value_gauge_rotation(
+            module_stats,
+            config=config,
+            device=torch.device(device),
+            torch_module=torch,
+        )
+        _apply_attention_value_gauge_rotation(
+            layer,
+            rotation=train_result["rotation"],
+            resolve_module=resolve_module,
+            torch_module=torch,
+        )
+        hidden_size = int(train_result["rotation"].shape[0])
+    elif str(config["scope"]) == "per_module":
+        runtime_mode = "module_local_hooks"
         train_result = _train_per_module_rotations(
             module_stats,
             config=config,
@@ -324,6 +340,7 @@ def _train_and_apply_layer_rotation(
             axis=str(config["axis"]),
         )
     else:
+        runtime_mode = "module_local_hooks"
         hidden_size = _infer_hidden_size(layer)
         train_result = _train_shared_rotation(
             hidden_size,
@@ -367,7 +384,7 @@ def _train_and_apply_layer_rotation(
         "block_size": int(config["block_size"]),
         "objective": str(config["objective"]),
         "score": str(config["score"]),
-        "runtime_mode": "module_local_hooks",
+        "runtime_mode": runtime_mode,
         "steps": int(config["steps"]),
         "lr": float(config["lr"]),
         "loss_initial": float(train_result["loss_initial"]),
@@ -485,6 +502,83 @@ def _train_per_module_rotations(
         "loss_final": total_final,
         "loss_trace": loss_trace,
         "per_module_loss": per_module_loss,
+    }
+
+
+def _train_attention_value_gauge_rotation(
+    module_stats: dict[str, dict[str, Any]],
+    *,
+    config: dict[str, Any],
+    device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    torch = torch_module
+    v_stats = module_stats.get("self_attn.v_proj")
+    o_stats = module_stats.get("self_attn.o_proj")
+    if v_stats is None or o_stats is None:
+        raise ValueError("attention_value_gauge requires self_attn.v_proj and self_attn.o_proj stats.")
+    value_dim = int(v_stats["weight"].shape[0])
+    if int(o_stats["weight"].shape[1]) % value_dim != 0:
+        raise ValueError(
+            "attention_value_gauge expected o_proj input dim to be a multiple of v_proj output dim, "
+            f"got {tuple(o_stats['weight'].shape)} and v dim {value_dim}."
+        )
+    rotator = _BlockOrthogonalRotation(
+        value_dim,
+        block_size=min(int(config["block_size"]), value_dim),
+        init_noise=float(config["init_noise"]),
+        device=device,
+        dtype=torch.float32,
+        torch_module=torch,
+    )
+    loss_initial, loss_final, loss_trace = _optimize_rotator(
+        rotator,
+        lambda: _attention_value_gauge_objective(
+            rotator,
+            v_stats=v_stats,
+            o_stats=o_stats,
+            config=config,
+            torch_module=torch,
+        ),
+        config=config,
+        torch_module=torch,
+    )
+    return {
+        "rotation": rotator.full_matrix().detach(),
+        "loss_initial": loss_initial,
+        "loss_final": loss_final,
+        "loss_trace": loss_trace,
+        "per_module_loss": {
+            "self_attn.v_proj+self_attn.o_proj": {
+                "initial": loss_initial,
+                "final": loss_final,
+                "gain": loss_initial - loss_final,
+            }
+        },
+    }
+
+
+def _attention_value_gauge_objective(
+    rotator: _BlockOrthogonalRotation,
+    *,
+    v_stats: dict[str, Any],
+    o_stats: dict[str, Any],
+    config: dict[str, Any],
+    torch_module: Any,
+) -> tuple[Any, dict[str, float]]:
+    v_salience = _output_side_salience(rotator, v_stats, score=str(config["score"]), torch_module=torch_module)
+    o_salience = _attention_output_side_input_salience(
+        rotator,
+        o_stats,
+        score=str(config["score"]),
+        torch_module=torch_module,
+    )
+    v_loss = _salience_loss(v_salience, objective=str(config["objective"]), torch_module=torch_module)
+    o_loss = _salience_loss(o_salience, objective=str(config["objective"]), torch_module=torch_module)
+    total = float(config["loss_input_weight"]) * v_loss + float(config["loss_output_weight"]) * o_loss
+    return total, {
+        "input_loss": float(v_loss.detach().item()),
+        "output_loss": float(o_loss.detach().item()),
     }
 
 
@@ -737,6 +831,36 @@ def _input_side_salience(
         blocks.append(weight[:, slc] @ q.T)
         h_block = hessian[slc, slc]
         h_diag_blocks.append(torch.diagonal(q @ h_block @ q.T).abs().clamp_min(1.0e-12))
+    rotated_weight = torch.cat(blocks, dim=1)
+    h_diag = torch.cat(h_diag_blocks, dim=0)
+    return _score_salience(rotated_weight, h_diag, score=score, torch_module=torch)
+
+
+def _attention_output_side_input_salience(
+    rotator: _BlockOrthogonalRotation,
+    payload: dict[str, Any],
+    *,
+    score: str,
+    torch_module: Any,
+) -> Any:
+    torch = torch_module
+    weight = payload["weight"]
+    hessian = payload["hessian"]
+    value_dim = int(rotator.dim)
+    if int(weight.shape[1]) % value_dim != 0:
+        raise ValueError(
+            f"Expected o_proj input dim divisible by value dim {value_dim}, got {tuple(weight.shape)}."
+        )
+    repeated_heads = int(weight.shape[1]) // value_dim
+    blocks = []
+    h_diag_blocks = []
+    for head in range(repeated_heads):
+        head_offset = head * value_dim
+        for slc, q in rotator.iter_blocks():
+            col_slc = slice(head_offset + slc.start, head_offset + slc.stop)
+            blocks.append(weight[:, col_slc] @ q.T)
+            h_block = hessian[col_slc, col_slc]
+            h_diag_blocks.append(torch.diagonal(q @ h_block @ q.T).abs().clamp_min(1.0e-12))
     rotated_weight = torch.cat(blocks, dim=1)
     h_diag = torch.cat(h_diag_blocks, dim=0)
     return _score_salience(rotated_weight, h_diag, score=score, torch_module=torch)
@@ -1035,7 +1159,56 @@ def _apply_module_specific_rotations(
     setattr(layer, "_denoise_rotator_runtime_mode", "module_local_hooks")
 
 
+def _apply_attention_value_gauge_rotation(
+    layer: Any,
+    *,
+    rotation: Any,
+    resolve_module: Any,
+    torch_module: Any,
+) -> None:
+    torch = torch_module
+    handles = list(getattr(layer, "_denoise_rotator_hook_handles", []) or [])
+    for handle in handles:
+        handle.remove()
+    setattr(layer, "_denoise_rotator_hook_handles", [])
+
+    v_proj = resolve_module(layer, "self_attn.v_proj")
+    o_proj = resolve_module(layer, "self_attn.o_proj")
+    rotation = rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
+    value_dim = int(rotation.shape[0])
+    if int(v_proj.weight.shape[0]) != value_dim:
+        raise ValueError(
+            f"attention_value_gauge expected v_proj rows {value_dim}, got {tuple(v_proj.weight.shape)}."
+        )
+    if int(o_proj.weight.shape[1]) % value_dim != 0:
+        raise ValueError(
+            f"attention_value_gauge expected o_proj columns divisible by {value_dim}, got {tuple(o_proj.weight.shape)}."
+        )
+    with torch.no_grad():
+        v_weight = v_proj.weight.data.float()
+        v_proj.weight.data.copy_((rotation @ v_weight).to(dtype=v_proj.weight.dtype))
+        if getattr(v_proj, "bias", None) is not None:
+            v_bias = v_proj.bias.data.float()
+            v_proj.bias.data.copy_((v_bias @ rotation.T).to(dtype=v_proj.bias.dtype))
+
+        o_weight = o_proj.weight.data.float()
+        updated = o_weight.clone()
+        repeated_heads = int(o_weight.shape[1]) // value_dim
+        for head in range(repeated_heads):
+            start = head * value_dim
+            end = start + value_dim
+            updated[:, start:end] = o_weight[:, start:end] @ rotation.T
+        o_proj.weight.data.copy_(updated.to(dtype=o_proj.weight.dtype))
+    setattr(layer, "_denoise_rotator_runtime_mode", "attention_value_gauge_folded")
+
+
 def _module_rotation_side(name: str, *, axis: str) -> str:
+    if axis == "attention_value_gauge":
+        if name == "self_attn.v_proj":
+            return "output"
+        if name == "self_attn.o_proj":
+            return "input"
+        raise ValueError("attention_value_gauge supports only self_attn.v_proj and self_attn.o_proj.")
     if axis == "columns":
         return "input"
     if name in INPUT_SIDE_MODULES:
