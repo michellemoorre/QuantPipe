@@ -89,6 +89,7 @@ def main() -> None:
         "steps": args.steps,
         "lr_logits": args.lr_logits,
         "lr_scales": args.lr_scales,
+        "best_scale_mode": args.best_scale_mode,
         "tau_start": args.tau_start,
         "tau_end": args.tau_end,
         "init_logit_gap": args.init_logit_gap,
@@ -120,6 +121,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lloyd-iters", type=int, default=20)
     parser.add_argument("--lr-logits", type=float, default=0.05)
     parser.add_argument("--lr-scales", type=float, default=0.02)
+    parser.add_argument("--best-scale-mode", choices=("learned", "refit"), default="refit")
     parser.add_argument("--tau-start", type=float, default=1.0)
     parser.add_argument("--tau-end", type=float, default=0.1)
     parser.add_argument("--init-logit-gap", type=float, default=3.0)
@@ -344,7 +346,7 @@ def optimize_gsq(
     trace: list[dict[str, float]] = []
     with torch.no_grad():
         best_idx = init_idx.detach().clone()
-        best_scale = refit_scales(grouped, values[best_idx]).detach()
+        best_scale = select_hard_scale(grouped, values, scale0, best_idx, mode=args.best_scale_mode).detach()
         best_loss = hard_loss(grouped, values, best_scale, best_idx)
     for step in range(max(0, args.steps)):
         if args.steps <= 1:
@@ -369,7 +371,8 @@ def optimize_gsq(
         with torch.no_grad():
             log_scales.clamp_(min=math.log(1e-8), max=math.log(float(scale0.max().item()) * 16.0 + 1e-8))
             hard_idx = logits.argmax(dim=-1)
-            hard_scale = refit_scales(grouped, values[hard_idx])
+            learned_scale = log_scales.exp().clamp_min(1e-8)
+            hard_scale = select_hard_scale(grouped, values, learned_scale, hard_idx, mode=args.best_scale_mode)
             current_hard_loss = hard_loss(grouped, values, hard_scale, hard_idx)
             if current_hard_loss < best_loss:
                 best_loss = current_hard_loss
@@ -394,6 +397,21 @@ def hard_loss(grouped: torch.Tensor, values: torch.Tensor, scale: torch.Tensor, 
     return (grouped - scale.unsqueeze(-1) * codes).square().sum()
 
 
+def select_hard_scale(
+    grouped: torch.Tensor,
+    values: torch.Tensor,
+    learned_scale: torch.Tensor,
+    idx: torch.Tensor,
+    *,
+    mode: str,
+) -> torch.Tensor:
+    if mode == "learned":
+        return learned_scale
+    if mode == "refit":
+        return refit_scales(grouped, values[idx])
+    raise ValueError(f"Unknown best_scale_mode={mode!r}")
+
+
 def write_summary(path: Path, metrics: dict[str, Any]) -> None:
     lines = [
         "# PLE q2 GSQ MSE Diagnostic",
@@ -402,6 +420,7 @@ def write_summary(path: Path, metrics: dict[str, Any]) -> None:
         f"- group_size: `{metrics['group_size']}`",
         f"- steps: `{metrics['steps']}`",
         f"- lloyd_iters: `{metrics['lloyd_iters']}`",
+        f"- best_scale_mode: `{metrics['best_scale_mode']}`",
         "",
         "| method | rel MSE | full PLE MB | changed frac |",
         "|---|---:|---:|---:|",

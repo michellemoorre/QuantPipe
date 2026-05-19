@@ -16,6 +16,7 @@ STEPS="${STEPS:-80}"
 LLOYD_ITERS="${LLOYD_ITERS:-20}"
 LR_LOGITS="${LR_LOGITS:-0.05}"
 LR_SCALES="${LR_SCALES:-0.02}"
+BEST_SCALE_MODE="${BEST_SCALE_MODE:-refit}"
 TAU_START="${TAU_START:-1.0}"
 TAU_END="${TAU_END:-0.1}"
 INIT_LOGIT_GAP="${INIT_LOGIT_GAP:-3.0}"
@@ -48,6 +49,7 @@ fi
   --lloyd-iters "${LLOYD_ITERS}" \
   --lr-logits "${LR_LOGITS}" \
   --lr-scales "${LR_SCALES}" \
+  --best-scale-mode "${BEST_SCALE_MODE}" \
   --tau-start "${TAU_START}" \
   --tau-end "${TAU_END}" \
   --init-logit-gap "${INIT_LOGIT_GAP}" \
