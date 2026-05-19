@@ -639,8 +639,10 @@ def build_gaussian_cache(
     device: torch.device,
 ) -> None:
     y_delta = cache.y_delta_memmap(mode="w+")
+    y_delta_3d = y_delta.reshape(shape.vocab, shape.layers, shape.dim)
     b_y = cache.b_y_memmap(mode="w+")
     lut = cache.lut_memmap(mode="w+")
+    lut_3d = lut.reshape(shape.layers, shape.dim, cache.knots)
     scores = normal_scores(shape.vocab, device=device)
     q_indices = torch.linspace(0, shape.vocab - 1, cache.knots, device=device).round().long()
     total_y = 0.0
@@ -653,21 +655,22 @@ def build_gaussian_cache(
         y = torch.empty_like(x)
         y.scatter_(0, indices, scores[:, None].expand(-1, x.shape[1]))
         b = y.reshape(shape.vocab, shape.layers, d1 - d0).mean(dim=1)
-        delta = y - b[:, None, :].expand(-1, shape.layers, -1).reshape(shape.vocab, -1)
-        feature_indices = torch.tensor(
-            [layer * shape.dim + dim for layer in range(shape.layers) for dim in range(d0, d1)],
-            dtype=torch.long,
-        )
-        y_delta[:, feature_indices.numpy()] = delta.detach().cpu().numpy().astype(np.float16)
+        y_3d = y.reshape(shape.vocab, shape.layers, d1 - d0)
+        delta = y_3d - b[:, None, :]
+        delta_np = delta.detach().cpu().numpy().astype(np.float16)
+        sorted_np = sorted_vals.reshape(shape.vocab, shape.layers, d1 - d0).index_select(
+            0, q_indices
+        ).detach().cpu().numpy().astype(np.float16)
+        y_delta_3d[:, :, d0:d1] = delta_np
         b_y[:, d0:d1] = b.detach().cpu().numpy().astype(np.float16)
-        lut[feature_indices.numpy(), :] = sorted_vals.index_select(0, q_indices).T.detach().cpu().numpy().astype(np.float16)
+        lut_3d[:, d0:d1, :] = sorted_np.transpose(1, 2, 0)
         total_y += float(y.square().sum().item())
         delta_y += float(delta.square().sum().item())
         y_delta.flush()
         b_y.flush()
         lut.flush()
         print(f"PLE_GEOM gaussian cache dim={d0}:{d1}")
-        del e, x, sorted_vals, indices, y, b, delta, feature_indices
+        del e, x, sorted_vals, indices, y, y_3d, b, delta, delta_np, sorted_np
     cache.meta_path.write_text(
         json.dumps(
             {
