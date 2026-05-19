@@ -225,6 +225,7 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     raw.setdefault("compare_samples", 2)
     raw.setdefault("log_every", 10)
     raw.setdefault("rope_pairing", "half")
+    raw.setdefault("rope_rotary_dim", "auto")
     objective = str(raw["objective"])
     if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "schur_prune_ratio", "mixed"}:
         raise ValueError(f"Unsupported denoise rotator objective: {objective!r}")
@@ -330,10 +331,16 @@ def _train_and_apply_layer_rotation(
         hidden_size = int(train_result["rotation"].shape[0])
     elif str(config["axis"]) == "attention_qk_rope_gauge":
         runtime_mode = "attention_qk_rope_gauge_folded"
-        qk_geometry = _infer_attention_qk_geometry(layer, resolve_module=resolve_module)
+        qk_geometry = _infer_attention_qk_geometry(
+            layer,
+            layer_index=layer_index,
+            resolve_module=resolve_module,
+            rotary_dim_config=config.get("rope_rotary_dim", "auto"),
+        )
         train_result = _train_attention_qk_rope_gauge_rotation(
             module_stats,
             head_dim=int(qk_geometry["head_dim"]),
+            rotary_dim=int(qk_geometry["rotary_dim"]),
             q_heads=int(qk_geometry["q_heads"]),
             k_heads=int(qk_geometry["k_heads"]),
             config=config,
@@ -344,6 +351,7 @@ def _train_and_apply_layer_rotation(
             layer,
             rotation=train_result["rotation"],
             head_dim=int(qk_geometry["head_dim"]),
+            rotary_dim=int(qk_geometry["rotary_dim"]),
             q_heads=int(qk_geometry["q_heads"]),
             k_heads=int(qk_geometry["k_heads"]),
             resolve_module=resolve_module,
@@ -588,6 +596,7 @@ def _train_attention_qk_rope_gauge_rotation(
     module_stats: dict[str, dict[str, Any]],
     *,
     head_dim: int,
+    rotary_dim: int,
     q_heads: int,
     k_heads: int,
     config: dict[str, Any],
@@ -601,6 +610,7 @@ def _train_attention_qk_rope_gauge_rotation(
         raise ValueError("attention_qk_rope_gauge requires self_attn.q_proj and self_attn.k_proj stats.")
     rotator = _RopePairRotation(
         head_dim,
+        rotary_dim=int(rotary_dim),
         init_noise=float(config["init_noise"]),
         pairing=str(config.get("rope_pairing", "half")),
         device=device,
@@ -854,6 +864,7 @@ class _RopePairRotation:
         self,
         head_dim: int,
         *,
+        rotary_dim: int,
         init_noise: float,
         pairing: str,
         device: Any,
@@ -864,10 +875,16 @@ class _RopePairRotation:
         self.head_dim = int(head_dim)
         if self.head_dim <= 0 or self.head_dim % 2 != 0:
             raise ValueError(f"RoPE pair gauge requires an even positive head_dim, got {head_dim}.")
+        self.rotary_dim = int(rotary_dim)
+        if self.rotary_dim <= 0 or self.rotary_dim > self.head_dim or self.rotary_dim % 2 != 0:
+            raise ValueError(
+                f"RoPE pair gauge requires an even rotary_dim in (0, head_dim], "
+                f"got rotary_dim={rotary_dim}, head_dim={head_dim}."
+            )
         self.pairing = str(pairing)
         if self.pairing not in {"half", "interleaved"}:
             raise ValueError(f"Unsupported RoPE pairing: {pairing!r}")
-        init = float(init_noise) * torch.randn(self.head_dim // 2, device=device, dtype=dtype)
+        init = float(init_noise) * torch.randn(self.rotary_dim // 2, device=device, dtype=dtype)
         self.angles = torch.nn.Parameter(init)
 
     def parameters(self) -> list[Any]:
@@ -877,10 +894,10 @@ class _RopePairRotation:
         torch = __import__("torch")
         dtype = self.angles.dtype
         device = self.angles.device
-        matrix = torch.zeros(self.head_dim, self.head_dim, device=device, dtype=dtype)
+        matrix = torch.eye(self.head_dim, device=device, dtype=dtype)
         cos = torch.cos(self.angles)
         sin = torch.sin(self.angles)
-        half = self.head_dim // 2
+        half = self.rotary_dim // 2
         for index in range(half):
             if self.pairing == "half":
                 first = index
@@ -1391,6 +1408,7 @@ def _apply_attention_qk_rope_gauge_rotation(
     *,
     rotation: Any,
     head_dim: int,
+    rotary_dim: int,
     q_heads: int,
     k_heads: int,
     resolve_module: Any,
@@ -1403,6 +1421,12 @@ def _apply_attention_qk_rope_gauge_rotation(
     setattr(layer, "_denoise_rotator_hook_handles", [])
 
     rotation = rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
+    if int(rotation.shape[0]) != int(head_dim) or int(rotation.shape[1]) != int(head_dim):
+        raise ValueError(
+            f"attention_qk_rope_gauge expected a {head_dim}x{head_dim} rotation, got {tuple(rotation.shape)}."
+        )
+    if int(rotary_dim) <= 0 or int(rotary_dim) > int(head_dim):
+        raise ValueError(f"Invalid rotary_dim={rotary_dim} for head_dim={head_dim}.")
     with torch.no_grad():
         for name, head_count in (("self_attn.q_proj", int(q_heads)), ("self_attn.k_proj", int(k_heads))):
             module = resolve_module(layer, name)
@@ -1450,7 +1474,13 @@ def _module_rotation_side(name: str, *, axis: str) -> str:
     raise ValueError(f"Unsupported denoise rotator module: {name!r}")
 
 
-def _infer_attention_qk_geometry(layer: Any, *, resolve_module: Any) -> dict[str, int]:
+def _infer_attention_qk_geometry(
+    layer: Any,
+    *,
+    layer_index: int,
+    resolve_module: Any,
+    rotary_dim_config: Any,
+) -> dict[str, int]:
     attn = getattr(layer, "self_attn", None)
     q_proj = resolve_module(layer, "self_attn.q_proj")
     k_proj = resolve_module(layer, "self_attn.k_proj")
@@ -1473,11 +1503,54 @@ def _infer_attention_qk_geometry(layer: Any, *, resolve_module: Any) -> dict[str
         raise ValueError(
             f"Invalid q/k geometry for RoPE gauge: q_rows={q_rows}, k_rows={k_rows}, head_dim={head_dim}."
         )
+    rotary_dim = _infer_rope_rotary_dim(
+        attn,
+        layer_index=int(layer_index),
+        head_dim=head_dim,
+        rotary_dim_config=rotary_dim_config,
+    )
     return {
         "head_dim": head_dim,
+        "rotary_dim": rotary_dim,
         "q_heads": q_rows // head_dim,
         "k_heads": k_rows // head_dim,
     }
+
+
+def _infer_rope_rotary_dim(
+    attn: Any,
+    *,
+    layer_index: int,
+    head_dim: int,
+    rotary_dim_config: Any,
+) -> int:
+    if rotary_dim_config not in {None, "auto"}:
+        rotary_dim = int(rotary_dim_config)
+        if rotary_dim <= 0 or rotary_dim > int(head_dim) or rotary_dim % 2 != 0:
+            raise ValueError(f"Invalid explicit rope_rotary_dim={rotary_dim} for head_dim={head_dim}.")
+        return rotary_dim
+
+    cfg = getattr(attn, "config", None)
+    layer_type = getattr(attn, "layer_type", None)
+    if layer_type is None and cfg is not None:
+        layer_types = getattr(cfg, "layer_types", None)
+        if layer_types is not None and 0 <= int(layer_index) < len(layer_types):
+            layer_type = layer_types[int(layer_index)]
+    partial = None
+    if cfg is not None and layer_type is not None:
+        rope_parameters = getattr(cfg, "rope_parameters", None)
+        if isinstance(rope_parameters, dict):
+            params = rope_parameters.get(str(layer_type)) or {}
+            if isinstance(params, dict):
+                partial = params.get("partial_rotary_factor")
+    if partial is None:
+        partial = getattr(attn, "partial_rotary_factor", None)
+    if partial is None:
+        return int(head_dim)
+    rotary_dim = int(round(float(head_dim) * float(partial)))
+    rotary_dim = max(2, min(int(head_dim), rotary_dim))
+    rotary_dim -= rotary_dim % 2
+    return rotary_dim
 
 
 def _infer_hidden_size(layer: Any) -> int:
