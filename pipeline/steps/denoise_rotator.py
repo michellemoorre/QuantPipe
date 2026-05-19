@@ -611,6 +611,7 @@ def _train_attention_qk_rope_gauge_rotation(
     rotator = _RopePairRotation(
         head_dim,
         rotary_dim=int(rotary_dim),
+        tail_block_size=int(config["block_size"]),
         init_noise=float(config["init_noise"]),
         pairing=str(config.get("rope_pairing", "half")),
         device=device,
@@ -865,6 +866,7 @@ class _RopePairRotation:
         head_dim: int,
         *,
         rotary_dim: int,
+        tail_block_size: int,
         init_noise: float,
         pairing: str,
         device: Any,
@@ -886,9 +888,20 @@ class _RopePairRotation:
             raise ValueError(f"Unsupported RoPE pairing: {pairing!r}")
         init = float(init_noise) * torch.randn(self.rotary_dim // 2, device=device, dtype=dtype)
         self.angles = torch.nn.Parameter(init)
+        self.tail_slices = [
+            slice(start, min(start + max(1, int(tail_block_size)), self.head_dim))
+            for start in range(self.rotary_dim, self.head_dim, max(1, int(tail_block_size)))
+        ]
+        self.tail_params = torch.nn.ParameterList()
+        for slc in self.tail_slices:
+            size = int(slc.stop - slc.start)
+            tail_init = torch.eye(size, device=device, dtype=dtype)
+            if float(init_noise) > 0:
+                tail_init = tail_init + float(init_noise) * torch.randn_like(tail_init)
+            self.tail_params.append(torch.nn.Parameter(tail_init))
 
     def parameters(self) -> list[Any]:
-        return [self.angles]
+        return [self.angles, *list(self.tail_params)]
 
     def head_matrix(self) -> Any:
         torch = __import__("torch")
@@ -909,6 +922,8 @@ class _RopePairRotation:
             matrix[first, second] = -sin[index]
             matrix[second, first] = sin[index]
             matrix[second, second] = cos[index]
+        for slc, param in zip(self.tail_slices, self.tail_params, strict=True):
+            matrix[slc, slc] = _qr_orthogonal(param)
         return matrix
 
 
