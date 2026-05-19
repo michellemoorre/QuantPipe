@@ -1,0 +1,114 @@
+run:
+  name: gemma4_e2b_it_bf16_denoise_rotator_l4_pruneonly_noeval
+  seed: 49
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: denoise_rotator
+    name: denoise_rotator_l4
+    use: denoise_rotator_l4
+  - step: obr
+    name: obr_pruneonly_l4
+    use: obr_pruneonly_l4
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+denoise_rotator:
+  denoise_rotator_l4:
+    layers: [4]
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 32
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 5
+      profile_stdout: true
+    rotator:
+      objective: nm_entropy
+      score: no_comp
+      block_size: 64
+      steps: 60
+      lr: 0.01
+      init_noise: 0.01
+      max_train_samples: 16
+      compare_samples: 2
+      log_every: 10
+    execution:
+      cache_device: cpu
+      propagate_batch_size: 2
+
+obr:
+  obr_pruneonly_l4:
+    include_module_patterns:
+      - "model.language_model.layers.4.self_attn.k_proj"
+      - "model.language_model.layers.4.self_attn.v_proj"
+      - "model.language_model.layers.4.self_attn.q_proj"
+      - "model.language_model.layers.4.self_attn.o_proj"
+      - "model.language_model.layers.4.mlp.gate_proj"
+      - "model.language_model.layers.4.mlp.up_proj"
+      - "model.language_model.layers.4.mlp.down_proj"
+    exclude_module_patterns: []
+    require_protected_module_match: false
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 64
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.0
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 5
+      profile_stdout: true
+    backend:
+      name: pcg_hvp_prune_flow
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+      prune_score_alpha: 1.0
+    execution:
+      groups: [0, 1, 2, 3]
+      cache_device: cpu
+      collect_batch_size: 2
+      propagate_batch_size: 2
+      profile_stdout: true
