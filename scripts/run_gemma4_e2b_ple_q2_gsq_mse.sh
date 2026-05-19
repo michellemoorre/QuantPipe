@@ -17,6 +17,8 @@ LLOYD_ITERS="${LLOYD_ITERS:-20}"
 LR_LOGITS="${LR_LOGITS:-0.05}"
 LR_SCALES="${LR_SCALES:-0.02}"
 BEST_SCALE_MODE="${BEST_SCALE_MODE:-refit}"
+FINAL_SCALE_POLISH_STEPS="${FINAL_SCALE_POLISH_STEPS:-0}"
+FINAL_SCALE_POLISH_LR="${FINAL_SCALE_POLISH_LR:-0.01}"
 TAU_START="${TAU_START:-1.0}"
 TAU_END="${TAU_END:-0.1}"
 INIT_LOGIT_GAP="${INIT_LOGIT_GAP:-3.0}"
@@ -50,6 +52,8 @@ fi
   --lr-logits "${LR_LOGITS}" \
   --lr-scales "${LR_SCALES}" \
   --best-scale-mode "${BEST_SCALE_MODE}" \
+  --final-scale-polish-steps "${FINAL_SCALE_POLISH_STEPS}" \
+  --final-scale-polish-lr "${FINAL_SCALE_POLISH_LR}" \
   --tau-start "${TAU_START}" \
   --tau-end "${TAU_END}" \
   --init-logit-gap "${INIT_LOGIT_GAP}" \

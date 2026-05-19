@@ -90,6 +90,8 @@ def main() -> None:
         "lr_logits": args.lr_logits,
         "lr_scales": args.lr_scales,
         "best_scale_mode": args.best_scale_mode,
+        "final_scale_polish_steps": args.final_scale_polish_steps,
+        "final_scale_polish_lr": args.final_scale_polish_lr,
         "tau_start": args.tau_start,
         "tau_end": args.tau_end,
         "init_logit_gap": args.init_logit_gap,
@@ -122,6 +124,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr-logits", type=float, default=0.05)
     parser.add_argument("--lr-scales", type=float, default=0.02)
     parser.add_argument("--best-scale-mode", choices=("learned", "refit"), default="refit")
+    parser.add_argument("--final-scale-polish-steps", type=int, default=0)
+    parser.add_argument("--final-scale-polish-lr", type=float, default=0.01)
     parser.add_argument("--tau-start", type=float, default=1.0)
     parser.add_argument("--tau-end", type=float, default=0.1)
     parser.add_argument("--init-logit-gap", type=float, default=3.0)
@@ -142,6 +146,7 @@ class BlockResult:
         loss_lloyd: float,
         loss_gsq_hard: float,
         loss_gsq_refit: float,
+        loss_gsq_polished: float,
         changed_frac: float,
         row_metrics: dict[str, Any],
     ) -> None:
@@ -151,6 +156,7 @@ class BlockResult:
         self.loss_lloyd = loss_lloyd
         self.loss_gsq_hard = loss_gsq_hard
         self.loss_gsq_refit = loss_gsq_refit
+        self.loss_gsq_polished = loss_gsq_polished
         self.changed_frac = changed_frac
         self.row_metrics = row_metrics
 
@@ -163,6 +169,7 @@ class MetricTotals:
         self.loss_lloyd = 0.0
         self.loss_gsq_hard = 0.0
         self.loss_gsq_refit = 0.0
+        self.loss_gsq_polished = 0.0
         self.weighted_changed = 0.0
         self.values = 0
 
@@ -173,6 +180,7 @@ class MetricTotals:
         self.loss_lloyd += result.loss_lloyd
         self.loss_gsq_hard += result.loss_gsq_hard
         self.loss_gsq_refit += result.loss_gsq_refit
+        self.loss_gsq_polished += result.loss_gsq_polished
         n = int(result.row_metrics["num_values"])
         self.weighted_changed += result.changed_frac * n
         self.values += n
@@ -204,6 +212,7 @@ class MetricTotals:
             row("init_codes_scale_refit", self.loss_scale_refit, self.energy, storage_mb, full_storage_mb),
             row("hard_lloyd_codes_scales", self.loss_lloyd, self.energy, storage_mb, full_storage_mb),
             row("gsq_logits_best_hard", self.loss_gsq_hard, self.energy, storage_mb, full_storage_mb),
+            row("gsq_logits_best_hard_scale_polish", self.loss_gsq_polished, self.energy, storage_mb, full_storage_mb),
             {
                 **row("gsq_logits_best_hard_scale_refit", self.loss_gsq_refit, self.energy, storage_mb, full_storage_mb),
                 "changed_frac_vs_init": self.weighted_changed / max(1, self.values),
@@ -246,6 +255,15 @@ def run_block(x: torch.Tensor, *, args: argparse.Namespace, device: torch.device
     gsq_codes = values[gsq_idx]
     gsq_q = gsq_scale.unsqueeze(-1) * gsq_codes
     loss_gsq_hard = float((grouped - gsq_q).square().sum().item())
+    gsq_scale_polished = polish_scales_adam(
+        grouped,
+        gsq_codes,
+        init_scale=gsq_scale,
+        steps=args.final_scale_polish_steps,
+        lr=args.final_scale_polish_lr,
+    )
+    gsq_q_polished = gsq_scale_polished.unsqueeze(-1) * gsq_codes
+    loss_gsq_polished = float((grouped - gsq_q_polished).square().sum().item())
     gsq_scale_refit = refit_scales(grouped, gsq_codes)
     gsq_q_refit = gsq_scale_refit.unsqueeze(-1) * gsq_codes
     loss_gsq_refit = float((grouped - gsq_q_refit).square().sum().item())
@@ -258,6 +276,7 @@ def run_block(x: torch.Tensor, *, args: argparse.Namespace, device: torch.device
         "rel_mse_scale_refit": loss_scale_refit / max(energy, 1e-30),
         "rel_mse_lloyd": loss_lloyd / max(energy, 1e-30),
         "rel_mse_gsq_hard": loss_gsq_hard / max(energy, 1e-30),
+        "rel_mse_gsq_polished": loss_gsq_polished / max(energy, 1e-30),
         "rel_mse_gsq_refit": loss_gsq_refit / max(energy, 1e-30),
         "changed_frac_vs_init": changed_frac,
         "last_train_loss": trace[-1]["loss"] if trace else None,
@@ -273,6 +292,7 @@ def run_block(x: torch.Tensor, *, args: argparse.Namespace, device: torch.device
         loss_lloyd=loss_lloyd,
         loss_gsq_hard=loss_gsq_hard,
         loss_gsq_refit=loss_gsq_refit,
+        loss_gsq_polished=loss_gsq_polished,
         changed_frac=changed_frac,
         row_metrics=row_metrics,
     )
@@ -320,6 +340,28 @@ def hard_lloyd(
         codes = values[idx]
     scale = refit_scales(grouped, codes)
     return scale, idx
+
+
+def polish_scales_adam(
+    grouped: torch.Tensor,
+    codes: torch.Tensor,
+    *,
+    init_scale: torch.Tensor,
+    steps: int,
+    lr: float,
+) -> torch.Tensor:
+    if steps <= 0:
+        return init_scale.detach()
+    log_scales = torch.nn.Parameter(init_scale.clamp_min(1e-8).log())
+    opt = torch.optim.Adam([log_scales], lr=lr)
+    for _ in range(steps):
+        scales = log_scales.exp().clamp_min(1e-8)
+        q = scales.unsqueeze(-1) * codes
+        loss = (grouped - q).square().mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    return log_scales.detach().exp().clamp_min(1e-8)
 
 
 def optimize_gsq(
@@ -421,6 +463,7 @@ def write_summary(path: Path, metrics: dict[str, Any]) -> None:
         f"- steps: `{metrics['steps']}`",
         f"- lloyd_iters: `{metrics['lloyd_iters']}`",
         f"- best_scale_mode: `{metrics['best_scale_mode']}`",
+        f"- final_scale_polish_steps: `{metrics['final_scale_polish_steps']}`",
         "",
         "| method | rel MSE | full PLE MB | changed frac |",
         "|---|---:|---:|---:|",
