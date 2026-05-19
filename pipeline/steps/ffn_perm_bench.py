@@ -2428,6 +2428,22 @@ def _wanda_schur_beam_swap_search(
     elif score_mode in {"schur_block_gram", "schur_gram", "schur"}:
         weight_score = weight_cpu
         score_mode = "schur_block_gram"
+    elif score_mode in {
+        "salience_prune_loss",
+        "no_comp_prune_loss",
+        "absolute_prune_loss",
+        "hdiag_prune_loss",
+    }:
+        weight_score = weight_cpu
+        score_mode = "salience_prune_loss"
+    elif score_mode in {
+        "salience_prune_ratio",
+        "no_comp_prune_ratio",
+        "relative_prune_loss",
+        "hdiag_prune_ratio",
+    }:
+        weight_score = weight_cpu
+        score_mode = "salience_prune_ratio"
     else:
         raise ValueError(f"Unsupported Wanda Schur beam score_mode: {score_mode!r}")
     perm0 = base_perm.detach().to(device="cpu", dtype=torch_module.long).clone()
@@ -2455,7 +2471,7 @@ def _wanda_schur_beam_swap_search(
                 damp=float(damp),
                 torch_module=torch_module,
             )
-        else:
+        elif score_mode == "schur_block_gram":
             score = _schur_block_gram_score(
                 weight_score,
                 hessian_cpu,
@@ -2465,6 +2481,26 @@ def _wanda_schur_beam_swap_search(
                 damp=float(damp),
                 torch_module=torch_module,
             )
+        elif score_mode == "salience_prune_loss":
+            score = _salience_prune_block_score(
+                weight_score,
+                hessian_cpu,
+                cols,
+                pruned_idx=pruned_idx,
+                ratio=False,
+                torch_module=torch_module,
+            )
+        elif score_mode == "salience_prune_ratio":
+            score = _salience_prune_block_score(
+                weight_score,
+                hessian_cpu,
+                cols,
+                pruned_idx=pruned_idx,
+                ratio=True,
+                torch_module=torch_module,
+            )
+        else:
+            raise AssertionError(f"Unhandled Schur beam score_mode: {score_mode!r}")
         score_cache[key] = float(score)
         return float(score)
 
@@ -3362,6 +3398,32 @@ def _schur_block_row_sample_score(
     )
     scores = torch_module.einsum("cri,cij,crj->cr", gathered, kernels, gathered)
     return float(scores.min(dim=0).values.sum().item())
+
+
+def _salience_prune_block_score(
+    weight: Any,
+    hessian: Any,
+    cols: Any,
+    *,
+    pruned_idx: Any,
+    ratio: bool,
+    torch_module: Any,
+) -> float:
+    W = weight.index_select(1, cols)
+    h_diag = hessian.diagonal().index_select(0, cols).clamp_min(0.0)
+    salience = W.pow(2) * h_diag.unsqueeze(0)
+    candidate_count = int(pruned_idx.shape[0])
+    rows = int(salience.shape[0])
+    gathered = torch_module.gather(
+        salience.unsqueeze(0).expand(candidate_count, -1, -1),
+        -1,
+        pruned_idx[:, None, :].expand(-1, rows, -1),
+    )
+    dropped = gathered.sum(dim=-1)
+    if bool(ratio):
+        total = salience.sum(dim=-1).clamp_min(1.0e-12)
+        return float((dropped / total.unsqueeze(0)).min(dim=0).values.mean().item())
+    return float(dropped.min(dim=0).values.sum().item())
 
 
 def _schur_candidate_kernels(
