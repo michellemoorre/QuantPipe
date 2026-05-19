@@ -1,0 +1,135 @@
+run:
+  name: gemma4_e2b_it_bf16_denoise_rotator_permodule_columns_pruneonly_schur_dist_proxy_light
+  seed: 48
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: denoise_rotator
+    name: denoise_rotator_permodule_columns
+    use: denoise_rotator_permodule_columns
+  - step: obr
+    name: obr_pruneonly_schur
+    use: obr_pruneonly_schur
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+denoise_rotator:
+  denoise_rotator_permodule_columns:
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 64
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.5
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 256
+      profile_stdout: true
+    rotator:
+      scope: per_module
+      axis: columns
+      objective: nm_prune_ratio
+      score: no_comp
+      block_size: 64
+      steps: 60
+      lr: 0.01
+      init_noise: 0.01
+      max_train_samples: 32
+      compare_samples: 1
+      log_every: 20
+    execution:
+      cache_device: cpu
+      propagate_batch_size: 2
+
+obr:
+  obr_pruneonly_schur:
+    include_module_patterns:
+      - "model.language_model.layers.*.self_attn.k_proj"
+      - "model.language_model.layers.*.self_attn.v_proj"
+      - "model.language_model.layers.*.self_attn.q_proj"
+      - "model.language_model.layers.*.self_attn.o_proj"
+      - "model.language_model.layers.*.mlp.gate_proj"
+      - "model.language_model.layers.*.mlp.up_proj"
+      - "model.language_model.layers.*.mlp.down_proj"
+    exclude_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    protected_module_patterns:
+      - "model.language_model.per_layer_model_projection"
+      - "model.language_model.per_layer_projection_norm"
+      - "model.language_model.layers.*.per_layer_input_gate"
+      - "model.language_model.layers.*.per_layer_projection"
+      - "model.language_model.layers.*.post_per_layer_input_norm"
+    require_protected_module_match: true
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
+      n_samples: 256
+      seq_len: 5120
+      sample_mode: row_views
+      format: plain
+    compression:
+      w_bits: 16
+      w_groupsize: 64
+      w_symmetric: true
+      w_clip: false
+      pruning_only: true
+      prune_n: 4
+      prune_m: 8
+      percdamp: 0.01
+      obr_alpha: 0.5
+      qep_alpha: 0.5
+      quant_fit_mode: post_prune_comp
+      gptq_quant_mode: full
+      prune_score: schur
+      max_obr_layers: 256
+      profile_stdout: true
+    backend:
+      name: pcg_hvp
+      row_batch_size: 4096
+      pcg_iters: 24
+      pcg_preconditioner: jacobi
+    execution:
+      groups: [0, 1, 2, 3]
+      cache_device: cpu
+      profile_stdout: true
+
+eval:
+  dist_proxy_light:
+    method: distribution_proxy
+    profile: light
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
