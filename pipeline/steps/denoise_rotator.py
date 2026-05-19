@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import time
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -218,10 +219,13 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     raw.setdefault("loss_input_weight", 1.0)
     raw.setdefault("loss_output_weight", 1.0)
     raw.setdefault("max_train_samples", None)
+    raw.setdefault("objective_max_rows", None)
+    raw.setdefault("objective_row_select", "top_norm")
+    raw.setdefault("schur_damp", 1.0e-4)
     raw.setdefault("compare_samples", 2)
     raw.setdefault("log_every", 10)
     objective = str(raw["objective"])
-    if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "mixed"}:
+    if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "schur_prune_ratio", "mixed"}:
         raise ValueError(f"Unsupported denoise rotator objective: {objective!r}")
     scope = str(raw["scope"])
     if scope not in {"shared_layer", "per_module"}:
@@ -232,6 +236,9 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     score = str(raw["score"])
     if score not in {"no_comp", "wanda", "magnitude"}:
         raise ValueError(f"Unsupported denoise rotator score: {score!r}")
+    row_select = str(raw["objective_row_select"])
+    if row_select not in {"top_norm", "stride", "first"}:
+        raise ValueError(f"Unsupported denoise rotator objective_row_select: {row_select!r}")
     modules = [str(name) for name in raw.get("modules") or []]
     unknown = sorted(set(modules) - set(ROTATOR_MODULES))
     if unknown:
@@ -659,14 +666,24 @@ def _rotation_objective(
     output_loss = None
     for name, payload in module_stats.items():
         if payload["side"] == "input":
-            salience = _input_side_salience(rotator, payload, score=str(config["score"]), torch_module=torch)
             weight = float(config["loss_input_weight"])
-            side_loss = _salience_loss(salience, objective=str(config["objective"]), torch_module=torch)
+            side_loss = _side_rotation_loss(
+                rotator,
+                payload,
+                side="input",
+                config=config,
+                torch_module=torch,
+            )
             input_loss = side_loss if input_loss is None else input_loss + side_loss
         else:
-            salience = _output_side_salience(rotator, payload, score=str(config["score"]), torch_module=torch)
             weight = float(config["loss_output_weight"])
-            side_loss = _salience_loss(salience, objective=str(config["objective"]), torch_module=torch)
+            side_loss = _side_rotation_loss(
+                rotator,
+                payload,
+                side="output",
+                config=config,
+                torch_module=torch,
+            )
             output_loss = side_loss if output_loss is None else output_loss + side_loss
         total = weight * side_loss if total is None else total + weight * side_loss
     if total is None:
@@ -675,6 +692,33 @@ def _rotation_objective(
         "input_loss": float(input_loss.detach().item()) if input_loss is not None else 0.0,
         "output_loss": float(output_loss.detach().item()) if output_loss is not None else 0.0,
     }
+
+
+def _side_rotation_loss(
+    rotator: _BlockOrthogonalRotation,
+    payload: dict[str, Any],
+    *,
+    side: str,
+    config: dict[str, Any],
+    torch_module: Any,
+) -> Any:
+    objective = str(config["objective"])
+    if objective == "schur_prune_ratio":
+        if side != "input":
+            raise ValueError("schur_prune_ratio is currently supported only for input/column rotations.")
+        return _input_side_schur_prune_ratio_loss(
+            rotator,
+            payload,
+            max_rows=config.get("objective_max_rows"),
+            row_select=str(config.get("objective_row_select", "top_norm")),
+            damp=float(config.get("schur_damp", 1.0e-4)),
+            torch_module=torch_module,
+        )
+    if side == "input":
+        salience = _input_side_salience(rotator, payload, score=str(config["score"]), torch_module=torch_module)
+    else:
+        salience = _output_side_salience(rotator, payload, score=str(config["score"]), torch_module=torch_module)
+    return _salience_loss(salience, objective=objective, torch_module=torch_module)
 
 
 def _input_side_salience(
@@ -696,6 +740,153 @@ def _input_side_salience(
     rotated_weight = torch.cat(blocks, dim=1)
     h_diag = torch.cat(h_diag_blocks, dim=0)
     return _score_salience(rotated_weight, h_diag, score=score, torch_module=torch)
+
+
+def _input_side_schur_prune_ratio_loss(
+    rotator: _BlockOrthogonalRotation,
+    payload: dict[str, Any],
+    *,
+    max_rows: Any,
+    row_select: str,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    torch = torch_module
+    weight = payload["weight"]
+    hessian = payload["hessian"]
+    row_index = _objective_row_index(
+        weight,
+        max_rows=max_rows,
+        row_select=row_select,
+        torch_module=torch,
+    )
+    if row_index is not None:
+        weight = weight.index_select(0, row_index)
+    losses = []
+    for slc, q in rotator.iter_blocks():
+        block_weight = weight[:, slc] @ q.T
+        block_hessian = hessian[slc, slc]
+        block_hessian = q @ block_hessian @ q.T
+        losses.append(
+            _schur_prune_ratio_loss_for_block(
+                block_weight,
+                block_hessian,
+                damp=float(damp),
+                torch_module=torch,
+            )
+        )
+    if not losses:
+        return weight.new_tensor(0.0)
+    return torch.stack(losses).mean()
+
+
+def _objective_row_index(
+    weight: Any,
+    *,
+    max_rows: Any,
+    row_select: str,
+    torch_module: Any,
+) -> Any | None:
+    if max_rows is None:
+        return None
+    limit = int(max_rows)
+    rows = int(weight.shape[0])
+    if limit <= 0 or limit >= rows:
+        return None
+    torch = torch_module
+    if row_select == "first":
+        return torch.arange(limit, device=weight.device, dtype=torch.long)
+    if row_select == "stride":
+        return torch.linspace(0, rows - 1, steps=limit, device=weight.device).round().long()
+    if row_select == "top_norm":
+        score = weight.float().pow(2).sum(dim=1)
+        return torch.topk(score, limit, largest=True).indices
+    raise ValueError(f"Unsupported objective_row_select: {row_select!r}")
+
+
+def _schur_prune_ratio_loss_for_block(
+    weight: Any,
+    hessian: Any,
+    *,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    torch = torch_module
+    prune_m = 8
+    prune_n = 4
+    usable = int(weight.shape[1]) - (int(weight.shape[1]) % prune_m)
+    if usable <= 0:
+        return weight.new_tensor(0.0)
+    weight = weight[:, :usable]
+    hessian = hessian[:usable, :usable]
+    groups = usable // prune_m
+    grouped = weight.reshape(weight.shape[0], groups, prune_m)
+    h_blocks = hessian.reshape(groups, prune_m, groups, prune_m)
+    h_blocks = h_blocks[torch.arange(groups, device=weight.device), :, torch.arange(groups, device=weight.device), :]
+    h_blocks = 0.5 * (h_blocks + h_blocks.transpose(-1, -2))
+    keep_idx, pruned_idx = _nm_candidate_indices(
+        keep_count=prune_m - prune_n,
+        prune_m=prune_m,
+        device=weight.device,
+        torch_module=torch,
+    )
+    kernels = _schur_candidate_kernels(
+        h_blocks,
+        keep_idx=keep_idx,
+        pruned_idx=pruned_idx,
+        damp=float(damp),
+        torch_module=torch,
+    )
+    candidate_count = int(pruned_idx.shape[0])
+    gathered = torch.gather(
+        grouped.unsqueeze(0).expand(candidate_count, -1, -1, -1),
+        -1,
+        pruned_idx[:, None, None, :].expand(-1, grouped.shape[0], groups, -1),
+    )
+    scores = torch.einsum("crgi,cgij,crgj->crg", gathered, kernels, gathered)
+    best = scores.min(dim=0).values
+    h_diag = h_blocks.diagonal(dim1=-2, dim2=-1).abs().clamp_min(1.0e-12)
+    denom = (grouped.float().pow(2) * h_diag.unsqueeze(0)).sum(dim=-1).clamp_min(1.0e-12)
+    return (best / denom).mean()
+
+
+def _nm_candidate_indices(
+    *,
+    keep_count: int,
+    prune_m: int,
+    device: Any,
+    torch_module: Any,
+) -> tuple[Any, Any]:
+    torch = torch_module
+    choices = list(combinations(range(int(prune_m)), int(keep_count)))
+    keep_idx = torch.tensor(choices, dtype=torch.long, device=device)
+    all_cols = set(range(int(prune_m)))
+    pruned = [sorted(all_cols - set(choice)) for choice in choices]
+    pruned_idx = torch.tensor(pruned, dtype=torch.long, device=device)
+    return keep_idx, pruned_idx
+
+
+def _candidate_subblocks(blocks: Any, row_idx: Any, col_idx: Any) -> Any:
+    return blocks[:, row_idx.unsqueeze(-1), col_idx.unsqueeze(-2)]
+
+
+def _schur_candidate_kernels(
+    h_blocks: Any,
+    *,
+    keep_idx: Any,
+    pruned_idx: Any,
+    damp: float,
+    torch_module: Any,
+) -> Any:
+    torch = torch_module
+    retained = _candidate_subblocks(h_blocks, keep_idx, keep_idx)
+    pruned = _candidate_subblocks(h_blocks, pruned_idx, pruned_idx)
+    cross = _candidate_subblocks(h_blocks, pruned_idx, keep_idx)
+    eye = torch.eye(int(keep_idx.shape[1]), dtype=h_blocks.dtype, device=h_blocks.device)
+    retained = retained + float(damp) * eye
+    solved = torch.linalg.solve(retained, cross.transpose(-1, -2))
+    kernels = pruned - cross @ solved
+    return 0.5 * (kernels + kernels.transpose(-1, -2))
 
 
 def _output_side_salience(
