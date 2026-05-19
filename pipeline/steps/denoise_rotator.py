@@ -186,6 +186,8 @@ def denoise_rotator_step(
             "layers": [int(index) for index in layer_indices],
             "block_size": int(train_cfg["block_size"]),
             "objective": str(train_cfg["objective"]),
+            "scope": str(train_cfg["scope"]),
+            "axis": str(train_cfg["axis"]),
         },
     )
     artifacts.metrics["layers"] = float(len(rows))
@@ -203,6 +205,8 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("denoise_rotator rotator config must be a mapping.")
     raw.setdefault("modules", list(ROTATOR_MODULES))
+    raw.setdefault("scope", "shared_layer")
+    raw.setdefault("axis", "denoise_residual")
     raw.setdefault("objective", "nm_entropy")
     raw.setdefault("score", "no_comp")
     raw.setdefault("block_size", 64)
@@ -217,8 +221,14 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     raw.setdefault("compare_samples", 2)
     raw.setdefault("log_every", 10)
     objective = str(raw["objective"])
-    if objective not in {"nm_entropy", "nm_gap", "mixed"}:
+    if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "mixed"}:
         raise ValueError(f"Unsupported denoise rotator objective: {objective!r}")
+    scope = str(raw["scope"])
+    if scope not in {"shared_layer", "per_module"}:
+        raise ValueError(f"Unsupported denoise rotator scope: {scope!r}")
+    axis = str(raw["axis"])
+    if axis not in {"denoise_residual", "columns"}:
+        raise ValueError(f"Unsupported denoise rotator axis: {axis!r}")
     score = str(raw["score"])
     if score not in {"no_comp", "wanda", "magnitude"}:
         raise ValueError(f"Unsupported denoise rotator score: {score!r}")
@@ -286,52 +296,43 @@ def _train_and_apply_layer_rotation(
         forward_layer_sample=forward_layer_sample,
         torch_module=torch,
         max_train_samples=config.get("max_train_samples"),
+        axis=str(config["axis"]),
     )
     collect_s = time.perf_counter() - collect_started
 
     hidden_size = _infer_hidden_size(layer)
-    rotator = _BlockOrthogonalRotation(
-        hidden_size,
-        block_size=int(config["block_size"]),
-        init_noise=float(config["init_noise"]),
-        device=torch.device(device),
-        dtype=torch.float32,
-        torch_module=torch,
-    )
-    optimizer = torch.optim.AdamW(
-        rotator.parameters(),
-        lr=float(config["lr"]),
-        weight_decay=float(config["weight_decay"]),
-    )
-    loss_trace = []
     train_started = time.perf_counter()
-    loss_initial = None
-    log_every = max(0, int(config.get("log_every") or 0))
-    for step in range(int(config["steps"]) + 1):
-        optimizer.zero_grad(set_to_none=True)
-        loss, parts = _rotation_objective(rotator, module_stats, config=config, torch_module=torch)
-        if loss_initial is None:
-            loss_initial = float(loss.detach().item())
-        if step == int(config["steps"]):
-            loss_trace.append({"step": step, "loss": float(loss.detach().item()), **parts})
-            break
-        loss.backward()
-        grad_clip = float(config["grad_clip_norm"])
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(rotator.parameters(), grad_clip)
-        optimizer.step()
-        if log_every and (step == 0 or (step + 1) % log_every == 0):
-            loss_trace.append({"step": step + 1, "loss": float(loss.detach().item()), **parts})
+    if str(config["scope"]) == "per_module":
+        train_result = _train_per_module_rotations(
+            module_stats,
+            config=config,
+            device=torch.device(device),
+            torch_module=torch,
+        )
+        _apply_module_specific_rotations(
+            layer,
+            rotations=train_result["rotations"],
+            resolve_module=resolve_module,
+            torch_module=torch,
+            axis=str(config["axis"]),
+        )
+    else:
+        hidden_size = _infer_hidden_size(layer)
+        train_result = _train_shared_rotation(
+            hidden_size,
+            module_stats,
+            config=config,
+            device=torch.device(device),
+            torch_module=torch,
+        )
+        _apply_module_specific_rotations(
+            layer,
+            rotations={name: train_result["rotation"] for name in modules},
+            resolve_module=resolve_module,
+            torch_module=torch,
+            axis=str(config["axis"]),
+        )
     train_s = time.perf_counter() - train_started
-
-    rotation = rotator.full_matrix().detach()
-    _apply_module_local_rotation(
-        layer,
-        rotation=rotation,
-        resolve_module=resolve_module,
-        torch_module=torch,
-        modules=modules,
-    )
     layers[layer_index] = layer
     sync_device(torch.device(device))
 
@@ -354,18 +355,21 @@ def _train_and_apply_layer_rotation(
         "layer_prefix": layer_prefix,
         "modules": modules,
         "hidden_size": int(hidden_size),
+        "scope": str(config["scope"]),
+        "axis": str(config["axis"]),
         "block_size": int(config["block_size"]),
         "objective": str(config["objective"]),
         "score": str(config["score"]),
         "runtime_mode": "module_local_hooks",
         "steps": int(config["steps"]),
         "lr": float(config["lr"]),
-        "loss_initial": float(loss_initial if loss_initial is not None else 0.0),
-        "loss_final": float(loss_trace[-1]["loss"]),
-        "loss_gain": float((loss_initial if loss_initial is not None else 0.0) - loss_trace[-1]["loss"]),
+        "loss_initial": float(train_result["loss_initial"]),
+        "loss_final": float(train_result["loss_final"]),
+        "loss_gain": float(train_result["loss_initial"] - train_result["loss_final"]),
         "collect_s": collect_s,
         "train_s": train_s,
-        "loss_trace": loss_trace,
+        "loss_trace": train_result["loss_trace"],
+        "per_module_loss": train_result.get("per_module_loss", {}),
         "module_stats": {
             name: {
                 "shape": list(payload["weight"].shape),
@@ -390,6 +394,129 @@ def _available_modules(layer: Any, modules: list[str], resolve_module: Any) -> l
     return available
 
 
+def _train_shared_rotation(
+    hidden_size: int,
+    module_stats: dict[str, dict[str, Any]],
+    *,
+    config: dict[str, Any],
+    device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    torch = torch_module
+    rotator = _BlockOrthogonalRotation(
+        hidden_size,
+        block_size=int(config["block_size"]),
+        init_noise=float(config["init_noise"]),
+        device=device,
+        dtype=torch.float32,
+        torch_module=torch,
+    )
+    loss_initial, loss_final, loss_trace = _optimize_rotator(
+        rotator,
+        lambda: _rotation_objective(rotator, module_stats, config=config, torch_module=torch),
+        config=config,
+        torch_module=torch,
+    )
+    return {
+        "rotation": rotator.full_matrix().detach(),
+        "loss_initial": loss_initial,
+        "loss_final": loss_final,
+        "loss_trace": loss_trace,
+    }
+
+
+def _train_per_module_rotations(
+    module_stats: dict[str, dict[str, Any]],
+    *,
+    config: dict[str, Any],
+    device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    torch = torch_module
+    rotations = {}
+    per_module_loss = {}
+    loss_trace = []
+    total_initial = 0.0
+    total_final = 0.0
+    for name, payload in module_stats.items():
+        dim = int(payload["weight"].shape[1] if payload["side"] == "input" else payload["weight"].shape[0])
+        rotator = _BlockOrthogonalRotation(
+            dim,
+            block_size=min(int(config["block_size"]), dim),
+            init_noise=float(config["init_noise"]),
+            device=device,
+            dtype=torch.float32,
+            torch_module=torch,
+        )
+        one_stats = {name: payload}
+        loss_initial, loss_final, trace = _optimize_rotator(
+            rotator,
+            lambda one_stats=one_stats, rotator=rotator: _rotation_objective(
+                rotator,
+                one_stats,
+                config=config,
+                torch_module=torch,
+            ),
+            config=config,
+            torch_module=torch,
+        )
+        rotations[name] = rotator.full_matrix().detach()
+        per_module_loss[name] = {
+            "initial": loss_initial,
+            "final": loss_final,
+            "gain": loss_initial - loss_final,
+        }
+        total_initial += loss_initial
+        total_final += loss_final
+        for row in trace:
+            tagged = dict(row)
+            tagged["module"] = name
+            loss_trace.append(tagged)
+    return {
+        "rotations": rotations,
+        "loss_initial": total_initial,
+        "loss_final": total_final,
+        "loss_trace": loss_trace,
+        "per_module_loss": per_module_loss,
+    }
+
+
+def _optimize_rotator(
+    rotator: _BlockOrthogonalRotation,
+    objective_fn: Any,
+    *,
+    config: dict[str, Any],
+    torch_module: Any,
+) -> tuple[float, float, list[dict[str, Any]]]:
+    torch = torch_module
+    optimizer = torch.optim.AdamW(
+        rotator.parameters(),
+        lr=float(config["lr"]),
+        weight_decay=float(config["weight_decay"]),
+    )
+    loss_trace = []
+    loss_initial = None
+    loss_final = None
+    log_every = max(0, int(config.get("log_every") or 0))
+    for step in range(int(config["steps"]) + 1):
+        optimizer.zero_grad(set_to_none=True)
+        loss, parts = objective_fn()
+        if loss_initial is None:
+            loss_initial = float(loss.detach().item())
+        if step == int(config["steps"]):
+            loss_final = float(loss.detach().item())
+            loss_trace.append({"step": step, "loss": loss_final, **parts})
+            break
+        loss.backward()
+        grad_clip = float(config["grad_clip_norm"])
+        if grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(rotator.parameters(), grad_clip)
+        optimizer.step()
+        if log_every and (step == 0 or (step + 1) % log_every == 0):
+            loss_trace.append({"step": step + 1, "loss": float(loss.detach().item()), **parts})
+    return float(loss_initial), float(loss_final), loss_trace
+
+
 def _collect_module_statistics(
     *,
     layer: Any,
@@ -403,6 +530,7 @@ def _collect_module_statistics(
     forward_layer_sample: Any,
     torch_module: Any,
     max_train_samples: int | None,
+    axis: str,
 ) -> dict[str, dict[str, Any]]:
     torch = torch_module
     wrappers = {}
@@ -452,11 +580,12 @@ def _collect_module_statistics(
         weight = wrapper.layer.weight.detach().float()
         hessian = wrapper.H.detach().float()
         h_diag = hessian.diagonal().detach().float().abs().clamp_min(1.0e-12)
+        side = _module_rotation_side(name, axis=axis)
         stats[name] = {
             "weight": weight,
-            "hessian": hessian if name in INPUT_SIDE_MODULES else None,
+            "hessian": hessian,
             "h_diag": h_diag,
-            "side": "input" if name in INPUT_SIDE_MODULES else "output",
+            "side": side,
         }
         wrapper.free()
     return stats
@@ -609,6 +738,8 @@ def _salience_loss(salience: Any, *, objective: str, torch_module: Any) -> Any:
         return _group_entropy(grouped, torch_module=torch_module)
     if objective == "nm_gap":
         return _group_gap_loss(grouped, torch_module=torch_module)
+    if objective == "nm_prune_ratio":
+        return _group_prune_ratio_loss(grouped, torch_module=torch_module)
     if objective == "mixed":
         return _group_entropy(grouped, torch_module=torch_module) + 0.25 * _group_gap_loss(
             grouped,
@@ -630,51 +761,66 @@ def _group_gap_loss(grouped: Any, *, torch_module: Any) -> Any:
     return (bottom.add(1.0e-20).log() - top.add(1.0e-20).log()).mean()
 
 
-def _apply_module_local_rotation(
+def _group_prune_ratio_loss(grouped: Any, *, torch_module: Any) -> Any:
+    torch = torch_module
+    sorted_values = torch.sort(grouped, dim=-1, descending=True).values
+    dropped = sorted_values[..., 4:].sum(dim=-1)
+    total = sorted_values.sum(dim=-1).clamp_min(1.0e-20)
+    return (dropped / total).mean()
+
+
+def _apply_module_specific_rotations(
     layer: Any,
     *,
-    rotation: Any,
+    rotations: dict[str, Any],
     resolve_module: Any,
     torch_module: Any,
-    modules: list[str],
+    axis: str,
 ) -> None:
     torch = torch_module
-    rotation = rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
     handles = list(getattr(layer, "_denoise_rotator_hook_handles", []) or [])
     for handle in handles:
         handle.remove()
     handles = []
 
-    def _rotate_input(_module: Any, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
-        if not inputs:
-            return inputs
-        hidden = inputs[0]
-        rot = rotation.to(device=hidden.device, dtype=hidden.dtype)
-        return (hidden @ rot.T,) + tuple(inputs[1:])
+    def _rotate_input(rotation: Any) -> Any:
+        def hook(_module: Any, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+            if not inputs:
+                return inputs
+            hidden = inputs[0]
+            rot = rotation.to(device=hidden.device, dtype=hidden.dtype)
+            return (hidden @ rot.T,) + tuple(inputs[1:])
 
-    def _rotate_output(_module: Any, _inputs: tuple[Any, ...], output: Any) -> Any:
-        if not torch.is_tensor(output) and not isinstance(output, tuple):
-            return output
-        if isinstance(output, tuple):
-            if not output:
+        return hook
+
+    def _rotate_output(rotation: Any) -> Any:
+        def hook(_module: Any, _inputs: tuple[Any, ...], output: Any) -> Any:
+            if not torch.is_tensor(output) and not isinstance(output, tuple):
                 return output
-            first = output[0]
-            rot = rotation.to(device=first.device, dtype=first.dtype)
-            return (first @ rot,) + tuple(output[1:])
-        rot = rotation.to(device=output.device, dtype=output.dtype)
-        return output @ rot
+            if isinstance(output, tuple):
+                if not output:
+                    return output
+                first = output[0]
+                rot = rotation.to(device=first.device, dtype=first.dtype)
+                return (first @ rot,) + tuple(output[1:])
+            rot = rotation.to(device=output.device, dtype=output.dtype)
+            return output @ rot
+
+        return hook
 
     with torch.no_grad():
-        for name in modules:
+        for name, raw_rotation in rotations.items():
+            rotation = raw_rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
             try:
                 module = resolve_module(layer, name)
             except AttributeError:
                 continue
-            if name in INPUT_SIDE_MODULES:
+            side = _module_rotation_side(name, axis=axis)
+            if side == "input":
                 weight = module.weight.data.float()
                 module.weight.data.copy_((weight @ rotation.T).to(dtype=module.weight.dtype))
-                handles.append(module.register_forward_pre_hook(_rotate_input))
-            elif name in OUTPUT_SIDE_MODULES:
+                handles.append(module.register_forward_pre_hook(_rotate_input(rotation)))
+            elif side == "output":
                 weight = module.weight.data.float()
                 rows = min(rotation.shape[0], weight.shape[0])
                 updated = weight.clone()
@@ -683,9 +829,19 @@ def _apply_module_local_rotation(
                 if getattr(module, "bias", None) is not None:
                     bias = module.bias.data.float()
                     module.bias.data.copy_((bias @ rotation[: rows, :rows].T).to(dtype=module.bias.dtype))
-                handles.append(module.register_forward_hook(_rotate_output))
+                handles.append(module.register_forward_hook(_rotate_output(rotation)))
     setattr(layer, "_denoise_rotator_hook_handles", handles)
     setattr(layer, "_denoise_rotator_runtime_mode", "module_local_hooks")
+
+
+def _module_rotation_side(name: str, *, axis: str) -> str:
+    if axis == "columns":
+        return "input"
+    if name in INPUT_SIDE_MODULES:
+        return "input"
+    if name in OUTPUT_SIDE_MODULES:
+        return "output"
+    raise ValueError(f"Unsupported denoise rotator module: {name!r}")
 
 
 def _infer_hidden_size(layer: Any) -> int:
@@ -775,6 +931,8 @@ def _summary_markdown(rows: list[dict[str, Any]], *, config: dict[str, Any]) -> 
         "",
         f"- objective: `{config['objective']}`",
         f"- score: `{config['score']}`",
+        f"- scope: `{config['scope']}`",
+        f"- axis: `{config['axis']}`",
         f"- block_size: `{config['block_size']}`",
         f"- steps: `{config['steps']}`",
         "",
