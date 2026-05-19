@@ -344,7 +344,7 @@ def optimize_gsq(
     trace: list[dict[str, float]] = []
     with torch.no_grad():
         best_idx = init_idx.detach().clone()
-        best_scale = scale0.detach().clone()
+        best_scale = refit_scales(grouped, values[best_idx]).detach()
         best_loss = hard_loss(grouped, values, best_scale, best_idx)
     for step in range(max(0, args.steps)):
         if args.steps <= 1:
@@ -369,7 +369,7 @@ def optimize_gsq(
         with torch.no_grad():
             log_scales.clamp_(min=math.log(1e-8), max=math.log(float(scale0.max().item()) * 16.0 + 1e-8))
             hard_idx = logits.argmax(dim=-1)
-            hard_scale = log_scales.exp().clamp_min(1e-8)
+            hard_scale = refit_scales(grouped, values[hard_idx])
             current_hard_loss = hard_loss(grouped, values, hard_scale, hard_idx)
             if current_hard_loss < best_loss:
                 best_loss = current_hard_loss
