@@ -224,6 +224,7 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     raw.setdefault("schur_damp", 1.0e-4)
     raw.setdefault("compare_samples", 2)
     raw.setdefault("log_every", 10)
+    raw.setdefault("rope_pairing", "half")
     objective = str(raw["objective"])
     if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "schur_prune_ratio", "mixed"}:
         raise ValueError(f"Unsupported denoise rotator objective: {objective!r}")
@@ -231,7 +232,7 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     if scope not in {"shared_layer", "per_module"}:
         raise ValueError(f"Unsupported denoise rotator scope: {scope!r}")
     axis = str(raw["axis"])
-    if axis not in {"denoise_residual", "columns", "attention_value_gauge"}:
+    if axis not in {"denoise_residual", "columns", "attention_value_gauge", "attention_qk_rope_gauge"}:
         raise ValueError(f"Unsupported denoise rotator axis: {axis!r}")
     score = str(raw["score"])
     if score not in {"no_comp", "wanda", "magnitude"}:
@@ -239,6 +240,9 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     row_select = str(raw["objective_row_select"])
     if row_select not in {"top_norm", "stride", "first"}:
         raise ValueError(f"Unsupported denoise rotator objective_row_select: {row_select!r}")
+    rope_pairing = str(raw["rope_pairing"])
+    if rope_pairing not in {"half", "interleaved"}:
+        raise ValueError(f"Unsupported denoise rotator rope_pairing: {rope_pairing!r}")
     modules = [str(name) for name in raw.get("modules") or []]
     unknown = sorted(set(modules) - set(ROTATOR_MODULES))
     if unknown:
@@ -324,6 +328,28 @@ def _train_and_apply_layer_rotation(
             torch_module=torch,
         )
         hidden_size = int(train_result["rotation"].shape[0])
+    elif str(config["axis"]) == "attention_qk_rope_gauge":
+        runtime_mode = "attention_qk_rope_gauge_folded"
+        qk_geometry = _infer_attention_qk_geometry(layer, resolve_module=resolve_module)
+        train_result = _train_attention_qk_rope_gauge_rotation(
+            module_stats,
+            head_dim=int(qk_geometry["head_dim"]),
+            q_heads=int(qk_geometry["q_heads"]),
+            k_heads=int(qk_geometry["k_heads"]),
+            config=config,
+            device=torch.device(device),
+            torch_module=torch,
+        )
+        _apply_attention_qk_rope_gauge_rotation(
+            layer,
+            rotation=train_result["rotation"],
+            head_dim=int(qk_geometry["head_dim"]),
+            q_heads=int(qk_geometry["q_heads"]),
+            k_heads=int(qk_geometry["k_heads"]),
+            resolve_module=resolve_module,
+            torch_module=torch,
+        )
+        hidden_size = int(qk_geometry["head_dim"])
     elif str(config["scope"]) == "per_module":
         runtime_mode = "module_local_hooks"
         train_result = _train_per_module_rotations(
@@ -558,6 +584,58 @@ def _train_attention_value_gauge_rotation(
     }
 
 
+def _train_attention_qk_rope_gauge_rotation(
+    module_stats: dict[str, dict[str, Any]],
+    *,
+    head_dim: int,
+    q_heads: int,
+    k_heads: int,
+    config: dict[str, Any],
+    device: Any,
+    torch_module: Any,
+) -> dict[str, Any]:
+    torch = torch_module
+    q_stats = module_stats.get("self_attn.q_proj")
+    k_stats = module_stats.get("self_attn.k_proj")
+    if q_stats is None or k_stats is None:
+        raise ValueError("attention_qk_rope_gauge requires self_attn.q_proj and self_attn.k_proj stats.")
+    rotator = _RopePairRotation(
+        head_dim,
+        init_noise=float(config["init_noise"]),
+        pairing=str(config.get("rope_pairing", "half")),
+        device=device,
+        dtype=torch.float32,
+        torch_module=torch,
+    )
+    loss_initial, loss_final, loss_trace = _optimize_rotator(
+        rotator,
+        lambda: _attention_qk_rope_gauge_objective(
+            rotator,
+            q_stats=q_stats,
+            k_stats=k_stats,
+            q_heads=int(q_heads),
+            k_heads=int(k_heads),
+            config=config,
+            torch_module=torch,
+        ),
+        config=config,
+        torch_module=torch,
+    )
+    return {
+        "rotation": rotator.head_matrix().detach(),
+        "loss_initial": loss_initial,
+        "loss_final": loss_final,
+        "loss_trace": loss_trace,
+        "per_module_loss": {
+            "self_attn.q_proj+self_attn.k_proj": {
+                "initial": loss_initial,
+                "final": loss_final,
+                "gain": loss_initial - loss_final,
+            }
+        },
+    }
+
+
 def _attention_value_gauge_objective(
     rotator: _BlockOrthogonalRotation,
     *,
@@ -579,6 +657,39 @@ def _attention_value_gauge_objective(
     return total, {
         "input_loss": float(v_loss.detach().item()),
         "output_loss": float(o_loss.detach().item()),
+    }
+
+
+def _attention_qk_rope_gauge_objective(
+    rotator: "_RopePairRotation",
+    *,
+    q_stats: dict[str, Any],
+    k_stats: dict[str, Any],
+    q_heads: int,
+    k_heads: int,
+    config: dict[str, Any],
+    torch_module: Any,
+) -> tuple[Any, dict[str, float]]:
+    q_salience = _rope_pair_output_salience(
+        rotator,
+        q_stats,
+        head_count=int(q_heads),
+        score=str(config["score"]),
+        torch_module=torch_module,
+    )
+    k_salience = _rope_pair_output_salience(
+        rotator,
+        k_stats,
+        head_count=int(k_heads),
+        score=str(config["score"]),
+        torch_module=torch_module,
+    )
+    q_loss = _salience_loss(q_salience, objective=str(config["objective"]), torch_module=torch_module)
+    k_loss = _salience_loss(k_salience, objective=str(config["objective"]), torch_module=torch_module)
+    total = float(config["loss_input_weight"]) * q_loss + float(config["loss_output_weight"]) * k_loss
+    return total, {
+        "input_loss": float(q_loss.detach().item()),
+        "output_loss": float(k_loss.detach().item()),
     }
 
 
@@ -736,6 +847,52 @@ class _BlockOrthogonalRotation:
         for slc, q in self.iter_blocks():
             out[slc, slc] = q
         return out
+
+
+class _RopePairRotation:
+    def __init__(
+        self,
+        head_dim: int,
+        *,
+        init_noise: float,
+        pairing: str,
+        device: Any,
+        dtype: Any,
+        torch_module: Any,
+    ) -> None:
+        torch = torch_module
+        self.head_dim = int(head_dim)
+        if self.head_dim <= 0 or self.head_dim % 2 != 0:
+            raise ValueError(f"RoPE pair gauge requires an even positive head_dim, got {head_dim}.")
+        self.pairing = str(pairing)
+        if self.pairing not in {"half", "interleaved"}:
+            raise ValueError(f"Unsupported RoPE pairing: {pairing!r}")
+        init = float(init_noise) * torch.randn(self.head_dim // 2, device=device, dtype=dtype)
+        self.angles = torch.nn.Parameter(init)
+
+    def parameters(self) -> list[Any]:
+        return [self.angles]
+
+    def head_matrix(self) -> Any:
+        torch = __import__("torch")
+        dtype = self.angles.dtype
+        device = self.angles.device
+        matrix = torch.zeros(self.head_dim, self.head_dim, device=device, dtype=dtype)
+        cos = torch.cos(self.angles)
+        sin = torch.sin(self.angles)
+        half = self.head_dim // 2
+        for index in range(half):
+            if self.pairing == "half":
+                first = index
+                second = index + half
+            else:
+                first = 2 * index
+                second = first + 1
+            matrix[first, first] = cos[index]
+            matrix[first, second] = -sin[index]
+            matrix[second, first] = sin[index]
+            matrix[second, second] = cos[index]
+        return matrix
 
 
 def _qr_orthogonal(param: Any) -> Any:
@@ -1043,6 +1200,33 @@ def _output_side_salience(
     return _score_salience(rotated_weight, payload["h_diag"], score=score, torch_module=torch)
 
 
+def _rope_pair_output_salience(
+    rotator: _RopePairRotation,
+    payload: dict[str, Any],
+    *,
+    head_count: int,
+    score: str,
+    torch_module: Any,
+) -> Any:
+    torch = torch_module
+    weight = payload["weight"]
+    head_dim = int(rotator.head_dim)
+    expected_rows = int(head_count) * head_dim
+    if int(weight.shape[0]) != expected_rows:
+        raise ValueError(
+            f"RoPE pair gauge expected {expected_rows} rows ({head_count} heads x {head_dim}), "
+            f"got {tuple(weight.shape)}."
+        )
+    rotation = rotator.head_matrix()
+    rows = []
+    for head in range(int(head_count)):
+        start = head * head_dim
+        end = start + head_dim
+        rows.append(rotation @ weight[start:end, :])
+    rotated_weight = torch.cat(rows, dim=0)
+    return _score_salience(rotated_weight, payload["h_diag"], score=score, torch_module=torch)
+
+
 def _score_salience(weight: Any, h_diag: Any, *, score: str, torch_module: Any) -> Any:
     if score == "magnitude":
         return weight.float().pow(2)
@@ -1202,6 +1386,50 @@ def _apply_attention_value_gauge_rotation(
     setattr(layer, "_denoise_rotator_runtime_mode", "attention_value_gauge_folded")
 
 
+def _apply_attention_qk_rope_gauge_rotation(
+    layer: Any,
+    *,
+    rotation: Any,
+    head_dim: int,
+    q_heads: int,
+    k_heads: int,
+    resolve_module: Any,
+    torch_module: Any,
+) -> None:
+    torch = torch_module
+    handles = list(getattr(layer, "_denoise_rotator_hook_handles", []) or [])
+    for handle in handles:
+        handle.remove()
+    setattr(layer, "_denoise_rotator_hook_handles", [])
+
+    rotation = rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
+    with torch.no_grad():
+        for name, head_count in (("self_attn.q_proj", int(q_heads)), ("self_attn.k_proj", int(k_heads))):
+            module = resolve_module(layer, name)
+            expected_rows = int(head_count) * int(head_dim)
+            if int(module.weight.shape[0]) != expected_rows:
+                raise ValueError(
+                    f"attention_qk_rope_gauge expected {name} rows {expected_rows}, "
+                    f"got {tuple(module.weight.shape)}."
+                )
+            weight = module.weight.data.float()
+            updated = weight.clone()
+            for head in range(int(head_count)):
+                start = head * int(head_dim)
+                end = start + int(head_dim)
+                updated[start:end, :] = rotation @ weight[start:end, :]
+            module.weight.data.copy_(updated.to(dtype=module.weight.dtype))
+            if getattr(module, "bias", None) is not None:
+                bias = module.bias.data.float()
+                updated_bias = bias.clone()
+                for head in range(int(head_count)):
+                    start = head * int(head_dim)
+                    end = start + int(head_dim)
+                    updated_bias[start:end] = rotation @ bias[start:end]
+                module.bias.data.copy_(updated_bias.to(dtype=module.bias.dtype))
+    setattr(layer, "_denoise_rotator_runtime_mode", "attention_qk_rope_gauge_folded")
+
+
 def _module_rotation_side(name: str, *, axis: str) -> str:
     if axis == "attention_value_gauge":
         if name == "self_attn.v_proj":
@@ -1209,6 +1437,10 @@ def _module_rotation_side(name: str, *, axis: str) -> str:
         if name == "self_attn.o_proj":
             return "input"
         raise ValueError("attention_value_gauge supports only self_attn.v_proj and self_attn.o_proj.")
+    if axis == "attention_qk_rope_gauge":
+        if name in {"self_attn.q_proj", "self_attn.k_proj"}:
+            return "output"
+        raise ValueError("attention_qk_rope_gauge supports only self_attn.q_proj and self_attn.k_proj.")
     if axis == "columns":
         return "input"
     if name in INPUT_SIDE_MODULES:
@@ -1216,6 +1448,36 @@ def _module_rotation_side(name: str, *, axis: str) -> str:
     if name in OUTPUT_SIDE_MODULES:
         return "output"
     raise ValueError(f"Unsupported denoise rotator module: {name!r}")
+
+
+def _infer_attention_qk_geometry(layer: Any, *, resolve_module: Any) -> dict[str, int]:
+    attn = getattr(layer, "self_attn", None)
+    q_proj = resolve_module(layer, "self_attn.q_proj")
+    k_proj = resolve_module(layer, "self_attn.k_proj")
+    q_rows = int(q_proj.weight.shape[0])
+    k_rows = int(k_proj.weight.shape[0])
+    head_dim = getattr(attn, "head_dim", None)
+    if head_dim is None and getattr(attn, "config", None) is not None:
+        head_dim = getattr(attn.config, "head_dim", None)
+    if head_dim is None:
+        q_heads_attr = getattr(attn, "num_heads", None)
+        if q_heads_attr is None:
+            q_heads_attr = getattr(attn, "num_attention_heads", None)
+        if q_heads_attr is None and getattr(attn, "config", None) is not None:
+            q_heads_attr = getattr(attn.config, "num_attention_heads", None)
+        if q_heads_attr is None:
+            raise ValueError("Could not infer attention head_dim for q/k RoPE gauge.")
+        head_dim = q_rows // int(q_heads_attr)
+    head_dim = int(head_dim)
+    if head_dim <= 0 or q_rows % head_dim != 0 or k_rows % head_dim != 0:
+        raise ValueError(
+            f"Invalid q/k geometry for RoPE gauge: q_rows={q_rows}, k_rows={k_rows}, head_dim={head_dim}."
+        )
+    return {
+        "head_dim": head_dim,
+        "q_heads": q_rows // head_dim,
+        "k_heads": k_rows // head_dim,
+    }
 
 
 def _infer_hidden_size(layer: Any) -> int:
