@@ -104,7 +104,7 @@ def main() -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PLE q2 GSQ/logit MSE diagnostic.")
     parser.add_argument("--model-id", default="google/gemma-4-E2B-it")
-    parser.add_argument("--revision", default="")
+    parser.add_argument("--revision", default=None)
     parser.add_argument("--checkpoint-dir", default="")
     parser.add_argument("--tensor-name", default=DEFAULT_TENSOR_NAME)
     parser.add_argument("--output-dir", default="/workspace/logs/ple_diag/gemma4_e2b/q2_gsq_mse")
