@@ -244,6 +244,8 @@ def basic_stats_rows(sample_e: torch.Tensor) -> list[dict[str, Any]]:
         flat = x.reshape(-1)
         rms = flat.square().mean().sqrt()
         abs_flat = flat.abs()
+        p99 = approx_quantile(abs_flat, 0.99)
+        p999 = approx_quantile(abs_flat, 0.999)
         rows.append(
             {
                 "representation": name,
@@ -251,8 +253,8 @@ def basic_stats_rows(sample_e: torch.Tensor) -> list[dict[str, Any]]:
                 "rms": float(rms.item()),
                 "max_abs": float(abs_flat.max().item()),
                 "maxabs_over_rms": float((abs_flat.max() / rms.clamp_min(1e-12)).item()),
-                "p99_over_rms": float((torch.quantile(abs_flat.float(), 0.99) / rms.clamp_min(1e-12)).item()),
-                "p999_over_rms": float((torch.quantile(abs_flat.float(), 0.999) / rms.clamp_min(1e-12)).item()),
+                "p99_over_rms": float((p99 / rms.clamp_min(1e-12)).item()),
+                "p999_over_rms": float((p999 / rms.clamp_min(1e-12)).item()),
                 "kurtosis": float((flat.float().pow(4).mean() / flat.float().pow(2).mean().square().clamp_min(1e-12)).item()),
             }
         )
@@ -270,6 +272,14 @@ def basic_stats_rows(sample_e: torch.Tensor) -> list[dict[str, Any]]:
         }
     )
     return rows
+
+
+def approx_quantile(x: torch.Tensor, q: float, *, max_values: int = 4_000_000) -> torch.Tensor:
+    flat = x.reshape(-1)
+    if flat.numel() > max_values:
+        step = math.ceil(flat.numel() / max_values)
+        flat = flat[::step][:max_values]
+    return torch.quantile(flat.float(), q)
 
 
 def intrinsic_phase(
