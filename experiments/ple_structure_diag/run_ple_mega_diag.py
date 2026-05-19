@@ -108,10 +108,11 @@ def main() -> None:
 
     if "layer" in phases:
         print("PLE_MEGA phase=layer")
+        sample_shape = PleShape(vocab=sample_e.shape[0], layers=shape.layers, dim=shape.dim)
         layer = layer_similarity_phase(
-            ple=ple,
-            shape=shape,
-            block_size=args.block_size,
+            ple=sample_e,
+            shape=sample_shape,
+            block_size=min(args.block_size, sample_e.shape[0]),
             device=device,
         )
         write_csv(tables_dir / "layer_similarity.csv", layer["similarity"])
@@ -491,7 +492,8 @@ def transform_rd_phase(
                 )
             if transform_name in {"identity", "hadamard", "klt"}:
                 for bits in qbits:
-                    x_hat = asinh_quantize(x, bits)
+                    coeff_asinh = asinh_quantize(coeff, bits)
+                    x_hat = apply_inverse_transform(coeff_asinh, transform)
                     rows.append(
                         {
                             "representation": rep_name,
