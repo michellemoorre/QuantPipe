@@ -201,9 +201,9 @@ class MetricTotals:
             row("llama_k_q2_init", self.loss_init, self.energy, storage_mb, full_storage_mb),
             row("init_codes_scale_refit", self.loss_scale_refit, self.energy, storage_mb, full_storage_mb),
             row("hard_lloyd_codes_scales", self.loss_lloyd, self.energy, storage_mb, full_storage_mb),
-            row("gsq_logits_final_hard", self.loss_gsq_hard, self.energy, storage_mb, full_storage_mb),
+            row("gsq_logits_best_hard", self.loss_gsq_hard, self.energy, storage_mb, full_storage_mb),
             {
-                **row("gsq_logits_final_hard_scale_refit", self.loss_gsq_refit, self.energy, storage_mb, full_storage_mb),
+                **row("gsq_logits_best_hard_scale_refit", self.loss_gsq_refit, self.energy, storage_mb, full_storage_mb),
                 "changed_frac_vs_init": self.weighted_changed / max(1, self.values),
             },
         ]
@@ -240,7 +240,7 @@ def run_block(x: torch.Tensor, *, args: argparse.Namespace, device: torch.device
     lloyd_q = lloyd_scale.unsqueeze(-1) * lloyd_codes
     loss_lloyd = float((grouped - lloyd_q).square().sum().item())
 
-    gsq_idx, gsq_scale, trace = optimize_gsq(grouped, values, scale0, init_idx, args=args)
+    gsq_idx, gsq_scale, trace = optimize_gsq(grouped, values, scale_refit, init_idx, args=args)
     gsq_codes = values[gsq_idx]
     gsq_q = gsq_scale.unsqueeze(-1) * gsq_codes
     loss_gsq_hard = float((grouped - gsq_q).square().sum().item())
@@ -342,6 +342,10 @@ def optimize_gsq(
     )
 
     trace: list[dict[str, float]] = []
+    with torch.no_grad():
+        best_idx = init_idx.detach().clone()
+        best_scale = scale0.detach().clone()
+        best_loss = hard_loss(grouped, values, best_scale, best_idx)
     for step in range(max(0, args.steps)):
         if args.steps <= 1:
             tau = args.tau_end
@@ -364,13 +368,30 @@ def optimize_gsq(
         opt.step()
         with torch.no_grad():
             log_scales.clamp_(min=math.log(1e-8), max=math.log(float(scale0.max().item()) * 16.0 + 1e-8))
+            hard_idx = logits.argmax(dim=-1)
+            hard_scale = log_scales.exp().clamp_min(1e-8)
+            current_hard_loss = hard_loss(grouped, values, hard_scale, hard_idx)
+            if current_hard_loss < best_loss:
+                best_loss = current_hard_loss
+                best_idx = hard_idx.detach().clone()
+                best_scale = hard_scale.detach().clone()
         if args.log_every > 0 and (step == 0 or (step + 1) % args.log_every == 0 or step + 1 == args.steps):
-            trace.append({"step": float(step + 1), "tau": float(tau), "loss": float(loss.item())})
+            trace.append(
+                {
+                    "step": float(step + 1),
+                    "tau": float(tau),
+                    "loss": float(loss.item()),
+                    "hard_loss": float(current_hard_loss.item()),
+                    "best_hard_loss": float(best_loss.item()),
+                }
+            )
 
-    with torch.no_grad():
-        final_idx = logits.argmax(dim=-1)
-        final_scale = log_scales.exp().clamp_min(1e-8)
-    return final_idx.detach(), final_scale.detach(), trace
+    return best_idx.detach(), best_scale.detach(), trace
+
+
+def hard_loss(grouped: torch.Tensor, values: torch.Tensor, scale: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    codes = values[idx]
+    return (grouped - scale.unsqueeze(-1) * codes).square().sum()
 
 
 def write_summary(path: Path, metrics: dict[str, Any]) -> None:
@@ -391,11 +412,17 @@ def write_summary(path: Path, metrics: dict[str, Any]) -> None:
                 method=item["method"],
                 rel=item["rel_mse"],
                 mb=item["full_ple_storage_mb_codes_plus_scales"],
-                chg="" if "changed_frac_vs_init" not in item else f"{item['changed_frac_vs_init']:.4f}",
+                chg=format_optional_float(item.get("changed_frac_vs_init")),
             )
         )
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def format_optional_float(value: object) -> str:
+    if value in (None, ""):
+        return ""
+    return f"{float(value):.4f}"
 
 
 if __name__ == "__main__":
