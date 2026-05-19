@@ -61,6 +61,9 @@ def main() -> None:
     ranks_shared = parse_int_list(args.shared_ranks)
     ranks_per_layer = parse_int_list(args.per_layer_ranks)
     gauge_alphas = parse_float_list(args.gauge_alphas)
+    direct_quant_bits = parse_int_list(args.direct_quant_bits)
+    direct_quant_group_sizes = parse_int_list(args.direct_quant_group_sizes)
+    direct_quant_modes = parse_str_list(args.direct_quant_modes)
 
     write_json(
         output_dir / "config.json",
@@ -77,6 +80,9 @@ def main() -> None:
             "per_layer_ranks": ranks_per_layer,
             "gauge_alphas": gauge_alphas,
             "gauge_iters": args.gauge_iters,
+            "direct_quant_bits": direct_quant_bits,
+            "direct_quant_group_sizes": direct_quant_group_sizes,
+            "direct_quant_modes": direct_quant_modes,
             "weighted": bool(args.token_weights_path),
         },
     )
@@ -151,6 +157,22 @@ def main() -> None:
             total_energy_w=stats.total_energy_w,
         )
 
+    print("PLE_DIAG pass=direct quant")
+    direct_quant_rows_out = []
+    if direct_quant_bits and direct_quant_group_sizes and direct_quant_modes:
+        direct_quant_rows_out = direct_quant_rows(
+            ple=ple,
+            shape=shape,
+            token_weights=token_weights,
+            bits_list=direct_quant_bits,
+            group_sizes=direct_quant_group_sizes,
+            modes=direct_quant_modes,
+            block_size=args.block_size,
+            device=device,
+            total_energy=stats.total_energy,
+            total_energy_w=stats.total_energy_w,
+        )
+
     print("PLE_DIAG pass=write reports")
     layer_rows = layer_stats_rows(stats)
     dim_stat_rows = dim_stats_rows(stats)
@@ -177,6 +199,7 @@ def main() -> None:
     write_csv(output_dir / "per_layer_svd_aggregate.csv", per_layer_aggregate_rows)
     write_csv(output_dir / "dim_spectrum.csv", dim_rows)
     write_csv(output_dir / "gauge_diag.csv", gauge_rows)
+    write_csv(output_dir / "direct_quant.csv", direct_quant_rows_out)
     write_csv(output_dir / "storage_estimates.csv", storage_rows)
 
     metrics = {
@@ -189,6 +212,7 @@ def main() -> None:
         "per_layer_svd_aggregate": per_layer_aggregate_rows,
         "dim_spectrum": dim_rows,
         "gauge": gauge_rows,
+        "direct_quant": direct_quant_rows_out,
         "token_tail": token_tail_summary(stats.token_weighted_delta_energy),
         "storage_estimates": storage_rows,
     }
@@ -216,6 +240,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--per-layer-ranks", default="16,32,64,128,192,256")
     parser.add_argument("--gauge-alphas", default="1.5,2.0")
     parser.add_argument("--gauge-iters", type=int, default=8)
+    parser.add_argument("--direct-quant-bits", default="2,3,4")
+    parser.add_argument("--direct-quant-group-sizes", default="64,128,256")
+    parser.add_argument("--direct-quant-modes", default="llama_k_symmetric")
     parser.add_argument("--max-token-error-rows", type=int, default=2048)
     parser.add_argument("--skip-shared", action="store_true")
     parser.add_argument("--no-plots", action="store_true")
@@ -238,6 +265,12 @@ def parse_float_list(raw: str) -> list[float]:
     if not raw:
         return []
     return [float(item) for item in raw.split(",") if item.strip()]
+
+
+def parse_str_list(raw: str) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def load_ple_tensor(
@@ -718,6 +751,100 @@ def diag_gauge_rows(
     return rows
 
 
+def direct_quant_rows(
+    *,
+    ple: torch.Tensor,
+    shape: PleShape,
+    token_weights: torch.Tensor,
+    bits_list: list[int],
+    group_sizes: list[int],
+    modes: list[str],
+    block_size: int,
+    device: torch.device,
+    total_energy: float,
+    total_energy_w: float,
+) -> list[dict[str, Any]]:
+    feature_dim = shape.layers * shape.dim
+    rows: list[dict[str, Any]] = []
+    for mode in modes:
+        for bits in bits_list:
+            for group_size in group_sizes:
+                residual = 0.0
+                residual_w = 0.0
+                for start, stop in block_ranges(shape.vocab, block_size):
+                    e = ple[start:stop].to(device=device, dtype=torch.float32).reshape(stop - start, feature_dim)
+                    w = token_weights[start:stop].to(device=device, dtype=torch.float32)
+                    q = dequantize_groupwise(e, bits=bits, group_size=group_size, mode=mode)
+                    r2_token = (e - q).square().sum(dim=1)
+                    residual += float(r2_token.sum().item())
+                    residual_w += float((r2_token * w).sum().item())
+                    del e, w, q, r2_token
+                rows.append(
+                    {
+                        "mode": mode,
+                        "bits": bits,
+                        "group_size": group_size,
+                        "rel_mse": safe_div(residual, total_energy),
+                        "rel_mse_weighted": safe_div(residual_w, total_energy_w),
+                        "estimated_mb_codes_plus_fp16_scales": estimate_direct_quant_mb(
+                            shape.vocab,
+                            feature_dim,
+                            bits=bits,
+                            group_size=group_size,
+                            scale_bits=16,
+                        ),
+                    }
+                )
+    return rows
+
+
+def dequantize_groupwise(
+    x: torch.Tensor,
+    *,
+    bits: int,
+    group_size: int,
+    mode: str,
+) -> torch.Tensor:
+    if bits < 2:
+        raise ValueError(f"Expected bits >= 2, got {bits}")
+    if group_size <= 0:
+        raise ValueError(f"Expected positive group_size, got {group_size}")
+    rows, cols = x.shape
+    pad = (-cols) % group_size
+    if pad:
+        x = torch.nn.functional.pad(x, (0, pad))
+    grouped = x.reshape(rows, -1, group_size)
+
+    if mode == "llama_k_symmetric":
+        # Matches the llama-k helper style used elsewhere in the repo:
+        # qmax=2^(bits-1), codes clipped to [-qmax, qmax-1].
+        qmax = float(1 << (bits - 1))
+        scale = grouped.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / qmax
+        codes = torch.round(grouped / scale).clamp(-qmax, qmax - 1.0)
+        out = codes * scale
+    elif mode == "standard_symmetric":
+        qmax = float((1 << (bits - 1)) - 1)
+        scale = grouped.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / qmax
+        codes = torch.round(grouped / scale).clamp(-qmax, qmax)
+        out = codes * scale
+    elif mode == "affine":
+        qmax = float((1 << bits) - 1)
+        mn = grouped.amin(dim=-1, keepdim=True)
+        mx = grouped.amax(dim=-1, keepdim=True)
+        scale = (mx - mn).clamp_min(1e-8) / qmax
+        codes = torch.round((grouped - mn) / scale).clamp(0.0, qmax)
+        out = codes * scale + mn
+    else:
+        raise ValueError(
+            f"Unknown direct quant mode {mode!r}; expected llama_k_symmetric, standard_symmetric, or affine"
+        )
+
+    out = out.reshape(rows, -1)
+    if pad:
+        out = out[:, :cols]
+    return out
+
+
 def layer_stats_rows(stats: BaseStats) -> list[dict[str, Any]]:
     rows = []
     cos = stats.layer_cosine
@@ -898,6 +1025,20 @@ def estimate_per_layer_lora_mb(
     a = layers * vocab * rank * a_bits / 8.0
     c = layers * rank * dim * c_bits / 8.0
     return bytes_to_mb(b + a + c)
+
+
+def estimate_direct_quant_mb(
+    vocab: int,
+    feature_dim: int,
+    *,
+    bits: int,
+    group_size: int,
+    scale_bits: int,
+) -> float:
+    code_bytes = vocab * feature_dim * bits / 8.0
+    groups_per_row = math.ceil(feature_dim / group_size)
+    scale_bytes = vocab * groups_per_row * scale_bits / 8.0
+    return bytes_to_mb(code_bytes + scale_bytes)
 
 
 def dim_spectrum_storage_note() -> str:
@@ -1090,6 +1231,29 @@ def write_summary(path: Path, *, metrics: dict[str, Any], shape: PleShape) -> No
 
     lines += [
         "",
+        "## Direct W -> Dequant Baseline",
+        "",
+        "| mode | bits | group_size | rel_mse | rel_mse_w | est MB codes+fp16 scales |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for row in metrics.get("direct_quant", []):
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    fmt(row["mode"]),
+                    fmt(row["bits"]),
+                    fmt(row["group_size"]),
+                    fmt(row["rel_mse"]),
+                    fmt(row["rel_mse_weighted"]),
+                    fmt(row["estimated_mb_codes_plus_fp16_scales"]),
+                ]
+            )
+            + " |"
+        )
+
+    lines += [
+        "",
         "## Token Tail",
         "",
         "| bucket | weighted residual share |",
@@ -1108,6 +1272,7 @@ def write_summary(path: Path, *, metrics: dict[str, Any], shape: PleShape) -> No
         "- `per_layer_svd.csv`",
         "- `per_layer_svd_aggregate.csv`",
         "- `gauge_diag.csv`",
+        "- `direct_quant.csv`",
         "- `token_error_top.csv`",
     ]
     path.write_text("\n".join(lines) + "\n")
