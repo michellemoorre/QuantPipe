@@ -148,7 +148,6 @@ def denoise_rotator_step(
             row = _train_and_apply_layer_rotation(
                 layer=layer,
                 layers=layers,
-                decoder_parent_for_replace=decoder_parent,
                 layer_index=layer_index,
                 layer_prefix=layer_prefix,
                 samples=layer_samples,
@@ -249,7 +248,6 @@ def _train_and_apply_layer_rotation(
     *,
     layer: Any,
     layers: Any,
-    decoder_parent_for_replace: Any,
     layer_index: int,
     layer_prefix: str,
     samples: list[Any],
@@ -327,25 +325,19 @@ def _train_and_apply_layer_rotation(
     train_s = time.perf_counter() - train_started
 
     rotation = rotator.full_matrix().detach()
-    _fuse_rmsnorm_gamma(layer, torch_module=torch)
-    _apply_residual_rotation_to_layer_weights(
+    _apply_module_local_rotation(
         layer,
         rotation=rotation,
         resolve_module=resolve_module,
         torch_module=torch,
+        modules=modules,
     )
-    wrapped = _DenoiseRotatedLayer(layer, rotation)
-    _replace_decoder_layer(
-        decoder_parent_for_replace,
-        layers,
-        layer_index=layer_index,
-        wrapped=wrapped,
-    )
+    layers[layer_index] = layer
     sync_device(torch.device(device))
 
     invariance = _compare_layers(
         reference_layer,
-        wrapped,
+        layer,
         samples,
         decoder_parent=decoder_parent,
         layer_index=layer_index,
@@ -365,6 +357,7 @@ def _train_and_apply_layer_rotation(
         "block_size": int(config["block_size"]),
         "objective": str(config["objective"]),
         "score": str(config["score"]),
+        "runtime_mode": "module_local_hooks",
         "steps": int(config["steps"]),
         "lr": float(config["lr"]),
         "loss_initial": float(loss_initial if loss_initial is not None else 0.0),
@@ -384,15 +377,6 @@ def _train_and_apply_layer_rotation(
         },
         "invariance": invariance,
     }
-
-
-def _replace_decoder_layer(decoder_parent: Any, layers: Any, *, layer_index: int, wrapped: Any) -> None:
-    if hasattr(decoder_parent, "layers"):
-        layer_container = getattr(decoder_parent, "layers")
-        layer_container[layer_index] = wrapped
-    else:
-        layers[layer_index] = wrapped
-    layers[layer_index] = wrapped
 
 
 def _available_modules(layer: Any, modules: list[str], resolve_module: Any) -> list[str]:
@@ -646,99 +630,62 @@ def _group_gap_loss(grouped: Any, *, torch_module: Any) -> Any:
     return (bottom.add(1.0e-20).log() - top.add(1.0e-20).log()).mean()
 
 
-def _fuse_rmsnorm_gamma(layer: Any, *, torch_module: Any) -> None:
-    torch = torch_module
-    with torch.no_grad():
-        input_norm = getattr(layer, "input_layernorm", None)
-        if input_norm is not None and hasattr(input_norm, "weight"):
-            gamma = input_norm.weight.detach().to(dtype=torch.float32)
-            for name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
-                module = _resolve_attr_path(layer, name)
-                module.weight.data.mul_(gamma.to(device=module.weight.device, dtype=module.weight.dtype).unsqueeze(0))
-            input_norm.weight.data.fill_(1)
-
-        post_norm = getattr(layer, "post_attention_layernorm", None)
-        if post_norm is not None and hasattr(post_norm, "weight"):
-            gamma = post_norm.weight.detach().to(dtype=torch.float32)
-            for name in ("mlp.up_proj", "mlp.gate_proj"):
-                module = _resolve_attr_path(layer, name)
-                module.weight.data.mul_(gamma.to(device=module.weight.device, dtype=module.weight.dtype).unsqueeze(0))
-            post_norm.weight.data.fill_(1)
-
-
-def _apply_residual_rotation_to_layer_weights(
+def _apply_module_local_rotation(
     layer: Any,
     *,
     rotation: Any,
     resolve_module: Any,
     torch_module: Any,
+    modules: list[str],
 ) -> None:
     torch = torch_module
     rotation = rotation.to(device=next(layer.parameters()).device, dtype=torch.float32)
+    handles = list(getattr(layer, "_denoise_rotator_hook_handles", []) or [])
+    for handle in handles:
+        handle.remove()
+    handles = []
+
+    def _rotate_input(_module: Any, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not inputs:
+            return inputs
+        hidden = inputs[0]
+        rot = rotation.to(device=hidden.device, dtype=hidden.dtype)
+        return (hidden @ rot.T,) + tuple(inputs[1:])
+
+    def _rotate_output(_module: Any, _inputs: tuple[Any, ...], output: Any) -> Any:
+        if not torch.is_tensor(output) and not isinstance(output, tuple):
+            return output
+        if isinstance(output, tuple):
+            if not output:
+                return output
+            first = output[0]
+            rot = rotation.to(device=first.device, dtype=first.dtype)
+            return (first @ rot,) + tuple(output[1:])
+        rot = rotation.to(device=output.device, dtype=output.dtype)
+        return output @ rot
+
     with torch.no_grad():
-        for name in INPUT_SIDE_MODULES:
+        for name in modules:
             try:
                 module = resolve_module(layer, name)
             except AttributeError:
                 continue
-            weight = module.weight.data.float()
-            module.weight.data.copy_((weight @ rotation.T).to(dtype=module.weight.dtype))
-        for name in OUTPUT_SIDE_MODULES:
-            try:
-                module = resolve_module(layer, name)
-            except AttributeError:
-                continue
-            weight = module.weight.data.float()
-            rows = min(rotation.shape[0], weight.shape[0])
-            updated = weight.clone()
-            updated[:rows, :] = rotation[:rows, :rows] @ weight[:rows, :]
-            module.weight.data.copy_(updated.to(dtype=module.weight.dtype))
-
-
-class _DenoiseRotatedLayer:
-    pass
-
-
-def _make_rotated_layer_class() -> type[Any]:
-    import torch
-
-    class DenoiseRotatedLayer(torch.nn.Module):
-        def __init__(self, layer: Any, rotation: Any) -> None:
-            super().__init__()
-            object.__setattr__(self, "_wrapped_layer", layer)
-            self.register_buffer("denoise_rotation", rotation.detach().to(dtype=torch.float32))
-            for name in (
-                "self_attn",
-                "mlp",
-                "input_layernorm",
-                "post_attention_layernorm",
-                "pre_feedforward_layernorm",
-                "post_feedforward_layernorm",
-            ):
-                if hasattr(layer, name):
-                    setattr(self, name, getattr(layer, name))
-
-        def forward(self, *args: Any, **kwargs: Any) -> Any:
-            if args:
-                hidden_states = args[0]
-                rest = args[1:]
-            else:
-                hidden_states = kwargs.pop("hidden_states")
-                rest = ()
-            rotation = self.denoise_rotation.to(device=hidden_states.device, dtype=hidden_states.dtype)
-            hidden_rot = hidden_states @ rotation.T
-            outputs = self._wrapped_layer(hidden_rot, *rest, **kwargs)
-            if isinstance(outputs, tuple):
-                return (outputs[0] @ rotation,) + outputs[1:]
-            if hasattr(outputs, "last_hidden_state"):
-                outputs.last_hidden_state = outputs.last_hidden_state @ rotation
-                return outputs
-            return outputs @ rotation
-
-    return DenoiseRotatedLayer
-
-
-_DenoiseRotatedLayer = _make_rotated_layer_class()
+            if name in INPUT_SIDE_MODULES:
+                weight = module.weight.data.float()
+                module.weight.data.copy_((weight @ rotation.T).to(dtype=module.weight.dtype))
+                handles.append(module.register_forward_pre_hook(_rotate_input))
+            elif name in OUTPUT_SIDE_MODULES:
+                weight = module.weight.data.float()
+                rows = min(rotation.shape[0], weight.shape[0])
+                updated = weight.clone()
+                updated[:rows, :] = rotation[:rows, :rows] @ weight[:rows, :]
+                module.weight.data.copy_(updated.to(dtype=module.weight.dtype))
+                if getattr(module, "bias", None) is not None:
+                    bias = module.bias.data.float()
+                    module.bias.data.copy_((bias @ rotation[: rows, :rows].T).to(dtype=module.bias.dtype))
+                handles.append(module.register_forward_hook(_rotate_output))
+    setattr(layer, "_denoise_rotator_hook_handles", handles)
+    setattr(layer, "_denoise_rotator_runtime_mode", "module_local_hooks")
 
 
 def _infer_hidden_size(layer: Any) -> int:
