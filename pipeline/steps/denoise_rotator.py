@@ -867,7 +867,17 @@ def _nm_candidate_indices(
 
 
 def _candidate_subblocks(blocks: Any, row_idx: Any, col_idx: Any) -> Any:
-    return blocks[:, row_idx.unsqueeze(-1), col_idx.unsqueeze(-2)]
+    torch = __import__("torch")
+    candidate_count = int(row_idx.shape[0])
+    group_count = int(blocks.shape[0])
+    row_count = int(row_idx.shape[1])
+    col_count = int(col_idx.shape[1])
+    candidate_ix = torch.arange(candidate_count, device=blocks.device)[:, None, None, None]
+    group_ix = torch.arange(group_count, device=blocks.device)[None, :, None, None]
+    rows = row_idx[:, None, :, None].expand(candidate_count, group_count, row_count, col_count)
+    cols = col_idx[:, None, None, :].expand(candidate_count, group_count, row_count, col_count)
+    expanded = blocks.unsqueeze(0).expand(candidate_count, -1, -1, -1)
+    return expanded[candidate_ix, group_ix, rows, cols]
 
 
 def _schur_candidate_kernels(
