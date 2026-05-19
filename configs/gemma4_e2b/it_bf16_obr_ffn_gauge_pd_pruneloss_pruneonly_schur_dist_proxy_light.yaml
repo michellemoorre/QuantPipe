@@ -45,6 +45,8 @@ obr:
       - "model.language_model.layers.*.per_layer_projection"
       - "model.language_model.layers.*.post_per_layer_input_norm"
     require_protected_module_match: true
+    embedding_prepass:
+      enabled: false
     ffn_gauge_pd:
       enabled: true
       compare_samples: 1
