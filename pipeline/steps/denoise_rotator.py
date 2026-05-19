@@ -227,7 +227,7 @@ def _resolve_rotator_train_config(config: dict[str, Any]) -> dict[str, Any]:
     raw.setdefault("rope_pairing", "half")
     raw.setdefault("rope_rotary_dim", "auto")
     objective = str(raw["objective"])
-    if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "schur_prune_ratio", "mixed"}:
+    if objective not in {"nm_entropy", "nm_gap", "nm_prune_ratio", "nm_prune_loss", "schur_prune_ratio", "mixed"}:
         raise ValueError(f"Unsupported denoise rotator objective: {objective!r}")
     scope = str(raw["scope"])
     if scope not in {"shared_layer", "per_module"}:
@@ -1266,6 +1266,8 @@ def _salience_loss(salience: Any, *, objective: str, torch_module: Any) -> Any:
         return _group_gap_loss(grouped, torch_module=torch_module)
     if objective == "nm_prune_ratio":
         return _group_prune_ratio_loss(grouped, torch_module=torch_module)
+    if objective == "nm_prune_loss":
+        return _group_prune_loss(grouped, torch_module=torch_module)
     if objective == "mixed":
         return _group_entropy(grouped, torch_module=torch_module) + 0.25 * _group_gap_loss(
             grouped,
@@ -1293,6 +1295,12 @@ def _group_prune_ratio_loss(grouped: Any, *, torch_module: Any) -> Any:
     dropped = sorted_values[..., 4:].sum(dim=-1)
     total = sorted_values.sum(dim=-1).clamp_min(1.0e-20)
     return (dropped / total).mean()
+
+
+def _group_prune_loss(grouped: Any, *, torch_module: Any) -> Any:
+    torch = torch_module
+    sorted_values = torch.sort(grouped, dim=-1, descending=True).values
+    return sorted_values[..., 4:].sum(dim=-1).mean()
 
 
 def _apply_module_specific_rotations(
