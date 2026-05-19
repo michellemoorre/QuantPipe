@@ -217,6 +217,7 @@ def row(name: str, loss: float, energy: float, storage_mb: float, full_storage_m
         "energy_sum": energy,
         "sample_storage_mb_codes_plus_scales": storage_mb,
         "full_ple_storage_mb_codes_plus_scales": full_storage_mb,
+        "changed_frac_vs_init": "",
     }
 
 
