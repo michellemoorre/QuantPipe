@@ -671,7 +671,7 @@ def diag_gauge_rows(
                 numerator += (e * b[:, None, :] * w[:, None, None]).sum(dim=0)
                 denom += (e.square() * w[:, None, None]).sum(dim=0)
                 del e, b, w
-            scales = (numerator / denom.clamp_min(1e-12)).clamp(lo, hi)
+            scales = normalize_layer_scales(numerator / denom.clamp_min(1e-12), lo=lo, hi=hi)
             if it == num_iters - 1:
                 break
 
@@ -912,6 +912,16 @@ def block_ranges(total: int, block_size: int) -> Iterable[tuple[int, int]]:
 def eigvalsh_desc(matrix: torch.Tensor) -> torch.Tensor:
     evals = torch.linalg.eigvalsh(matrix)
     return evals.clamp_min(0).flip(0).contiguous()
+
+
+def normalize_layer_scales(scales: torch.Tensor, *, lo: float, hi: float) -> torch.Tensor:
+    # The factorization E_l * D_l ~= B has a global per-channel scale degeneracy.
+    # Fix it so the diagnostic measures relative layer alignment, not collapse to
+    # the clipping boundary.
+    centered = scales / scales.mean(dim=0, keepdim=True).clamp_min(1e-12)
+    centered = centered.clamp(lo, hi)
+    centered = centered / centered.mean(dim=0, keepdim=True).clamp_min(1e-12)
+    return centered.clamp(lo, hi)
 
 
 def cov_to_cosine(cov: torch.Tensor) -> torch.Tensor:
