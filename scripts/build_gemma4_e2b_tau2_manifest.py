@@ -20,6 +20,11 @@ def main() -> None:
     parser.add_argument("--runs-root", action="append", default=["/mount/mikhail/logs", "/workspace/logs"])
     parser.add_argument("--tag", action="append", default=None)
     parser.add_argument("--slug", default="random256_5120")
+    parser.add_argument(
+        "--fuzzy",
+        action="store_true",
+        help="If the exact generated run name is absent, search runs roots for matching tag checkpoint paths.",
+    )
     parser.add_argument("--allow-missing", action="store_true")
     args = parser.parse_args()
 
@@ -35,6 +40,10 @@ def main() -> None:
             for root in args.runs_root
         ]
         path = next((candidate for candidate in candidates if candidate.exists()), None)
+        if path is None and args.fuzzy:
+            fuzzy = find_fuzzy_checkpoint(args.runs_root, tag)
+            if fuzzy is not None:
+                path = fuzzy
         if path is None:
             missing.extend(candidates)
             if args.allow_missing:
@@ -54,6 +63,21 @@ def main() -> None:
     print(args.output)
     for name, path in rows:
         print(f"{name}\t{path}")
+
+
+def find_fuzzy_checkpoint(runs_roots: list[str], tag: str) -> Path | None:
+    matches: list[Path] = []
+    for root_text in runs_roots:
+        root = Path(root_text)
+        if not root.exists():
+            continue
+        for path in root.glob(f"*{tag}*/steps/save_checkpoint/model_state_dict.pt"):
+            if path.exists():
+                matches.append(path)
+    if not matches:
+        return None
+    matches.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return matches[0]
 
 
 if __name__ == "__main__":
