@@ -73,7 +73,11 @@ def _row_for_entry(entry: dict[str, Any], runs_root: Path) -> dict[str, Any]:
     run_name = entry["run_name"]
     run_dir = runs_root / run_name
     ifeval_path = run_dir / "steps" / "eval_ifeval" / "tasks" / "ifeval.json"
-    mmlu_path = run_dir / "steps" / "eval_mmlu_pro" / "tasks" / "leaderboard_mmlu_pro.json"
+    mmlu_path = _first_existing_task_path(
+        run_dir,
+        "eval_mmlu_pro",
+        ("mmlu_pro.json", "leaderboard_mmlu_pro.json"),
+    )
     ifeval = _task_metrics(ifeval_path)
     mmlu = _task_metrics(mmlu_path)
     return {
@@ -90,6 +94,19 @@ def _row_for_entry(entry: dict[str, Any], runs_root: Path) -> dict[str, Any]:
         "ifeval_path": str(ifeval_path),
         "mmlu_path": str(mmlu_path),
     }
+
+
+def _first_existing_task_path(
+    run_dir: Path,
+    step_name: str,
+    task_names: tuple[str, ...],
+) -> Path:
+    tasks_dir = run_dir / "steps" / step_name / "tasks"
+    for task_name in task_names:
+        path = tasks_dir / task_name
+        if path.exists():
+            return path
+    return tasks_dir / task_names[0]
 
 
 def _task_metrics(path: Path) -> dict[str, Any]:
