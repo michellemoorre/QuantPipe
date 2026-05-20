@@ -19,7 +19,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runs-root", action="append", default=["/mount/mikhail/logs", "/workspace/logs"])
     parser.add_argument("--tag", action="append", default=None)
-    parser.add_argument("--slug", default="random256_5120")
+    parser.add_argument("--slug", default="u_random256_5120")
     parser.add_argument(
         "--fuzzy",
         action="store_true",
@@ -72,7 +72,9 @@ def find_fuzzy_checkpoint(runs_roots: list[str], tag: str) -> Path | None:
         if not root.exists():
             continue
         for path in root.glob(f"*{tag}*/steps/save_checkpoint/model_state_dict.pt"):
-            if path.exists():
+            run_name = path.parents[2].name
+            expected_fragment = f"_{tag}_{tag}_"
+            if path.exists() and expected_fragment in run_name:
                 matches.append(path)
     if not matches:
         return None
