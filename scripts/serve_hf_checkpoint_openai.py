@@ -141,6 +141,8 @@ class CheckpointBackend:
         new_ids = output_ids[0, input_len:]
         text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
         text = apply_stop(text, stop)
+        if not text.strip():
+            text = " "
         prompt_tokens = int(input_ids.numel())
         completion_tokens = int(new_ids.numel())
         return {
