@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import time
+import traceback
 import uuid
 from collections.abc import Mapping
 from http import HTTPStatus
@@ -167,8 +168,13 @@ class CheckpointBackend:
             if self.processor is not None and hasattr(self.processor, "apply_chat_template")
             else self.tokenizer
         )
+        template_messages: list[dict[str, Any]]
+        if template_owner is self.processor:
+            template_messages = as_processor_messages(messages)
+        else:
+            template_messages = messages
         rendered = template_owner.apply_chat_template(
-            messages,
+            template_messages,
             tokenize=True,
             add_generation_prompt=True,
             return_tensors="pt",
@@ -208,6 +214,8 @@ def make_handler(backend: CheckpointBackend) -> type[BaseHTTPRequestHandler]:
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 self.write_json(HTTPStatus.OK, backend.chat_completions_payload(payload))
             except Exception as exc:  # pragma: no cover - runtime diagnostics
+                print(f"chat completion failed: {type(exc).__name__}: {exc}", flush=True)
+                traceback.print_exc()
                 self.write_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     {"error": {"message": str(exc), "type": type(exc).__name__}},
@@ -236,6 +244,16 @@ def normalize_messages(messages: list[Any]) -> list[dict[str, str]]:
         content = message.get("content") or ""
         out.append({"role": role, "content": normalize_content(content)})
     return out
+
+
+def as_processor_messages(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": message["role"],
+            "content": [{"type": "text", "text": message["content"]}],
+        }
+        for message in messages
+    ]
 
 
 def normalize_content(content: Any) -> str:
