@@ -30,7 +30,8 @@ def main() -> None:
 
     rows: list[tuple[str, Path]] = []
     missing: list[Path] = []
-    for tag in args.tag or DEFAULT_TAGS:
+    tags = args.tag if args.tag is not None else DEFAULT_TAGS
+    for tag in tags:
         run_name = (
             f"gemma4_e2b_it_bf16_{tag}_{tag}_sym_"
             f"schur_token_calib_{args.slug}_dist_proxy_light"
