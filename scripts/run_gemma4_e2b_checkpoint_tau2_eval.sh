@@ -51,6 +51,7 @@ HOST="${HOST:-127.0.0.1}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-${RUN_NAME}}"
 AGENT_LLM="${AGENT_LLM:-openai/${SERVED_MODEL_NAME}}"
 USER_LLM="${USER_LLM:-gpt-4.1}"
+AGENT_API_KEY="${AGENT_API_KEY:-EMPTY}"
 AGENT_MAX_TOKENS="${AGENT_MAX_TOKENS:-1024}"
 AGENT_TEMPERATURE="${AGENT_TEMPERATURE:-0.0}"
 USER_LLM_ARGS="${USER_LLM_ARGS:-}"
@@ -79,17 +80,17 @@ export TAU2_DATA_DIR="${TAU2_DATA_DIR:-${TAU2_REPO}/data}"
 
 SAVE_TO="${SAVE_TO:-${RUN_NAME}_${DOMAIN}_n${NUM_TASKS}_t${NUM_TRIALS}_seed${SEED}}"
 RESULT_DIR="${TAU2_REPO}/data/simulations/${SAVE_TO}"
-AGENT_API_BASE="http://${HOST}:${PORT}/v1"
-AGENT_LLM_ARGS="$("${PYTHON}" - "${AGENT_API_BASE}" "${AGENT_TEMPERATURE}" "${AGENT_MAX_TOKENS}" <<'PY'
+AGENT_API_BASE="${AGENT_API_BASE:-http://${HOST}:${PORT}/v1}"
+AGENT_LLM_ARGS="$("${PYTHON}" - "${AGENT_API_BASE}" "${AGENT_API_KEY}" "${AGENT_TEMPERATURE}" "${AGENT_MAX_TOKENS}" <<'PY'
 import json
 import sys
 
-api_base, temperature, max_tokens = sys.argv[1:4]
+api_base, api_key, temperature, max_tokens = sys.argv[1:5]
 print(
     json.dumps(
         {
             "api_base": api_base,
-            "api_key": "EMPTY",
+            "api_key": api_key,
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
         }
@@ -149,13 +150,15 @@ if [ "${DRY_RUN}" = "1" ]; then
   exit 0
 fi
 
-if ! "${PYTHON}" -c "import vllm" >/dev/null 2>&1; then
-  if [ "${INSTALL_VLLM:-0}" = "1" ]; then
-    uv pip install vllm
-  else
-    echo "vLLM is not installed in ${WORKSPACE_VENV}."
-    echo "Re-run with INSTALL_VLLM=1, or provide your own OpenAI-compatible endpoint and set SKIP_VLLM=1."
-    exit 1
+if [ "${SKIP_VLLM:-0}" != "1" ]; then
+  if ! "${PYTHON}" -c "import vllm" >/dev/null 2>&1; then
+    if [ "${INSTALL_VLLM:-0}" = "1" ]; then
+      uv pip install --python "${PYTHON}" vllm
+    else
+      echo "vLLM is not installed in ${WORKSPACE_VENV}."
+      echo "Re-run with INSTALL_VLLM=1, or provide your own OpenAI-compatible endpoint and set SKIP_VLLM=1."
+      exit 1
+    fi
   fi
 fi
 
