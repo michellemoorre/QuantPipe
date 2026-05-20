@@ -56,6 +56,11 @@ AGENT_MAX_TOKENS="${AGENT_MAX_TOKENS:-1024}"
 AGENT_TEMPERATURE="${AGENT_TEMPERATURE:-0.0}"
 USER_LLM_ARGS="${USER_LLM_ARGS:-}"
 VLLM_ARGS="${VLLM_ARGS:---dtype bfloat16 --trust-remote-code --max-model-len 8192 --gpu-memory-utilization 0.90}"
+SERVER_BACKEND="${SERVER_BACKEND:-auto}"
+HF_MODEL_ID="${HF_MODEL_ID:-google/gemma-4-E2B-it}"
+SERVER_DTYPE="${SERVER_DTYPE:-bfloat16}"
+SERVER_DEVICE="${SERVER_DEVICE:-cuda}"
+SERVER_MAX_MODEL_LEN="${SERVER_MAX_MODEL_LEN:-8192}"
 WAIT_FOR_SERVER_SECONDS="${WAIT_FOR_SERVER_SECONDS:-600}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -141,16 +146,26 @@ echo "save_to: ${SAVE_TO}"
 echo "agent_llm: ${AGENT_LLM}"
 echo "user_llm: ${USER_LLM}"
 echo "agent_api_base: ${AGENT_API_BASE}"
+echo "server_backend: ${SERVER_BACKEND}"
 echo "tau2 command:"
 printf '  %q' "${TAU2_CMD[@]}"
 echo
 
 if [ "${DRY_RUN}" = "1" ]; then
-  echo "DRY_RUN=1; not starting vLLM or tau2."
+  echo "DRY_RUN=1; not starting model server or tau2."
   exit 0
 fi
 
-if [ "${SKIP_VLLM:-0}" != "1" ]; then
+if [ "${SERVER_BACKEND}" = "auto" ]; then
+  if [ -f "${CHECKPOINT_PATH}" ]; then
+    SERVER_BACKEND="transformers"
+  else
+    SERVER_BACKEND="vllm"
+  fi
+  echo "resolved server_backend: ${SERVER_BACKEND}"
+fi
+
+if [ "${SKIP_VLLM:-0}" != "1" ] && [ "${SERVER_BACKEND}" = "vllm" ]; then
   if ! "${PYTHON}" -c "import vllm" >/dev/null 2>&1; then
     if [ "${INSTALL_VLLM:-0}" = "1" ]; then
       uv pip install --python "${PYTHON}" vllm
@@ -162,25 +177,42 @@ if [ "${SKIP_VLLM:-0}" != "1" ]; then
   fi
 fi
 
-VLLM_PID=""
+SERVER_PID=""
 cleanup() {
-  if [ -n "${VLLM_PID}" ] && kill -0 "${VLLM_PID}" >/dev/null 2>&1; then
-    kill "${VLLM_PID}" >/dev/null 2>&1 || true
-    wait "${VLLM_PID}" >/dev/null 2>&1 || true
+  if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
+    kill "${SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${SERVER_PID}" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
 if [ "${SKIP_VLLM:-0}" != "1" ]; then
-  echo "Starting vLLM OpenAI server..."
-  # shellcheck disable=SC2086
-  "${PYTHON}" -m vllm.entrypoints.openai.api_server \
-    --model "${CHECKPOINT_PATH}" \
-    --served-model-name "${SERVED_MODEL_NAME}" \
-    --host "${HOST}" \
-    --port "${PORT}" \
-    ${VLLM_ARGS} &
-  VLLM_PID="$!"
+  if [ "${SERVER_BACKEND}" = "transformers" ]; then
+    echo "Starting transformers checkpoint OpenAI server..."
+    "${PYTHON}" "${REPO_ROOT}/scripts/serve_hf_checkpoint_openai.py" \
+      --checkpoint-path "${CHECKPOINT_PATH}" \
+      --model-id "${HF_MODEL_ID}" \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --host "${HOST}" \
+      --port "${PORT}" \
+      --dtype "${SERVER_DTYPE}" \
+      --device "${SERVER_DEVICE}" \
+      --max-model-len "${SERVER_MAX_MODEL_LEN}" &
+    SERVER_PID="$!"
+  elif [ "${SERVER_BACKEND}" = "vllm" ]; then
+    echo "Starting vLLM OpenAI server..."
+    # shellcheck disable=SC2086
+    "${PYTHON}" -m vllm.entrypoints.openai.api_server \
+      --model "${CHECKPOINT_PATH}" \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --host "${HOST}" \
+      --port "${PORT}" \
+      ${VLLM_ARGS} &
+    SERVER_PID="$!"
+  else
+    echo "Unsupported SERVER_BACKEND=${SERVER_BACKEND}; expected auto, transformers, or vllm."
+    exit 1
+  fi
 
   deadline=$((SECONDS + WAIT_FOR_SERVER_SECONDS))
   until curl -fsS "${AGENT_API_BASE}/models" >/dev/null 2>&1; do
