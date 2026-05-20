@@ -15,6 +15,7 @@ from pipeline.steps.load import load_step
 from pipeline.steps.materialize import materialize_step
 from pipeline.steps.obr import obr_step
 from pipeline.steps.optimize import optimize_step
+from pipeline.steps.ple_sparse_coding import ple_sparse_coding_step
 from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.transform import transform_step
 from pipeline.steps.quantize import quantize_step
@@ -49,6 +50,7 @@ STEP_REGISTRY: dict[str, StepFn] = {
     "sparsify": sparsify_step,
     "quantize": quantize_step,
     "optimize": optimize_step,
+    "ple_sparse_coding": ple_sparse_coding_step,
     "obr": obr_step,
     "eoq_bench": eoq_bench_step,
     "ffn_perm_bench": ffn_perm_bench_step,
