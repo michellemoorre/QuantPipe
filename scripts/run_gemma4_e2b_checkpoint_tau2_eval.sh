@@ -34,6 +34,7 @@ export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-${HF_HOME}/transformers}"
 
 PYTHON="${WORKSPACE_VENV}/bin/python"
 TAU2_REPO="${TAU2_REPO:-${MISC_ROOT}/tau2-bench}"
+TAU2_UV_ENV="${TAU2_UV_ENV:-${TAU2_REPO}/.venv}"
 TAU2_GIT_URL="${TAU2_GIT_URL:-https://github.com/sierra-research/tau2-bench}"
 TAU2_RUNS_DIR="${TAU2_RUNS_DIR:-${TORSIONQUANT_RUNS_ROOT}/tau2_bench}"
 SUMMARY_DIR="${SUMMARY_DIR:-${TAU2_RUNS_DIR}/summaries}"
@@ -72,7 +73,7 @@ fi
 
 cd "${TAU2_REPO}"
 if [ "${TAU2_SYNC:-1}" = "1" ]; then
-  uv sync
+  env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="${TAU2_UV_ENV}" uv sync
 fi
 export TAU2_DATA_DIR="${TAU2_DATA_DIR:-${TAU2_REPO}/data}"
 
@@ -98,7 +99,7 @@ PY
 )"
 
 TAU2_CMD=(
-  uv run tau2 run
+  env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="${TAU2_UV_ENV}" uv run tau2 run
   --domain "${DOMAIN}"
   --agent-llm "${AGENT_LLM}"
   --agent-llm-args "${AGENT_LLM_ARGS}"
