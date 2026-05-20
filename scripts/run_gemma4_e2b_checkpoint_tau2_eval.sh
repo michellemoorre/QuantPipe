@@ -189,7 +189,7 @@ trap cleanup EXIT
 if [ "${SKIP_VLLM:-0}" != "1" ]; then
   if [ "${SERVER_BACKEND}" = "transformers" ]; then
     echo "Starting transformers checkpoint OpenAI server..."
-    "${PYTHON}" "${REPO_ROOT}/scripts/serve_hf_checkpoint_openai.py" \
+    PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" "${PYTHON}" "${REPO_ROOT}/scripts/serve_hf_checkpoint_openai.py" \
       --checkpoint-path "${CHECKPOINT_PATH}" \
       --model-id "${HF_MODEL_ID}" \
       --served-model-name "${SERVED_MODEL_NAME}" \
