@@ -49,9 +49,15 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     kmeans_chunk = int(config.get("kmeans_chunk", 2048))
     omp_batch = int(config.get("omp_batch", 512))
     prenorm = bool(config.get("prenorm", True))
+    fold_prenorm = bool(config.get("fold_prenorm", False))
+    fixed_basis = str(config.get("fixed_basis", "none"))
     quant_4bit = bool(config.get("quant_4bit", True))
+    quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
     coef_group_size = int(config.get("coef_group_size") or num_sparse)
+    fixed_coef_group_size = config.get("fixed_coef_group_size")
+    fixed_coef_group_size = int(fixed_coef_group_size) if fixed_coef_group_size is not None else None
+    symmetric_scale_iters = int(config.get("symmetric_scale_iters", 2))
     sample_tokens = int(config.get("reconstruction_sample_tokens", 2048))
     save_payload = bool(config.get("save_payload", True))
     verbose = bool(config.get("verbose", True))
@@ -66,7 +72,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     log.info(
         "PLE sparse coding: "
         f"target={target} V={vocab_size} L={num_layers} D={ple_dim} "
-        f"G={num_groups} K={num_atoms} s={num_sparse} prenorm={prenorm}"
+        f"G={num_groups} K={num_atoms} s={num_sparse} prenorm={prenorm} "
+        f"fold_prenorm={fold_prenorm} fixed_basis={fixed_basis} qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -82,6 +89,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         output_dtype=compute_dtype,
         seed=context.seed,
         prenorm=prenorm,
+        fold_prenorm=fold_prenorm,
+        fixed_basis=fixed_basis,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -97,8 +106,18 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
 
     final_reconstruction = fp_reconstruction
     if quant_4bit:
-        log.info(f"PLE sparse coding: quantizing dict/coefs to int4 [dict_g={dict_group_size}, coef_g={coef_group_size}]")
-        compressed_q4 = compressed.to_int4(dict_group_size=dict_group_size, coef_group_size=coef_group_size)
+        log.info(
+            "PLE sparse coding: quantizing dict/coefs to int4 "
+            f"[mode={quantization_mode}, dict_g={dict_group_size}, coef_g={coef_group_size}, "
+            f"fixed_coef_g={fixed_coef_group_size}]"
+        )
+        compressed_q4 = compressed.to_int4(
+            dict_group_size=dict_group_size,
+            coef_group_size=coef_group_size,
+            fixed_coef_group_size=fixed_coef_group_size,
+            quantization_mode=quantization_mode,
+            scale_iters=symmetric_scale_iters,
+        )
         del compressed
         gc.collect()
         if torch.cuda.is_available():
@@ -137,9 +156,14 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "num_atoms": num_atoms,
         "num_sparse": num_sparse,
         "prenorm": prenorm,
+        "fold_prenorm": fold_prenorm,
+        "fixed_basis": fixed_basis,
         "quant_4bit": quant_4bit,
+        "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,
         "coef_group_size": coef_group_size if quant_4bit else None,
+        "fixed_coef_group_size": fixed_coef_group_size if quant_4bit else None,
+        "symmetric_scale_iters": symmetric_scale_iters if quant_4bit else None,
         "original_dtype": str(original_dtype),
         "original_bytes": int(original_bytes),
         "original_mib": original_bytes / 1024**2,

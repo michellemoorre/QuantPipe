@@ -41,6 +41,92 @@ def unpack_uint4(packed: torch.Tensor) -> torch.Tensor:
     return torch.stack([high, low], dim=-1).reshape(*packed.shape[:-1], -1)
 
 
+def _pack_int4_signed(codes: torch.Tensor) -> torch.Tensor:
+    width = int(codes.shape[-1])
+    if width % 2:
+        codes = torch.cat([codes, torch.zeros_like(codes[..., :1])], dim=-1)
+    encoded = (codes.to(torch.int16) + 8).clamp(0, 15).to(torch.uint8)
+    high = encoded[..., 0::2]
+    low = encoded[..., 1::2]
+    return ((high << 4) | low).contiguous()
+
+
+def unpack_int4_signed(packed: torch.Tensor, width: int) -> torch.Tensor:
+    unsigned = unpack_uint4(packed)[..., :width]
+    return unsigned.to(torch.int8) - 8
+
+
+@torch.no_grad()
+def quantize_int4_symmetric_groupwise(
+    values: torch.Tensor,
+    group_size: int,
+    *,
+    scale_iters: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric signed int4 quantization along the last dimension."""
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+    if values.shape[-1] % group_size != 0:
+        raise ValueError(f"last dim {values.shape[-1]} must be divisible by group_size={group_size}")
+    orig_shape = values.shape
+    width = int(orig_shape[-1])
+    num_groups = width // group_size
+    grouped = values.reshape(*orig_shape[:-1], num_groups, group_size)
+
+    qmax = 8.0
+    scales = grouped.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / qmax
+    codes = torch.round(grouped / scales).clamp(-8.0, 7.0)
+    for _ in range(max(0, int(scale_iters))):
+        numerator = (grouped * codes).sum(dim=-1, keepdim=True)
+        denominator = codes.square().sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+        scales = (numerator / denominator).abs().clamp_min(1.0e-8)
+        codes = torch.round(grouped / scales).clamp(-8.0, 7.0)
+
+    packed = _pack_int4_signed(codes.reshape(*orig_shape).to(torch.int8))
+    return packed, scales.squeeze(-1).contiguous()
+
+
+def dequantize_int4_symmetric_groupwise(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    group_size: int,
+    width: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    codes = unpack_int4_signed(packed, width).to(dtype)
+    rows = codes.shape[:-1]
+    grouped = codes.view(*rows, width // group_size, group_size)
+    deq = grouped * scales.to(dtype).unsqueeze(-1)
+    return deq.view(*rows, width)
+
+
+def make_fixed_basis(kind: str, width: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor | None:
+    """Return an orthonormal fixed basis over the PLE sub-vector dimension."""
+    resolved = (kind or "none").strip().lower()
+    if resolved in {"", "none", "off", "false"}:
+        return None
+    if resolved == "dc":
+        num_basis = 1
+    elif resolved.startswith("dct"):
+        suffix = resolved[3:]
+        num_basis = int(suffix) if suffix else 4
+    else:
+        raise ValueError(f"Unknown fixed_basis={kind!r}; expected none, dc, dct<N>.")
+    if num_basis <= 0 or num_basis > width:
+        raise ValueError(f"fixed_basis {kind!r} is invalid for width={width}")
+
+    n = torch.arange(width, device=device, dtype=torch.float32)
+    rows = []
+    for k in range(num_basis):
+        if k == 0:
+            row = torch.full((width,), 1.0 / math.sqrt(width), device=device, dtype=torch.float32)
+        else:
+            row = torch.cos(math.pi * (n + 0.5) * k / width) * math.sqrt(2.0 / width)
+        rows.append(row)
+    return torch.stack(rows, dim=0).to(dtype=dtype)
+
+
 @torch.no_grad()
 def _assign_labels_gpu(x: torch.Tensor, centers: torch.Tensor, chunk: int) -> torch.Tensor:
     labels = torch.empty(x.shape[0], dtype=torch.int64, device=x.device)
@@ -164,6 +250,13 @@ class SparseCodedPLEEmbedding(nn.Module):
         coef_scales: Optional[torch.Tensor] = None,
         coef_offsets: Optional[torch.Tensor] = None,
         coef_group_size: Optional[int] = None,
+        fixed_basis: Optional[torch.Tensor] = None,
+        fixed_coef_fp: Optional[torch.Tensor] = None,
+        fixed_coef_q4: Optional[torch.Tensor] = None,
+        fixed_coef_scales: Optional[torch.Tensor] = None,
+        fixed_coef_offsets: Optional[torch.Tensor] = None,
+        fixed_coef_group_size: Optional[int] = None,
+        quantization_mode: str = "affine",
         row_mu: Optional[torch.Tensor] = None,
         row_sigma: Optional[torch.Tensor] = None,
     ) -> None:
@@ -182,41 +275,99 @@ class SparseCodedPLEEmbedding(nn.Module):
         self.vocab_size = vocab_size
         self.embed_scale = float(embed_scale)
         self.compute_dtype = compute_dtype
+        self.quantization_mode = str(quantization_mode)
 
         idx_dtype = torch.int16 if num_atoms <= 32768 else torch.int32
         self.register_buffer("indices", indices.to(idx_dtype).contiguous(), persistent=True)
 
         if dict_q4 is not None:
             if dict_scales is None or dict_offsets is None or dict_group_size is None:
-                raise ValueError("dict_q4 requires dict_scales, dict_offsets, and dict_group_size")
+                if dict_scales is None or dict_group_size is None:
+                    raise ValueError("dict_q4 requires dict_scales and dict_group_size")
             self.dict_quantized = True
             self.dict_group_size = int(dict_group_size)
+            self.dict_symmetric = dict_offsets is None
             self.register_buffer("dict_q4", dict_q4.contiguous(), persistent=True)
             self.dict_scales = nn.Parameter(dict_scales.to(compute_dtype).contiguous(), requires_grad=False)
-            self.dict_offsets = nn.Parameter(dict_offsets.to(compute_dtype).contiguous(), requires_grad=False)
+            self.dict_offsets = (
+                None
+                if dict_offsets is None
+                else nn.Parameter(dict_offsets.to(compute_dtype).contiguous(), requires_grad=False)
+            )
             self.dict_fp = None
         else:
             if dict_fp is None:
                 raise ValueError("dict_fp is required when dict_q4 is absent")
             self.dict_quantized = False
             self.dict_group_size = None
+            self.dict_symmetric = False
             self.dict_fp = nn.Parameter(dict_fp.to(compute_dtype).contiguous(), requires_grad=False)
 
         if coef_q4 is not None:
-            if coef_scales is None or coef_offsets is None or coef_group_size is None:
-                raise ValueError("coef_q4 requires coef_scales, coef_offsets, and coef_group_size")
+            if coef_scales is None or coef_group_size is None:
+                raise ValueError("coef_q4 requires coef_scales and coef_group_size")
             self.coef_quantized = True
             self.coef_group_size = int(coef_group_size)
+            self.coef_symmetric = coef_offsets is None
             self.register_buffer("coef_q4", coef_q4.contiguous(), persistent=True)
             self.coef_scales = nn.Parameter(coef_scales.to(compute_dtype).contiguous(), requires_grad=False)
-            self.coef_offsets = nn.Parameter(coef_offsets.to(compute_dtype).contiguous(), requires_grad=False)
+            self.coef_offsets = (
+                None
+                if coef_offsets is None
+                else nn.Parameter(coef_offsets.to(compute_dtype).contiguous(), requires_grad=False)
+            )
             self.coef_fp = None
         else:
             if coef_fp is None:
                 raise ValueError("coef_fp is required when coef_q4 is absent")
             self.coef_quantized = False
             self.coef_group_size = None
+            self.coef_symmetric = False
             self.coef_fp = nn.Parameter(coef_fp.to(compute_dtype).contiguous(), requires_grad=False)
+
+        if fixed_basis is not None:
+            if fixed_basis.ndim != 2 or fixed_basis.shape[1] != subdim:
+                raise ValueError(f"bad fixed_basis shape: {tuple(fixed_basis.shape)}")
+            fixed_width = int(fixed_basis.shape[0])
+            self.register_buffer("fixed_basis", fixed_basis.to(compute_dtype).contiguous(), persistent=True)
+            self.fixed_width = fixed_width
+        else:
+            self.fixed_basis = None
+            self.fixed_width = 0
+
+        if self.fixed_width:
+            if fixed_coef_q4 is not None:
+                if fixed_coef_scales is None or fixed_coef_group_size is None:
+                    raise ValueError("fixed_coef_q4 requires fixed_coef_scales and fixed_coef_group_size")
+                self.fixed_coef_quantized = True
+                self.fixed_coef_group_size = int(fixed_coef_group_size)
+                self.fixed_coef_symmetric = fixed_coef_offsets is None
+                self.register_buffer("fixed_coef_q4", fixed_coef_q4.contiguous(), persistent=True)
+                self.fixed_coef_scales = nn.Parameter(
+                    fixed_coef_scales.to(compute_dtype).contiguous(), requires_grad=False
+                )
+                self.fixed_coef_offsets = (
+                    None
+                    if fixed_coef_offsets is None
+                    else nn.Parameter(fixed_coef_offsets.to(compute_dtype).contiguous(), requires_grad=False)
+                )
+                self.fixed_coef_fp = None
+            else:
+                if fixed_coef_fp is None:
+                    raise ValueError("fixed_coef_fp is required when fixed_basis is provided")
+                if tuple(fixed_coef_fp.shape) != (num_layers, num_groups, vocab_size, self.fixed_width):
+                    raise ValueError(f"bad fixed_coef_fp shape: {tuple(fixed_coef_fp.shape)}")
+                self.fixed_coef_quantized = False
+                self.fixed_coef_group_size = None
+                self.fixed_coef_symmetric = False
+                self.fixed_coef_fp = nn.Parameter(
+                    fixed_coef_fp.to(compute_dtype).contiguous(), requires_grad=False
+                )
+        else:
+            self.fixed_coef_quantized = False
+            self.fixed_coef_group_size = None
+            self.fixed_coef_symmetric = False
+            self.fixed_coef_fp = None
 
         if row_mu is not None:
             if row_sigma is None:
@@ -244,6 +395,8 @@ class SparseCodedPLEEmbedding(nn.Module):
         compute_dtype: torch.dtype,
         row_mu: Optional[torch.Tensor] = None,
         row_sigma: Optional[torch.Tensor] = None,
+        fixed_basis: Optional[torch.Tensor] = None,
+        fixed_coef_fp: Optional[torch.Tensor] = None,
     ) -> "SparseCodedPLEEmbedding":
         num_layers, num_groups, num_atoms, subdim = dict_fp.shape
         vocab_size = coef_fp.shape[2]
@@ -263,9 +416,19 @@ class SparseCodedPLEEmbedding(nn.Module):
             coef_fp=coef_fp,
             row_mu=row_mu,
             row_sigma=row_sigma,
+            fixed_basis=fixed_basis,
+            fixed_coef_fp=fixed_coef_fp,
         )
 
-    def to_int4(self, *, dict_group_size: int, coef_group_size: int) -> "SparseCodedPLEEmbedding":
+    def to_int4(
+        self,
+        *,
+        dict_group_size: int,
+        coef_group_size: int,
+        fixed_coef_group_size: Optional[int] = None,
+        quantization_mode: str = "affine",
+        scale_iters: int = 2,
+    ) -> "SparseCodedPLEEmbedding":
         if self.dict_quantized or self.coef_quantized:
             raise RuntimeError("to_int4 expects fp dictionary and coefficients")
         if self.subdim % dict_group_size != 0:
@@ -273,12 +436,44 @@ class SparseCodedPLEEmbedding(nn.Module):
         if self.num_sparse % coef_group_size != 0:
             raise ValueError("num_sparse must be divisible by coef_group_size")
         device = self.dict_fp.device
-        dict_q4, dict_scales, dict_offsets = quantize_uint4_affine_groupwise(
-            self.dict_fp.detach().float(), group_size=dict_group_size
-        )
-        coef_q4, coef_scales, coef_offsets = quantize_uint4_affine_groupwise(
-            self.coef_fp.detach().float(), group_size=coef_group_size
-        )
+        mode = quantization_mode.strip().lower()
+        if mode == "affine":
+            dict_q4, dict_scales, dict_offsets = quantize_uint4_affine_groupwise(
+                self.dict_fp.detach().float(), group_size=dict_group_size
+            )
+            coef_q4, coef_scales, coef_offsets = quantize_uint4_affine_groupwise(
+                self.coef_fp.detach().float(), group_size=coef_group_size
+            )
+        elif mode == "symmetric":
+            dict_q4, dict_scales = quantize_int4_symmetric_groupwise(
+                self.dict_fp.detach().float(), group_size=dict_group_size, scale_iters=scale_iters
+            )
+            dict_offsets = None
+            coef_q4, coef_scales = quantize_int4_symmetric_groupwise(
+                self.coef_fp.detach().float(), group_size=coef_group_size, scale_iters=scale_iters
+            )
+            coef_offsets = None
+        else:
+            raise ValueError(f"Unknown quantization_mode={quantization_mode!r}; expected affine or symmetric")
+
+        fixed_coef_q4 = fixed_coef_scales = fixed_coef_offsets = None
+        resolved_fixed_group = None
+        if self.fixed_width:
+            resolved_fixed_group = int(fixed_coef_group_size or self.fixed_width)
+            if self.fixed_width % resolved_fixed_group != 0:
+                raise ValueError("fixed_width must be divisible by fixed_coef_group_size")
+            if mode == "affine":
+                fixed_coef_q4, fixed_coef_scales, fixed_coef_offsets = quantize_uint4_affine_groupwise(
+                    self.fixed_coef_fp.detach().float(), group_size=resolved_fixed_group
+                )
+            else:
+                fixed_coef_q4, fixed_coef_scales = quantize_int4_symmetric_groupwise(
+                    self.fixed_coef_fp.detach().float(),
+                    group_size=resolved_fixed_group,
+                    scale_iters=scale_iters,
+                )
+                fixed_coef_offsets = None
+
         converted = SparseCodedPLEEmbedding(
             indices=self.indices.detach().clone(),
             num_layers=self.num_layers,
@@ -298,6 +493,12 @@ class SparseCodedPLEEmbedding(nn.Module):
             coef_scales=coef_scales,
             coef_offsets=coef_offsets,
             coef_group_size=coef_group_size,
+            fixed_basis=self.fixed_basis.detach().clone() if self.fixed_width else None,
+            fixed_coef_q4=fixed_coef_q4,
+            fixed_coef_scales=fixed_coef_scales,
+            fixed_coef_offsets=fixed_coef_offsets,
+            fixed_coef_group_size=resolved_fixed_group,
+            quantization_mode=mode,
             row_mu=self.row_mu.detach().clone() if self.use_prenorm else None,
             row_sigma=self.row_sigma.detach().clone() if self.use_prenorm else None,
         )
@@ -308,6 +509,14 @@ class SparseCodedPLEEmbedding(nn.Module):
             return self.dict_fp[layer_idx, group_idx].index_select(0, flat_atom_idx).to(self.compute_dtype)
         packed = self.dict_q4[layer_idx, group_idx].index_select(0, flat_atom_idx)
         scales = self.dict_scales[layer_idx, group_idx].index_select(0, flat_atom_idx)
+        if self.dict_symmetric:
+            return dequantize_int4_symmetric_groupwise(
+                packed,
+                scales,
+                group_size=self.dict_group_size,
+                width=self.subdim,
+                dtype=self.compute_dtype,
+            )
         offsets = self.dict_offsets[layer_idx, group_idx].index_select(0, flat_atom_idx)
         unpacked = unpack_uint4(packed).to(self.compute_dtype)
         rows, width = unpacked.shape
@@ -320,10 +529,40 @@ class SparseCodedPLEEmbedding(nn.Module):
             return self.coef_fp[layer_idx, group_idx].index_select(0, flat_token_idx).to(self.compute_dtype)
         packed = self.coef_q4[layer_idx, group_idx].index_select(0, flat_token_idx)
         scales = self.coef_scales[layer_idx, group_idx].index_select(0, flat_token_idx)
+        if self.coef_symmetric:
+            return dequantize_int4_symmetric_groupwise(
+                packed,
+                scales,
+                group_size=self.coef_group_size,
+                width=self.num_sparse,
+                dtype=self.compute_dtype,
+            )
         offsets = self.coef_offsets[layer_idx, group_idx].index_select(0, flat_token_idx)
         unpacked = unpack_uint4(packed).to(self.compute_dtype)
         rows, width = unpacked.shape
         grouped = unpacked.view(rows, width // self.coef_group_size, self.coef_group_size)
+        deq = grouped * scales.unsqueeze(-1) + offsets.unsqueeze(-1)
+        return deq.view(rows, width)
+
+    def _gather_fixed_coefs(self, layer_idx: int, group_idx: int, flat_token_idx: torch.LongTensor) -> torch.Tensor:
+        if not self.fixed_width:
+            raise RuntimeError("fixed coefficients are not enabled")
+        if not self.fixed_coef_quantized:
+            return self.fixed_coef_fp[layer_idx, group_idx].index_select(0, flat_token_idx).to(self.compute_dtype)
+        packed = self.fixed_coef_q4[layer_idx, group_idx].index_select(0, flat_token_idx)
+        scales = self.fixed_coef_scales[layer_idx, group_idx].index_select(0, flat_token_idx)
+        if self.fixed_coef_symmetric:
+            return dequantize_int4_symmetric_groupwise(
+                packed,
+                scales,
+                group_size=self.fixed_coef_group_size,
+                width=self.fixed_width,
+                dtype=self.compute_dtype,
+            )
+        offsets = self.fixed_coef_offsets[layer_idx, group_idx].index_select(0, flat_token_idx)
+        unpacked = unpack_uint4(packed)[..., : self.fixed_width].to(self.compute_dtype)
+        rows, width = unpacked.shape
+        grouped = unpacked.view(rows, width // self.fixed_coef_group_size, self.fixed_coef_group_size)
         deq = grouped * scales.unsqueeze(-1) + offsets.unsqueeze(-1)
         return deq.view(rows, width)
 
@@ -343,6 +582,9 @@ class SparseCodedPLEEmbedding(nn.Module):
                 atoms = self._gather_atoms(layer_idx, group_idx, idx.reshape(-1))
                 atoms = atoms.view(num_tokens, self.num_sparse, self.subdim)
                 sub = (coefs.unsqueeze(-1) * atoms).sum(dim=1)
+                if self.fixed_width:
+                    fixed_coefs = self._gather_fixed_coefs(layer_idx, group_idx, flat_ids)
+                    sub = sub + fixed_coefs @ self.fixed_basis.to(self.compute_dtype)
                 if self.use_prenorm:
                     mu = self.row_mu[layer_idx, group_idx].index_select(0, flat_ids).to(self.compute_dtype)
                     sigma = self.row_sigma[layer_idx, group_idx].index_select(0, flat_ids).to(self.compute_dtype)
@@ -358,15 +600,28 @@ class SparseCodedPLEEmbedding(nn.Module):
         if self.dict_quantized:
             out["dict_q4"] = self.dict_q4.numel() * self.dict_q4.element_size()
             out["dict_scales"] = self.dict_scales.numel() * self.dict_scales.element_size()
-            out["dict_offsets"] = self.dict_offsets.numel() * self.dict_offsets.element_size()
+            if self.dict_offsets is not None:
+                out["dict_offsets"] = self.dict_offsets.numel() * self.dict_offsets.element_size()
         else:
             out["dict_fp"] = self.dict_fp.numel() * self.dict_fp.element_size()
         if self.coef_quantized:
             out["coef_q4"] = self.coef_q4.numel() * self.coef_q4.element_size()
             out["coef_scales"] = self.coef_scales.numel() * self.coef_scales.element_size()
-            out["coef_offsets"] = self.coef_offsets.numel() * self.coef_offsets.element_size()
+            if self.coef_offsets is not None:
+                out["coef_offsets"] = self.coef_offsets.numel() * self.coef_offsets.element_size()
         else:
             out["coef_fp"] = self.coef_fp.numel() * self.coef_fp.element_size()
+        if self.fixed_width:
+            out["fixed_basis"] = self.fixed_basis.numel() * self.fixed_basis.element_size()
+            if self.fixed_coef_quantized:
+                out["fixed_coef_q4"] = self.fixed_coef_q4.numel() * self.fixed_coef_q4.element_size()
+                out["fixed_coef_scales"] = self.fixed_coef_scales.numel() * self.fixed_coef_scales.element_size()
+                if self.fixed_coef_offsets is not None:
+                    out["fixed_coef_offsets"] = (
+                        self.fixed_coef_offsets.numel() * self.fixed_coef_offsets.element_size()
+                    )
+            else:
+                out["fixed_coef_fp"] = self.fixed_coef_fp.numel() * self.fixed_coef_fp.element_size()
         if self.use_prenorm:
             out["row_mu"] = self.row_mu.numel() * self.row_mu.element_size()
             out["row_sigma"] = self.row_sigma.numel() * self.row_sigma.element_size()
@@ -390,6 +645,8 @@ def build_sparse_coded_ple_from_weight(
     output_dtype: torch.dtype,
     seed: int,
     prenorm: bool,
+    fold_prenorm: bool = False,
+    fixed_basis: str = "none",
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -402,11 +659,22 @@ def build_sparse_coded_ple_from_weight(
     if num_sparse <= 0:
         raise ValueError("num_sparse must be positive")
     subdim = ple_dim // num_groups
+    if fold_prenorm and not prenorm:
+        raise ValueError("fold_prenorm requires prenorm=true")
+    if prenorm and not fold_prenorm and (fixed_basis or "none").strip().lower() not in {"", "none", "off", "false"}:
+        raise ValueError("fixed_basis with legacy prenorm would leave coefficients ambiguous; use fold_prenorm=true")
 
     dict_full = torch.empty(num_layers, num_groups, num_atoms, subdim, dtype=output_dtype)
     coef_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
     idx_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=torch.int64)
-    if prenorm:
+    fixed_basis_tensor = make_fixed_basis(fixed_basis, subdim, device=device, dtype=torch.float32)
+    fixed_width = 0 if fixed_basis_tensor is None else int(fixed_basis_tensor.shape[0])
+    fixed_coef_full = (
+        torch.empty(num_layers, num_groups, vocab_size, fixed_width, dtype=output_dtype)
+        if fixed_width
+        else None
+    )
+    if prenorm and not fold_prenorm:
         mu_full = torch.empty(num_layers, num_groups, vocab_size, dtype=output_dtype)
         sigma_full = torch.empty(num_layers, num_groups, vocab_size, dtype=output_dtype)
     else:
@@ -418,14 +686,28 @@ def build_sparse_coded_ple_from_weight(
         layer_w = weight_cpu[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
         for group_idx in range(num_groups):
             x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(device=device, dtype=torch.float32)
-            if prenorm:
+            if fold_prenorm:
+                if fixed_basis_tensor is not None:
+                    fixed_coef = x @ fixed_basis_tensor.T
+                    residual = x - fixed_coef @ fixed_basis_tensor
+                    fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                else:
+                    residual = x
+                sigma = residual.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+                x_fit = residual / sigma
+            elif prenorm:
                 mu = x.mean(dim=1, keepdim=True)
                 sigma = x.std(dim=1, keepdim=True).clamp_min(1e-6)
                 x_fit = (x - mu) / sigma
                 mu_full[layer_idx, group_idx] = mu.squeeze(-1).to(output_dtype).cpu()
                 sigma_full[layer_idx, group_idx] = sigma.squeeze(-1).to(output_dtype).cpu()
             else:
-                x_fit = x
+                if fixed_basis_tensor is not None:
+                    fixed_coef = x @ fixed_basis_tensor.T
+                    x_fit = x - fixed_coef @ fixed_basis_tensor
+                    fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                else:
+                    x_fit = x
 
             if verbose:
                 print(f"  group {group_idx + 1}/{num_groups}: kmeans K={num_atoms} subdim={subdim}")
@@ -441,13 +723,23 @@ def build_sparse_coded_ple_from_weight(
             if verbose:
                 print(f"  group {group_idx + 1}/{num_groups}: omp s={num_sparse}")
             idx, coefs = batched_omp(x_fit, dictionary, num_sparse=num_sparse, batch_size=omp_batch)
+            if fold_prenorm:
+                coefs = coefs * sigma
             dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
             coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
             idx_full[layer_idx, group_idx] = idx.cpu()
 
             del x, x_fit, centers, dictionary, idx, coefs
-            if prenorm:
+            if fold_prenorm:
+                del sigma
+                if fixed_basis_tensor is not None:
+                    del fixed_coef, residual
+                else:
+                    del residual
+            elif prenorm:
                 del mu, sigma
+            elif fixed_basis_tensor is not None:
+                del fixed_coef
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -461,6 +753,8 @@ def build_sparse_coded_ple_from_weight(
         compute_dtype=output_dtype,
         row_mu=mu_full,
         row_sigma=sigma_full,
+        fixed_basis=fixed_basis_tensor.cpu().to(output_dtype) if fixed_basis_tensor is not None else None,
+        fixed_coef_fp=fixed_coef_full,
     )
 
 
@@ -511,23 +805,41 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "dict_quantized": compressed.dict_quantized,
         "coef_quantized": compressed.coef_quantized,
         "use_prenorm": compressed.use_prenorm,
+        "quantization_mode": compressed.quantization_mode,
+        "fixed_width": compressed.fixed_width,
     }
+    if compressed.fixed_width:
+        payload["fixed_basis"] = compressed.fixed_basis.detach().cpu()
     if compressed.use_prenorm:
         payload["row_mu"] = compressed.row_mu.detach().cpu()
         payload["row_sigma"] = compressed.row_sigma.detach().cpu()
     if compressed.dict_quantized:
         payload["dict_q4"] = compressed.dict_q4.detach().cpu()
         payload["dict_scales"] = compressed.dict_scales.detach().cpu()
-        payload["dict_offsets"] = compressed.dict_offsets.detach().cpu()
+        payload["dict_symmetric"] = compressed.dict_symmetric
+        if compressed.dict_offsets is not None:
+            payload["dict_offsets"] = compressed.dict_offsets.detach().cpu()
         payload["dict_group_size"] = compressed.dict_group_size
     else:
         payload["dict_fp"] = compressed.dict_fp.detach().cpu()
     if compressed.coef_quantized:
         payload["coef_q4"] = compressed.coef_q4.detach().cpu()
         payload["coef_scales"] = compressed.coef_scales.detach().cpu()
-        payload["coef_offsets"] = compressed.coef_offsets.detach().cpu()
+        payload["coef_symmetric"] = compressed.coef_symmetric
+        if compressed.coef_offsets is not None:
+            payload["coef_offsets"] = compressed.coef_offsets.detach().cpu()
         payload["coef_group_size"] = compressed.coef_group_size
     else:
         payload["coef_fp"] = compressed.coef_fp.detach().cpu()
+    if compressed.fixed_width:
+        if compressed.fixed_coef_quantized:
+            payload["fixed_coef_q4"] = compressed.fixed_coef_q4.detach().cpu()
+            payload["fixed_coef_scales"] = compressed.fixed_coef_scales.detach().cpu()
+            payload["fixed_coef_symmetric"] = compressed.fixed_coef_symmetric
+            if compressed.fixed_coef_offsets is not None:
+                payload["fixed_coef_offsets"] = compressed.fixed_coef_offsets.detach().cpu()
+            payload["fixed_coef_group_size"] = compressed.fixed_coef_group_size
+        else:
+            payload["fixed_coef_fp"] = compressed.fixed_coef_fp.detach().cpu()
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, path)
