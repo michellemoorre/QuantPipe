@@ -34,3 +34,11 @@ eval:
     apply_chat_template: true
     fewshot_as_multiturn: true
     enable_thinking: false
+    gen_kwargs:
+      until:
+        - "Question:"
+        - "<end_of_turn>"
+        - "<turn|>"
+        - "<eos>"
+      max_gen_toks: 256
+      do_sample: false

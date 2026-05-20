@@ -69,8 +69,8 @@ export CONVERT_DTYPE="${CONVERT_DTYPE:-bfloat16}"
 bash scripts/run_gemma4_e2b_prepare_unsloth.sh
 
 CONFIGS=(
-  "configs/gemma4_e2b/it_gguf_ud_iq2_m_ifeval_mmlu_pro_lm_eval_full_fixed.yaml"
-  "configs/gemma4_e2b/it_gguf_ud_iq3_xxs_ifeval_mmlu_pro_lm_eval_full_fixed.yaml"
+  "configs/gemma4_e2b/it_gguf_ud_iq2_m_mmlu_pro_lm_eval_full.yaml"
+  "configs/gemma4_e2b/it_gguf_ud_iq3_xxs_mmlu_pro_lm_eval_full.yaml"
 )
 
 for config_path in "${CONFIGS[@]}"; do
@@ -78,21 +78,21 @@ for config_path in "${CONFIGS[@]}"; do
   bash scripts/run_thestage_pipeline.sh "${config_path}" "$@"
 done
 
-SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/gemma4_e2b_small_unsloth_lm_eval}"
+SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/gemma4_e2b_small_unsloth_mmlu_pro_full}"
 MANIFEST="${SUMMARY_DIR}/manifest.json"
 mkdir -p "${SUMMARY_DIR}"
 
 printf '%s\n' \
   '[' \
-  '  {"run_name": "gemma4_e2b_it_gguf_ud_iq2_m_ifeval_mmlu_pro_lm_eval_full_fixed", "calibration_view_variant": "unsloth_ud_iq2_m", "calibration_view_policy": "gguf_as_hf"},' \
-  '  {"run_name": "gemma4_e2b_it_gguf_ud_iq3_xxs_ifeval_mmlu_pro_lm_eval_full_fixed", "calibration_view_variant": "unsloth_ud_iq3_xxs", "calibration_view_policy": "gguf_as_hf"}' \
+  '  {"run_name": "gemma4_e2b_it_gguf_ud_iq2_m_mmlu_pro_lm_eval_full", "calibration_view_variant": "unsloth_ud_iq2_m", "calibration_view_policy": "gguf_as_hf"},' \
+  '  {"run_name": "gemma4_e2b_it_gguf_ud_iq3_xxs_mmlu_pro_lm_eval_full", "calibration_view_variant": "unsloth_ud_iq3_xxs", "calibration_view_policy": "gguf_as_hf"}' \
   ']' > "${MANIFEST}"
 
 "${WORKSPACE_VENV}/bin/python" scripts/summarize_calibration_benchmarks.py \
   --manifest "${MANIFEST}" \
   --runs-root "${TORSIONQUANT_RUNS_ROOT}" \
   --output-dir "${SUMMARY_DIR}" \
-  --markdown-name "gemma4_e2b_small_unsloth_lm_eval.md" \
-  --csv-name "gemma4_e2b_small_unsloth_lm_eval.csv"
+  --markdown-name "gemma4_e2b_small_unsloth_mmlu_pro_full.md" \
+  --csv-name "gemma4_e2b_small_unsloth_mmlu_pro_full.csv"
 
-sed -n '1,120p' "${SUMMARY_DIR}/gemma4_e2b_small_unsloth_lm_eval.md"
+sed -n '1,120p' "${SUMMARY_DIR}/gemma4_e2b_small_unsloth_mmlu_pro_full.md"
