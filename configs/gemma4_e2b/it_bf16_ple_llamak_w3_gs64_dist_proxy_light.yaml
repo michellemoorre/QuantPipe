@@ -1,0 +1,58 @@
+run:
+  name: gemma4_e2b_it_bf16_ple_llamak_w3_gs64_dist_proxy_light
+  seed: 42
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+  - step: quantize
+    name: ple_llamak_w3_gs64
+    use: ple_llamak_w3_gs64
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+quantize:
+  ple_llamak_w3_gs64:
+    backend: torch
+    method: llama_k
+    include_module_patterns:
+      - "model.language_model.embed_tokens_per_layer"
+    extra_weight_module_patterns:
+      - "model.language_model.embed_tokens_per_layer"
+    exclude_lm_head: true
+    weights:
+      type: int
+      n_bit: 3
+      symmetric: false
+      granularity:
+        type: block
+        axis: 0
+        block_size: 64
+    imatrix:
+      enabled: false
+    k_quant:
+      weight_mode: llama
+      n_steps: 16
+      row_chunk_size: 128
+      scale_quantization: true
+      superblock_size: 256
+
+eval:
+  dist_proxy_light:
+    method: distribution_proxy
+    profile: light
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+
