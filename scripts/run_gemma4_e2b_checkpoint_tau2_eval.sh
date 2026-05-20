@@ -65,6 +65,7 @@ SERVER_MAX_MODEL_LEN="${SERVER_MAX_MODEL_LEN:-8192}"
 WAIT_FOR_SERVER_SECONDS="${WAIT_FOR_SERVER_SECONDS:-600}"
 DRY_RUN="${DRY_RUN:-0}"
 REQUIRE_OPENAI_API_KEY="${REQUIRE_OPENAI_API_KEY:-0}"
+DEBUG_ENV_STATUS="${DEBUG_ENV_STATUS:-0}"
 
 checkpoint_path_enabled() {
   case "${1:-}" in
@@ -81,6 +82,23 @@ if [ ! -x "${PYTHON}" ]; then
   echo "Missing ${PYTHON}"
   echo "Run bash scripts/setup_thestage_container.sh once on this container first."
   exit 1
+fi
+
+if [ "${DEBUG_ENV_STATUS}" = "1" ]; then
+  if [ -f "${WORKSPACE_ENV_PATH}" ]; then
+    echo "workspace_env_path: ${WORKSPACE_ENV_PATH}"
+    echo "workspace_env_exists: 1"
+    echo "workspace_env_size: $(wc -c < "${WORKSPACE_ENV_PATH}")"
+  else
+    echo "workspace_env_path: ${WORKSPACE_ENV_PATH}"
+    echo "workspace_env_exists: 0"
+  fi
+  echo "openai_api_key_present: $([ -n "${OPENAI_API_KEY:-}" ] && echo 1 || echo 0)"
+  if [ -n "${OPENAI_API_KEY:-}" ]; then
+    echo "openai_api_key_len: ${#OPENAI_API_KEY}"
+  else
+    echo "openai_api_key_len: 0"
+  fi
 fi
 
 if [ "${REQUIRE_OPENAI_API_KEY}" = "1" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
