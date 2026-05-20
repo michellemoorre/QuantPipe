@@ -19,7 +19,8 @@ fi
 if [ -f /etc/profile.d/torsionquant_workspace.sh ]; then
   # shellcheck disable=SC1091
   . /etc/profile.d/torsionquant_workspace.sh
-elif [ -f "${WORKSPACE_ENV_PATH}" ]; then
+fi
+if [ -f "${WORKSPACE_ENV_PATH}" ]; then
   set -a
   # shellcheck disable=SC1090
   source "${WORKSPACE_ENV_PATH}"
@@ -63,6 +64,7 @@ SERVER_DEVICE="${SERVER_DEVICE:-cuda}"
 SERVER_MAX_MODEL_LEN="${SERVER_MAX_MODEL_LEN:-8192}"
 WAIT_FOR_SERVER_SECONDS="${WAIT_FOR_SERVER_SECONDS:-600}"
 DRY_RUN="${DRY_RUN:-0}"
+REQUIRE_OPENAI_API_KEY="${REQUIRE_OPENAI_API_KEY:-0}"
 
 checkpoint_path_enabled() {
   case "${1:-}" in
@@ -78,6 +80,11 @@ checkpoint_path_enabled() {
 if [ ! -x "${PYTHON}" ]; then
   echo "Missing ${PYTHON}"
   echo "Run bash scripts/setup_thestage_container.sh once on this container first."
+  exit 1
+fi
+
+if [ "${REQUIRE_OPENAI_API_KEY}" = "1" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+  echo "OPENAI_API_KEY is required but is not present in the runtime environment."
   exit 1
 fi
 
