@@ -64,6 +64,17 @@ SERVER_MAX_MODEL_LEN="${SERVER_MAX_MODEL_LEN:-8192}"
 WAIT_FOR_SERVER_SECONDS="${WAIT_FOR_SERVER_SECONDS:-600}"
 DRY_RUN="${DRY_RUN:-0}"
 
+checkpoint_path_enabled() {
+  case "${1:-}" in
+    ""|"-"|none|None|NONE|null|Null|NULL|base|Base|BASE|bf16|BF16)
+      return 1
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
 if [ ! -x "${PYTHON}" ]; then
   echo "Missing ${PYTHON}"
   echo "Run bash scripts/setup_thestage_container.sh once on this container first."
@@ -83,7 +94,13 @@ if [ "${TAU2_SYNC:-1}" = "1" ]; then
 fi
 export TAU2_DATA_DIR="${TAU2_DATA_DIR:-${TAU2_REPO}/data}"
 
-SAVE_TO="${SAVE_TO:-${RUN_NAME}_${DOMAIN}_n${NUM_TASKS}_t${NUM_TRIALS}_seed${SEED}}"
+NUM_TASKS_LABEL="${NUM_TASKS:-all}"
+if checkpoint_path_enabled "${CHECKPOINT_PATH}"; then
+  CHECKPOINT_LABEL="${CHECKPOINT_PATH}"
+else
+  CHECKPOINT_LABEL="base HF model (${HF_MODEL_ID})"
+fi
+SAVE_TO="${SAVE_TO:-${RUN_NAME}_${DOMAIN}_n${NUM_TASKS_LABEL}_t${NUM_TRIALS}_seed${SEED}}"
 RESULT_DIR="${TAU2_REPO}/data/simulations/${SAVE_TO}"
 AGENT_API_BASE="${AGENT_API_BASE:-http://${HOST}:${PORT}/v1}"
 AGENT_LLM_ARGS="$("${PYTHON}" - "${AGENT_API_BASE}" "${AGENT_API_KEY}" "${AGENT_TEMPERATURE}" "${AGENT_MAX_TOKENS}" <<'PY'
@@ -139,7 +156,7 @@ fi
 TAU2_CMD+=("$@")
 
 echo "tau2 repo: ${TAU2_REPO}"
-echo "checkpoint: ${CHECKPOINT_PATH}"
+echo "checkpoint: ${CHECKPOINT_LABEL}"
 echo "run_name: ${RUN_NAME}"
 echo "domain: ${DOMAIN}"
 echo "save_to: ${SAVE_TO}"
@@ -157,7 +174,9 @@ if [ "${DRY_RUN}" = "1" ]; then
 fi
 
 if [ "${SERVER_BACKEND}" = "auto" ]; then
-  if [ -f "${CHECKPOINT_PATH}" ]; then
+  if ! checkpoint_path_enabled "${CHECKPOINT_PATH}"; then
+    SERVER_BACKEND="transformers"
+  elif [ -f "${CHECKPOINT_PATH}" ]; then
     SERVER_BACKEND="transformers"
   else
     SERVER_BACKEND="vllm"
@@ -189,15 +208,20 @@ trap cleanup EXIT
 if [ "${SKIP_VLLM:-0}" != "1" ]; then
   if [ "${SERVER_BACKEND}" = "transformers" ]; then
     echo "Starting transformers checkpoint OpenAI server..."
-    PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" "${PYTHON}" "${REPO_ROOT}/scripts/serve_hf_checkpoint_openai.py" \
-      --checkpoint-path "${CHECKPOINT_PATH}" \
+    SERVER_CMD=(
+      "${PYTHON}" "${REPO_ROOT}/scripts/serve_hf_checkpoint_openai.py"
       --model-id "${HF_MODEL_ID}" \
       --served-model-name "${SERVED_MODEL_NAME}" \
       --host "${HOST}" \
       --port "${PORT}" \
       --dtype "${SERVER_DTYPE}" \
       --device "${SERVER_DEVICE}" \
-      --max-model-len "${SERVER_MAX_MODEL_LEN}" &
+      --max-model-len "${SERVER_MAX_MODEL_LEN}"
+    )
+    if checkpoint_path_enabled "${CHECKPOINT_PATH}"; then
+      SERVER_CMD+=(--checkpoint-path "${CHECKPOINT_PATH}")
+    fi
+    PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" "${SERVER_CMD[@]}" &
     SERVER_PID="$!"
   elif [ "${SERVER_BACKEND}" = "vllm" ]; then
     echo "Starting vLLM OpenAI server..."
@@ -217,7 +241,7 @@ if [ "${SKIP_VLLM:-0}" != "1" ]; then
   deadline=$((SECONDS + WAIT_FOR_SERVER_SECONDS))
   until curl -fsS "${AGENT_API_BASE}/models" >/dev/null 2>&1; do
     if [ "${SECONDS}" -ge "${deadline}" ]; then
-      echo "Timed out waiting for vLLM server at ${AGENT_API_BASE}"
+      echo "Timed out waiting for model server at ${AGENT_API_BASE}"
       exit 1
     fi
     sleep 5

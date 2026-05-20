@@ -38,7 +38,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Serve an HF causal LM checkpoint through a tiny OpenAI-compatible API."
     )
-    parser.add_argument("--checkpoint-path", required=True)
+    parser.add_argument(
+        "--checkpoint-path",
+        default="",
+        help="Optional state-dict checkpoint path. Use '-'/'none'/'base' or omit for the base HF model.",
+    )
     parser.add_argument("--model-id", default="google/gemma-4-E2B-it")
     parser.add_argument("--served-model-name", required=True)
     parser.add_argument("--host", default="127.0.0.1")
@@ -50,6 +54,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=8192)
     return parser.parse_args()
+
+
+def checkpoint_path_enabled(path: str | None) -> bool:
+    return str(path or "").strip().lower() not in {"", "-", "none", "null", "base", "bf16"}
 
 
 class CheckpointBackend:
@@ -73,11 +81,14 @@ class CheckpointBackend:
             processor_mode=processor_mode,
             model_loader_cls=model_loader_cls,
         )
-        checkpoint_meta = _maybe_load_checkpoint(
-            model=model,
-            config={"checkpoint": {"path": args.checkpoint_path, "strict": bool(args.strict)}},
-        )
-        print(f"checkpoint loaded: {checkpoint_meta}", flush=True)
+        if checkpoint_path_enabled(args.checkpoint_path):
+            checkpoint_meta = _maybe_load_checkpoint(
+                model=model,
+                config={"checkpoint": {"path": args.checkpoint_path, "strict": bool(args.strict)}},
+            )
+            print(f"checkpoint loaded: {checkpoint_meta}", flush=True)
+        else:
+            print("checkpoint disabled: serving base HF model", flush=True)
         model.eval()
         model.to(self.device)
         self.model = model
