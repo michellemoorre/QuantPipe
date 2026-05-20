@@ -2,20 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 import uuid
 from collections.abc import Mapping
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import torch
 import transformers
-import uvicorn
 from huggingface_hub import get_token as hf_get_token
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette.routing import Route
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from pipeline.steps.load import (
@@ -29,14 +27,11 @@ from pipeline.steps.load import (
 
 def main() -> None:
     args = parse_args()
-    server = CheckpointOpenAIServer(args)
-    app = Starlette(
-        routes=[
-            Route("/v1/models", server.models, methods=["GET"]),
-            Route("/v1/chat/completions", server.chat_completions, methods=["POST"]),
-        ]
-    )
-    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    backend = CheckpointBackend(args)
+    handler = make_handler(backend)
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    print(f"serving {args.served_model_name} on http://{args.host}:{args.port}", flush=True)
+    server.serve_forever()
 
 
 def parse_args() -> argparse.Namespace:
@@ -54,11 +49,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-class", default="")
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=8192)
-    parser.add_argument("--log-level", default="info")
     return parser.parse_args()
 
 
-class CheckpointOpenAIServer:
+class CheckpointBackend:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.device = torch.device(args.device)
@@ -81,12 +75,7 @@ class CheckpointOpenAIServer:
         )
         checkpoint_meta = _maybe_load_checkpoint(
             model=model,
-            config={
-                "checkpoint": {
-                    "path": args.checkpoint_path,
-                    "strict": bool(args.strict),
-                }
-            },
+            config={"checkpoint": {"path": args.checkpoint_path, "strict": bool(args.strict)}},
         )
         print(f"checkpoint loaded: {checkpoint_meta}", flush=True)
         model.eval()
@@ -95,23 +84,20 @@ class CheckpointOpenAIServer:
         self.tokenizer = model_inputs["tokenizer"]
         self.processor = model_inputs.get("processor")
 
-    async def models(self, _request: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "object": "list",
-                "data": [
-                    {
-                        "id": self.args.served_model_name,
-                        "object": "model",
-                        "created": int(time.time()),
-                        "owned_by": "torsionquant",
-                    }
-                ],
-            }
-        )
+    def models_payload(self) -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": self.args.served_model_name,
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": "torsionquant",
+                }
+            ],
+        }
 
-    async def chat_completions(self, request: Request) -> JSONResponse:
-        payload = await request.json()
+    def chat_completions_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         messages = normalize_messages(payload.get("messages") or [])
         max_tokens = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 256)
         max_tokens = max(1, min(max_tokens, 4096))
@@ -145,26 +131,24 @@ class CheckpointOpenAIServer:
         text = apply_stop(text, stop)
         prompt_tokens = int(input_ids.numel())
         completion_tokens = int(new_ids.numel())
-        return JSONResponse(
-            {
-                "id": f"chatcmpl-{uuid.uuid4().hex}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": self.args.served_model_name,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
-            }
-        )
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": self.args.served_model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
 
     def render_messages(self, messages: list[dict[str, str]]) -> tuple[torch.Tensor, torch.Tensor | None]:
         template_owner = (
@@ -194,6 +178,42 @@ class CheckpointOpenAIServer:
                 attention_mask = attention_mask.unsqueeze(0)
             attention_mask = attention_mask.to(self.device)
         return rendered, attention_mask
+
+
+def make_handler(backend: CheckpointBackend) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") == "/v1/models":
+                self.write_json(HTTPStatus.OK, backend.models_payload())
+            else:
+                self.write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") != "/v1/chat/completions":
+                self.write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                self.write_json(HTTPStatus.OK, backend.chat_completions_payload(payload))
+            except Exception as exc:  # pragma: no cover - runtime diagnostics
+                self.write_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": {"message": str(exc), "type": type(exc).__name__}},
+                )
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"{self.address_string()} - {fmt % args}", flush=True)
+
+        def write_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(int(status))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
 
 
 def normalize_messages(messages: list[Any]) -> list[dict[str, str]]:
