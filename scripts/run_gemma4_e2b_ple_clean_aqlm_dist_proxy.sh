@@ -82,9 +82,12 @@ if candidate_filter and candidate_filter.lower() != "all":
 run_list = []
 for name, group_size, num_codes, stages, assignment, beam in candidates:
     objective_tag = objective_weighting.replace("/", "_").replace(".", "p").replace("-", "_")
+    objective_power_tag = str(objective_weight_power).replace(".", "p").replace("-", "m")
+    objective_clip_tag = str(objective_weight_clip).replace(".", "p").replace("-", "m")
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
-        f"_calibUrandom256x5120_obj{objective_tag}_refit{aqlm_refit_iters}_dist_proxy_{profile}"
+        f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
+        f"_refit{aqlm_refit_iters}_dist_proxy_{profile}"
     )
     step_name = f"ple_clean_aqlm_{name}_refit{aqlm_refit_iters}"
     path = out_dir / f"{run_name}.yaml"
