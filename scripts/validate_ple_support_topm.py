@@ -46,6 +46,18 @@ def _check_independent() -> None:
     if idx_w.shape != idx1.shape or coef_w.shape != coef1.shape:
         raise AssertionError("weighted independent OMP returned unexpected shapes")
 
+    idx_ols, coef_ols = batched_omp(
+        x,
+        dictionary,
+        num_sparse=5,
+        batch_size=17,
+        support_search_method="ols",
+        ols_candidate_chunk=19,
+    )
+    err_ols = _mse(x, _reconstruct(x, dictionary, idx_ols, coef_ols))
+    if err_ols > err1 + 1e-5:
+        raise AssertionError(f"independent OLS support worsened MSE: top1={err1} ols={err_ols}")
+
 
 def _check_shared() -> None:
     gen = torch.Generator(device="cpu").manual_seed(1)
@@ -94,6 +106,21 @@ def _check_shared() -> None:
     )
     if idx_w.shape != idx1.shape or coef_w.shape != coef1.shape:
         raise AssertionError("weighted shared OMP returned unexpected shapes")
+
+    idx_ols, coef_ols = batched_shared_support_omp(
+        xs,
+        dictionaries,
+        num_sparse=4,
+        batch_size=13,
+        score_mode="l2",
+        support_search_method="summed_schur",
+        ols_candidate_chunk=17,
+    )
+    err_ols = 0.0
+    for layer_idx, (x, dictionary) in enumerate(zip(xs, dictionaries)):
+        err_ols += _mse(x, _reconstruct(x, dictionary, idx_ols, coef_ols[layer_idx]))
+    if err_ols > err1 + 1e-5:
+        raise AssertionError(f"shared OLS support worsened MSE: top1={err1} ols={err_ols}")
 
 
 def main() -> None:

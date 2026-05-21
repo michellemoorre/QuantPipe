@@ -60,7 +60,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     dct_lowband_r = int(config.get("dct_lowband_r", 0))
     shared_dictionary_over_support_block = bool(config.get("shared_dictionary_over_support_block", False))
     shared_support_score = str(config.get("shared_support_score", "abs"))
+    support_search_method = str(config.get("support_search_method", "omp"))
     support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
+    ols_candidate_chunk = int(config.get("ols_candidate_chunk", 1024))
     dictionary_refit_iters = int(config.get("dictionary_refit_iters", 0))
     dictionary_refit_batch = int(config.get("dictionary_refit_batch", omp_batch))
     dictionary_refit_refresh_support = bool(config.get("dictionary_refit_refresh_support", False))
@@ -96,7 +98,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"fixed_basis={fixed_basis} transform_domain={transform_domain} "
         f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
         f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
+        f"support_search={support_search_method} "
         f"support_top_m={support_candidate_top_m} "
+        f"ols_chunk={ols_candidate_chunk} "
         f"dict_refit_iters={dictionary_refit_iters} "
         f"dict_refit_refresh={dictionary_refit_refresh_support} "
         f"dict_refit_refresh_top_m={dictionary_refit_refresh_top_m} "
@@ -137,7 +141,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         index_storage_bits=index_storage_bits,
         shared_dictionary_over_support_block=shared_dictionary_over_support_block,
         shared_support_score=shared_support_score,
+        support_search_method=support_search_method,
         support_candidate_top_m=support_candidate_top_m,
+        ols_candidate_chunk=ols_candidate_chunk,
         dictionary_refit_iters=dictionary_refit_iters,
         dictionary_refit_batch=dictionary_refit_batch,
         dictionary_refit_refresh_support=dictionary_refit_refresh_support,
@@ -234,7 +240,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "dct_lowband_r": dct_lowband_r,
         "shared_dictionary_over_support_block": shared_dictionary_over_support_block,
         "shared_support_score": shared_support_score,
+        "support_search_method": support_search_method,
         "support_candidate_top_m": support_candidate_top_m,
+        "ols_candidate_chunk": ols_candidate_chunk,
         "dictionary_refit_iters": dictionary_refit_iters,
         "dictionary_refit_batch": dictionary_refit_batch,
         "dictionary_refit_refresh_support": dictionary_refit_refresh_support,
