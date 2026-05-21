@@ -26,6 +26,7 @@ def gpu_kmeans(
     chunk: int,
     seed: int,
     sample_weight: Optional[torch.Tensor] = None,
+    verbose: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Plain Lloyd k-means on rows of ``x``. Returns centers and final labels."""
     if x.ndim != 2:
@@ -70,7 +71,8 @@ def gpu_kmeans(
 
         changed = (labels != prev_labels).float().mean().item() if prev_labels is not None else 1.0
         shift = (new_centers - centers).pow(2).sum().sqrt().item()
-        print(f"  iter {iteration + 1:02d}/{int(n_iter)}: shift={shift:.4f} changed={changed:.4f}")
+        if verbose:
+            print(f"  iter {iteration + 1:02d}/{int(n_iter)}: shift={shift:.4f} changed={changed:.4f}")
         centers = new_centers
         prev_labels = labels
         if iteration > 0 and changed < 1.0e-4:

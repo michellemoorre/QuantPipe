@@ -236,6 +236,7 @@ def train_residual_codebooks(
     assign_chunk: int,
     seed: int,
     sample_weight: torch.Tensor | None = None,
+    verbose: bool = True,
 ) -> list[torch.Tensor]:
     residual = x
     codebooks: list[torch.Tensor] = []
@@ -247,6 +248,7 @@ def train_residual_codebooks(
             chunk=int(kmeans_chunk),
             seed=int(seed) + 1009 * stage_idx,
             sample_weight=sample_weight,
+            verbose=verbose,
         )
         codebooks.append(centers.contiguous())
         residual = residual - centers[labels]
@@ -566,6 +568,7 @@ def build_clean_aqlm_ple_from_weight(
                 assign_chunk=assign_chunk,
                 seed=seed + 100_003 * layer_idx + 7001 * group_idx,
                 sample_weight=train_sample_weight,
+                verbose=verbose,
             )
             if int(aqlm_refit_iters) > 0:
                 group_codebooks, _refit_stats = optimize_aqlm_codebooks(
