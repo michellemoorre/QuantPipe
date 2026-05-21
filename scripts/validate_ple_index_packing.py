@@ -109,6 +109,8 @@ def _check_payload_roundtrip() -> None:
 def _check_scheduled_quant_payload_roundtrip() -> None:
     gen = torch.Generator(device="cpu").manual_seed(3)
     indices = torch.randint(0, 16, (2, 1, 7, 4), generator=gen, dtype=torch.int64)
+    coef_fp = torch.randn(3, 1, 7, 4, generator=gen)
+    coef_fp[0:2, :, :, 1:] = 0.0
     module = SparseCodedPLEEmbedding(
         indices=indices,
         num_layers=3,
@@ -124,7 +126,7 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
         num_sparse_by_support_block=[1, 4],
         index_storage_bits=14,
         dict_fp=torch.randn(3, 1, 16, 8, generator=gen),
-        coef_fp=torch.randn(3, 1, 7, 4, generator=gen),
+        coef_fp=coef_fp,
     ).to_int4(
         dict_group_size=4,
         coef_group_size=2,
