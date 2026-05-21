@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+import sys
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiments.ple_sparse_coding.codec import (
     SparseCodedPLEEmbedding,
