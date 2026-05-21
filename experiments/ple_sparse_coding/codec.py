@@ -588,7 +588,7 @@ def _refresh_dictionary_from_residuals(
     if method in {"residual_kmeans", "kmeans_residual"} and pool_size > n_replace:
         centers, _ = gpu_kmeans(
             source_residual,
-            n_clusters=n_replace,
+            num_codes=n_replace,
             n_iter=kmeans_iters,
             chunk=kmeans_chunk,
             seed=seed,
