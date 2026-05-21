@@ -167,6 +167,7 @@ def build_trainable_sparse_module(
     compute_dtype: torch.dtype,
     device: torch.device,
     tune_lowband: bool,
+    tune_atom_gains: bool,
 ) -> SparseCodedPLEEmbedding:
     base = load_sparse_ple_payload(payload_path, compute_dtype=compute_dtype).to(device)
     base.eval()
@@ -246,6 +247,25 @@ def build_trainable_sparse_module(
             module.fixed_coef_fp.detach().float().contiguous(),
             requires_grad=True,
         )
+    if tune_atom_gains:
+        module.atom_gain = torch.nn.Parameter(
+            torch.ones(
+                module.num_layers,
+                module.num_groups,
+                module.num_atoms,
+                dtype=torch.float32,
+                device=device,
+            ),
+            requires_grad=True,
+        )
+        base_gather_atoms = module._gather_atoms
+
+        def gather_atoms_with_gain(layer_idx: int, group_idx: int, flat_atom_idx: torch.LongTensor) -> torch.Tensor:
+            atoms = base_gather_atoms(layer_idx, group_idx, flat_atom_idx)
+            gains = module.atom_gain[layer_idx, group_idx].index_select(0, flat_atom_idx)
+            return atoms * gains.to(dtype=atoms.dtype).unsqueeze(-1)
+
+        module._gather_atoms = gather_atoms_with_gain  # type: ignore[method-assign]
     return module
 
 
@@ -277,12 +297,15 @@ def freeze_except_sparse(
     sparse_module: SparseCodedPLEEmbedding,
     *,
     tune_lowband: bool,
+    tune_atom_gains: bool,
 ) -> None:
     for param in candidate.parameters():
         param.requires_grad_(False)
     sparse_module.coef_fp.requires_grad_(True)
     if tune_lowband and sparse_module.fixed_width and sparse_module.fixed_coef_fp is not None:
         sparse_module.fixed_coef_fp.requires_grad_(True)
+    if tune_atom_gains and hasattr(sparse_module, "atom_gain"):
+        sparse_module.atom_gain.requires_grad_(True)
 
 
 def tail_position_mask(attention_mask: torch.Tensor, *, loss_positions: int) -> torch.Tensor:
@@ -372,6 +395,8 @@ def train(
     params = [sparse_module.coef_fp]
     if sparse_module.fixed_width and sparse_module.fixed_coef_fp is not None and sparse_module.fixed_coef_fp.requires_grad:
         params.append(sparse_module.fixed_coef_fp)
+    if hasattr(sparse_module, "atom_gain") and sparse_module.atom_gain.requires_grad:
+        params.append(sparse_module.atom_gain)
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
     train_batches = iter_batches(train_records, batch_size=batch_size)
     history: list[dict[str, float]] = []
@@ -388,6 +413,8 @@ def train(
         loss.backward()
         optimizer.step()
         zero_inactive_scheduled_slots(sparse_module)
+        if hasattr(sparse_module, "atom_gain"):
+            sparse_module.atom_gain.data.clamp_(0.5, 2.0)
         row = {"step": float(step), "train_batch_kl": float(loss.detach().item())}
         if eval_every > 0 and (step == 1 or step % eval_every == 0 or step == steps):
             val = evaluate_kl(
@@ -513,7 +540,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--eval-every", type=int, default=20)
-    parser.add_argument("--mode", choices=["coefs", "coefs_lowband"], default="coefs")
+    parser.add_argument(
+        "--mode",
+        choices=["coefs", "coefs_lowband", "coefs_atom_gain", "coefs_lowband_atom_gain"],
+        default="coefs",
+    )
     parser.add_argument("--dtype", default="bfloat16")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--out-dir", default="/workspace/logs/ple_sparse_pv_tune_smoke")
@@ -583,11 +614,17 @@ def main() -> int:
         Path(args.payload),
         compute_dtype=dtype,
         device=device,
-        tune_lowband=args.mode == "coefs_lowband",
+        tune_lowband=args.mode in {"coefs_lowband", "coefs_lowband_atom_gain"},
+        tune_atom_gains=args.mode in {"coefs_atom_gain", "coefs_lowband_atom_gain"},
     )
     owner_name, owner = find_module_with_attr(student, "embed_tokens_per_layer")
     owner.embed_tokens_per_layer = sparse_module
-    freeze_except_sparse(student, sparse_module, tune_lowband=args.mode == "coefs_lowband")
+    freeze_except_sparse(
+        student,
+        sparse_module,
+        tune_lowband=args.mode in {"coefs_lowband", "coefs_lowband_atom_gain"},
+        tune_atom_gains=args.mode in {"coefs_atom_gain", "coefs_lowband_atom_gain"},
+    )
     trainable = sum(param.numel() for param in student.parameters() if param.requires_grad)
     print(
         f"Patched {owner_name}.embed_tokens_per_layer with trainable sparse module; "
