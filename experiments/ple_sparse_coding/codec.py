@@ -251,10 +251,14 @@ def batched_shared_support_omp(
     dictionaries: list[torch.Tensor],
     num_sparse: int,
     batch_size: int,
+    score_mode: str = "abs",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """OMP with one shared support and per-layer coefficients."""
     if not xs or len(xs) != len(dictionaries):
         raise ValueError("xs and dictionaries must be non-empty lists of the same length")
+    score_mode = (score_mode or "abs").strip().lower()
+    if score_mode not in {"abs", "l2", "square", "squared"}:
+        raise ValueError(f"Unknown shared support score_mode={score_mode!r}")
     num_layers = len(xs)
     num_rows = xs[0].shape[0]
     for x, dictionary in zip(xs, dictionaries):
@@ -278,7 +282,8 @@ def batched_shared_support_omp(
             score = None
             for residual, dictionary in zip(residuals, dictionaries):
                 corr_abs = (residual @ dictionary.T).abs()
-                score = corr_abs if score is None else score + corr_abs
+                layer_score = corr_abs.square() if score_mode in {"l2", "square", "squared"} else corr_abs
+                score = layer_score if score is None else score + layer_score
             if step:
                 score.scatter_(1, supports[:, :step], 0.0)
             best = score.argmax(dim=1)
@@ -766,6 +771,8 @@ def build_sparse_coded_ple_from_weight(
     transform_domain: str = "none",
     dct_lowband_r: int = 0,
     support_block_layers: int = 1,
+    shared_dictionary_over_support_block: bool = False,
+    shared_support_score: str = "abs",
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -803,6 +810,10 @@ def build_sparse_coded_ple_from_weight(
     if support_block_layers <= 0:
         raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
     num_support_blocks = math.ceil(num_layers / support_block_layers)
+    shared_dictionary_over_support_block = bool(shared_dictionary_over_support_block)
+    shared_support_score = (shared_support_score or "abs").strip().lower()
+    if shared_support_score not in {"abs", "l2", "square", "squared"}:
+        raise ValueError(f"Unknown shared_support_score={shared_support_score!r}")
 
     fixed_basis_tensor = (
         make_dct_basis(subdim, start=0, stop=dct_lowband_r, device=device, dtype=torch.float32)
@@ -971,23 +982,8 @@ def build_sparse_coded_ple_from_weight(
                             x_fit = x
                         fold_sigmas.append(None)
 
-                    if verbose:
-                        print(
-                            f"    layer {layer_idx + 1}/{num_layers}: "
-                            f"kmeans K={num_atoms} atom_dim={atom_dim}"
-                        )
-                    centers, _ = gpu_kmeans(
-                        x_fit,
-                        num_codes=num_atoms,
-                        n_iter=kmeans_iters,
-                        chunk=kmeans_chunk,
-                        seed=seed + 1000 * layer_idx + group_idx,
-                    )
-                    dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
-                    dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
                     x_fits.append(x_fit)
-                    dictionaries.append(dictionary)
-                    del x, centers
+                    del x
                     if use_dct_tail:
                         del tail
                         if fixed_basis_tensor is not None:
@@ -1002,13 +998,55 @@ def build_sparse_coded_ple_from_weight(
                     elif fixed_basis_tensor is not None:
                         del fixed_coef
 
+                    if not shared_dictionary_over_support_block:
+                        if verbose:
+                            print(
+                                f"    layer {layer_idx + 1}/{num_layers}: "
+                                f"kmeans K={num_atoms} atom_dim={atom_dim}"
+                            )
+                        centers, _ = gpu_kmeans(
+                            x_fit,
+                            num_codes=num_atoms,
+                            n_iter=kmeans_iters,
+                            chunk=kmeans_chunk,
+                            seed=seed + 1000 * layer_idx + group_idx,
+                        )
+                        dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
+                        dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
+                        dictionaries.append(dictionary)
+                        del centers
+
+                if shared_dictionary_over_support_block:
+                    if verbose:
+                        print(
+                            f"    block dictionary: pooled_layers={len(block_layers)} "
+                            f"kmeans K={num_atoms} atom_dim={atom_dim}"
+                        )
+                    pooled_fit = torch.cat(x_fits, dim=0)
+                    centers, _ = gpu_kmeans(
+                        pooled_fit,
+                        num_codes=num_atoms,
+                        n_iter=kmeans_iters,
+                        chunk=kmeans_chunk,
+                        seed=seed + 100000 + 1000 * block_idx + group_idx,
+                    )
+                    shared_dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
+                    dictionaries = [shared_dictionary for _ in block_layers]
+                    for layer_idx in block_layers:
+                        dict_full[layer_idx, group_idx] = shared_dictionary.to(output_dtype).cpu()
+                    del pooled_fit, centers
+
                 if verbose:
-                    print(f"    shared-support omp L={len(block_layers)} s={num_sparse}")
+                    print(
+                        f"    shared-support omp L={len(block_layers)} s={num_sparse} "
+                        f"score={shared_support_score}"
+                    )
                 idx, coefs_by_layer = batched_shared_support_omp(
                     x_fits,
                     dictionaries,
                     num_sparse=num_sparse,
                     batch_size=omp_batch,
+                    score_mode=shared_support_score,
                 )
                 idx_full[block_idx, group_idx] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):

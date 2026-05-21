@@ -54,6 +54,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     fixed_basis = str(config.get("fixed_basis", "none"))
     transform_domain = str(config.get("transform_domain", "none"))
     dct_lowband_r = int(config.get("dct_lowband_r", 0))
+    shared_dictionary_over_support_block = bool(config.get("shared_dictionary_over_support_block", False))
+    shared_support_score = str(config.get("shared_support_score", "abs"))
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -78,7 +80,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"G={num_groups} K={num_atoms} s={num_sparse} prenorm={prenorm} "
         f"support_L={support_block_layers} fold_prenorm={fold_prenorm} "
         f"fixed_basis={fixed_basis} transform_domain={transform_domain} "
-        f"dct_lowband_r={dct_lowband_r} qmode={quantization_mode}"
+        f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
+        f"shared_score={shared_support_score} qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -99,6 +102,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         transform_domain=transform_domain,
         dct_lowband_r=dct_lowband_r,
         support_block_layers=support_block_layers,
+        shared_dictionary_over_support_block=shared_dictionary_over_support_block,
+        shared_support_score=shared_support_score,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -169,6 +174,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "fixed_basis": fixed_basis,
         "transform_domain": transform_domain,
         "dct_lowband_r": dct_lowband_r,
+        "shared_dictionary_over_support_block": shared_dictionary_over_support_block,
+        "shared_support_score": shared_support_score,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,
