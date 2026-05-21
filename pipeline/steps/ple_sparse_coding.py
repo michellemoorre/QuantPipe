@@ -77,6 +77,12 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     )
     dictionary_refit_refresh_support = bool(config.get("dictionary_refit_refresh_support", False))
     dictionary_refit_refresh_top_m = int(config.get("dictionary_refit_refresh_top_m", support_candidate_top_m))
+    adaptive_sparse_budgeting = str(config.get("adaptive_sparse_budgeting", "none"))
+    adaptive_sparse_min = int(config.get("adaptive_sparse_min", 0))
+    adaptive_sparse_target_average_raw = config.get("adaptive_sparse_target_average")
+    adaptive_sparse_target_average = (
+        float(adaptive_sparse_target_average_raw) if adaptive_sparse_target_average_raw is not None else None
+    )
     objective_weighting = str(config.get("objective_weighting", "none"))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
@@ -128,6 +134,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"dict_refit_iters={dictionary_refit_iters} "
         f"dict_refit_refresh={dictionary_refit_refresh_support} "
         f"dict_refit_refresh_top_m={dictionary_refit_refresh_top_m} "
+        f"adaptive_sparse={adaptive_sparse_budgeting} "
+        f"adaptive_sparse_min={adaptive_sparse_min} "
+        f"adaptive_sparse_target_average={adaptive_sparse_target_average} "
         f"objective_weighting={objective_weighting} "
         f"row_weighting={row_weighting} "
         f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
@@ -196,6 +205,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         dictionary_refit_batch=dictionary_refit_batch,
         dictionary_refit_refresh_support=dictionary_refit_refresh_support,
         dictionary_refit_refresh_top_m=dictionary_refit_refresh_top_m,
+        adaptive_sparse_budgeting=adaptive_sparse_budgeting,
+        adaptive_sparse_min=adaptive_sparse_min,
+        adaptive_sparse_target_average=adaptive_sparse_target_average,
         objective_weights=objective_weights,
         row_weights=row_weights,
         verbose=verbose,
@@ -303,6 +315,10 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "dictionary_refit_batch": dictionary_refit_batch,
         "dictionary_refit_refresh_support": dictionary_refit_refresh_support,
         "dictionary_refit_refresh_top_m": dictionary_refit_refresh_top_m,
+        "adaptive_sparse_budgeting": adaptive_sparse_budgeting,
+        "adaptive_sparse_min": adaptive_sparse_min,
+        "adaptive_sparse_target_average": adaptive_sparse_target_average,
+        "adaptive_sparse_stats": getattr(compressed, "adaptive_sparse_stats", None),
         "objective_weighting": objective_weighting,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,

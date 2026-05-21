@@ -1225,6 +1225,116 @@ def _fit_space_objective_weight(
     return (weight / weight.mean().clamp_min(1e-8)).clamp_min(1e-8)
 
 
+@torch.no_grad()
+def _adaptive_sparse_counts_from_coefs(
+    coefs_by_layer: torch.Tensor,
+    *,
+    sample_weight: Optional[torch.Tensor],
+    min_sparse: int,
+    target_average: float,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Allocate per-row prefix lengths from weighted coefficient marginals.
+
+    OMP support order is already a greedy ranking. This helper keeps a prefix
+    per row, but lets important rows keep more prefix entries than unimportant
+    rows under a target average support budget.
+    """
+    if coefs_by_layer.ndim != 3:
+        raise ValueError(f"coefs_by_layer must be [layers, rows, sparse], got {tuple(coefs_by_layer.shape)}")
+    _, num_rows, max_sparse = coefs_by_layer.shape
+    min_sparse = max(1, min(int(min_sparse), int(max_sparse)))
+    target_average = max(float(min_sparse), min(float(target_average), float(max_sparse)))
+    if target_average >= float(max_sparse) - 1.0e-6:
+        counts = torch.full((num_rows,), max_sparse, dtype=torch.int16, device=coefs_by_layer.device)
+        return counts, {
+            "enabled": True,
+            "mode": "all_active",
+            "min_sparse": int(min_sparse),
+            "target_average": float(target_average),
+            "mean_sparse": float(max_sparse),
+            "max_sparse": int(max_sparse),
+        }
+
+    base_total = min_sparse * num_rows
+    target_total = int(round(target_average * num_rows))
+    extra_budget = max(0, min((max_sparse - min_sparse) * num_rows, target_total - base_total))
+    counts = torch.full((num_rows,), min_sparse, dtype=torch.int16, device=coefs_by_layer.device)
+    if extra_budget:
+        extra_scores = coefs_by_layer.float().square().sum(dim=0)[:, min_sparse:max_sparse]
+        if sample_weight is not None:
+            weights = sample_weight.to(device=extra_scores.device, dtype=torch.float32).flatten()
+            if weights.numel() != num_rows:
+                raise ValueError(f"sample_weight has {weights.numel()} rows, expected {num_rows}")
+            extra_scores = extra_scores * weights.clamp_min(1.0e-8).unsqueeze(1)
+        # Enforce a prefix-compatible ordering before the global top-k.
+        extra_scores = torch.cummax(extra_scores.flip(-1), dim=-1).values.flip(-1)
+        selected = torch.zeros_like(extra_scores, dtype=torch.bool)
+        flat_idx = torch.topk(extra_scores.reshape(-1), k=extra_budget, largest=True).indices
+        selected_flat = selected.reshape(-1)
+        selected_flat[flat_idx] = True
+        counts = counts + selected.sum(dim=1).to(torch.int16)
+
+    counts_float = counts.float()
+    hist = torch.bincount(counts.to(torch.long).cpu(), minlength=max_sparse + 1)
+    return counts, {
+        "enabled": True,
+        "mode": "weighted_coef_marginal_prefix",
+        "min_sparse": int(min_sparse),
+        "target_average": float(target_average),
+        "mean_sparse": float(counts_float.mean().item()),
+        "p50_sparse": float(counts_float.quantile(0.50).item()),
+        "p90_sparse": float(counts_float.quantile(0.90).item()),
+        "p99_sparse": float(counts_float.quantile(0.99).item()),
+        "max_sparse": int(counts.max().item()),
+        "histogram": {str(idx): int(value) for idx, value in enumerate(hist.tolist()) if value},
+    }
+
+
+@torch.no_grad()
+def _refit_adaptive_sparse_prefixes(
+    x_fits: Sequence[torch.Tensor],
+    dictionaries: Sequence[torch.Tensor],
+    supports: torch.Tensor,
+    coefs_by_layer: torch.Tensor,
+    row_counts: torch.Tensor,
+    *,
+    batch_size: int,
+) -> torch.Tensor:
+    """Resolve LS coefficients for each row's retained support prefix."""
+    if coefs_by_layer.ndim != 3:
+        raise ValueError(f"coefs_by_layer must be [layers, rows, sparse], got {tuple(coefs_by_layer.shape)}")
+    num_layers, num_rows, max_sparse = coefs_by_layer.shape
+    if len(x_fits) != num_layers or len(dictionaries) != num_layers:
+        raise ValueError("x_fits/dictionaries length must match coefs_by_layer layer axis")
+    row_counts = row_counts.to(device=supports.device, dtype=torch.long).flatten()
+    if row_counts.numel() != num_rows:
+        raise ValueError(f"row_counts has {row_counts.numel()} rows, expected {num_rows}")
+    out = torch.zeros_like(coefs_by_layer)
+    batch_size = max(1, int(batch_size))
+    for sparse_count in row_counts.unique(sorted=True).tolist():
+        sparse_count = int(sparse_count)
+        if sparse_count <= 0:
+            continue
+        if sparse_count > max_sparse:
+            raise ValueError(f"row sparse count {sparse_count} exceeds max_sparse={max_sparse}")
+        rows = torch.nonzero(row_counts == sparse_count, as_tuple=False).flatten()
+        if rows.numel() == 0:
+            continue
+        support_rows = supports.index_select(0, rows)[:, :sparse_count]
+        for layer_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
+            layer_out = out[layer_idx]
+            for start in range(0, int(rows.numel()), batch_size):
+                stop = min(start + batch_size, int(rows.numel()))
+                local_rows = rows[start:stop]
+                solved, _ = _solve_support_coefficients(
+                    x_fit.index_select(0, local_rows),
+                    dictionary,
+                    support_rows[start:stop],
+                )
+                layer_out[local_rows, :sparse_count] = solved.to(layer_out.dtype)
+    return out
+
+
 class SparseCodedPLEEmbedding(nn.Module):
     """Drop-in replacement for Gemma4 embed_tokens_per_layer."""
 
@@ -1265,6 +1375,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         quantization_mode: str = "affine",
         row_mu: Optional[torch.Tensor] = None,
         row_sigma: Optional[torch.Tensor] = None,
+        row_sparse_counts: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         if ple_dim != subdim * num_groups:
@@ -1307,6 +1418,24 @@ class SparseCodedPLEEmbedding(nn.Module):
                 torch.tensor(sparse_schedule, dtype=torch.int16),
                 persistent=True,
             )
+        if row_sparse_counts is not None:
+            expected_counts_shape = (num_support_blocks, num_groups, vocab_size)
+            if tuple(row_sparse_counts.shape) != expected_counts_shape:
+                raise ValueError(
+                    f"bad row_sparse_counts shape: {tuple(row_sparse_counts.shape)}, "
+                    f"expected {expected_counts_shape}"
+                )
+            row_sparse_counts = row_sparse_counts.to(torch.int16).contiguous()
+            min_count = int(row_sparse_counts.min().item())
+            max_count = int(row_sparse_counts.max().item())
+            if min_count <= 0 or max_count > num_sparse:
+                raise ValueError(
+                    f"row_sparse_counts values must be in [1, {num_sparse}], "
+                    f"got min={min_count} max={max_count}"
+                )
+            self.register_buffer("row_sparse_counts", row_sparse_counts, persistent=True)
+        else:
+            self.row_sparse_counts = None
         self.atom_dim = int(atom_dim or subdim)
         if self.atom_dim <= 0:
             raise ValueError(f"atom_dim must be positive, got {self.atom_dim}")
@@ -1453,6 +1582,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         support_block_layers: int = 1,
         num_sparse_by_support_block: Optional[Sequence[int]] = None,
         index_storage_bits: Optional[int] = None,
+        row_sparse_counts: Optional[torch.Tensor] = None,
     ) -> "SparseCodedPLEEmbedding":
         num_layers, num_groups, num_atoms, subdim = dict_fp.shape
         vocab_size = coef_fp.shape[2]
@@ -1480,6 +1610,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             fixed_basis=fixed_basis,
             fixed_coef_fp=fixed_coef_fp,
             tail_basis=tail_basis,
+            row_sparse_counts=row_sparse_counts,
         )
 
     def to_int4(
@@ -1572,7 +1703,11 @@ class SparseCodedPLEEmbedding(nn.Module):
             quantization_mode=mode,
             row_mu=self.row_mu.detach().clone() if self.use_prenorm else None,
             row_sigma=self.row_sigma.detach().clone() if self.use_prenorm else None,
+            row_sparse_counts=(
+                self.row_sparse_counts.detach().clone() if self.row_sparse_counts is not None else None
+            ),
         )
+        converted.adaptive_sparse_stats = getattr(self, "adaptive_sparse_stats", None)
         return converted.to(device)
 
     def _gather_atoms(self, layer_idx: int, group_idx: int, flat_atom_idx: torch.LongTensor) -> torch.Tensor:
@@ -1675,7 +1810,14 @@ class SparseCodedPLEEmbedding(nn.Module):
             if self.num_sparse_by_support_block is not None
             else None
         )
-        if sparse_schedule is None:
+        row_sparse_counts = (
+            self.row_sparse_counts.detach().cpu().to(torch.int64)
+            if self.row_sparse_counts is not None
+            else None
+        )
+        if row_sparse_counts is not None:
+            index_count = int(row_sparse_counts.sum().item())
+        elif sparse_schedule is None:
             index_count = int(self.indices.numel())
         else:
             index_count = int(sum(sparse_schedule)) * self.num_groups * self.vocab_size
@@ -1691,7 +1833,33 @@ class SparseCodedPLEEmbedding(nn.Module):
         else:
             out["dict_fp"] = self.dict_fp.numel() * self.dict_fp.element_size()
         if self.coef_quantized:
-            if sparse_schedule is None:
+            if row_sparse_counts is not None:
+                packed_coef_rows = 0
+                coef_scale_rows = 0
+                for block_idx in range(self.num_support_blocks):
+                    block_start = block_idx * self.support_block_layers
+                    block_stop = min(block_start + self.support_block_layers, self.num_layers)
+                    block_layers = max(block_stop - block_start, 0)
+                    counts = row_sparse_counts[block_idx].clamp_min(0)
+                    packed_coef_rows += block_layers * int(torch.div(counts + 1, 2, rounding_mode="floor").sum().item())
+                    coef_scale_rows += block_layers * int(
+                        torch.div(
+                            counts + int(self.coef_group_size) - 1,
+                            int(self.coef_group_size),
+                            rounding_mode="floor",
+                        )
+                        .sum()
+                        .item()
+                    )
+                out["coef_q4"] = (
+                    packed_coef_rows * self.coef_q4.element_size()
+                )
+                out["coef_scales"] = (
+                    coef_scale_rows * self.coef_scales.element_size()
+                )
+                if self.coef_offsets is not None:
+                    out["coef_offsets"] = coef_scale_rows * self.coef_offsets.element_size()
+            elif sparse_schedule is None:
                 out["coef_q4"] = self.coef_q4.numel() * self.coef_q4.element_size()
                 out["coef_scales"] = self.coef_scales.numel() * self.coef_scales.element_size()
                 if self.coef_offsets is not None:
@@ -1716,7 +1884,15 @@ class SparseCodedPLEEmbedding(nn.Module):
                         coef_scale_rows * self.num_groups * self.vocab_size * self.coef_offsets.element_size()
                     )
         else:
-            if sparse_schedule is None:
+            if row_sparse_counts is not None:
+                coef_values = 0
+                for block_idx in range(self.num_support_blocks):
+                    block_start = block_idx * self.support_block_layers
+                    block_stop = min(block_start + self.support_block_layers, self.num_layers)
+                    block_layers = max(block_stop - block_start, 0)
+                    coef_values += block_layers * int(row_sparse_counts[block_idx].sum().item())
+                out["coef_fp"] = coef_values * self.coef_fp.element_size()
+            elif sparse_schedule is None:
                 out["coef_fp"] = self.coef_fp.numel() * self.coef_fp.element_size()
             else:
                 coef_values = 0
@@ -1784,6 +1960,9 @@ def build_sparse_coded_ple_from_weight(
     dictionary_refit_batch: Optional[int] = None,
     dictionary_refit_refresh_support: bool = False,
     dictionary_refit_refresh_top_m: Optional[int] = None,
+    adaptive_sparse_budgeting: str = "none",
+    adaptive_sparse_min: int = 0,
+    adaptive_sparse_target_average: Optional[float] = None,
     objective_weights: Optional[torch.Tensor] = None,
     row_weights: Optional[torch.Tensor] = None,
     verbose: bool = True,
@@ -1884,6 +2063,21 @@ def build_sparse_coded_ple_from_weight(
         raise ValueError("dictionary_refit_iters is not supported with shared_dictionary_over_support_block=true")
     if dictionary_refit_iters and objective_weights is not None:
         raise ValueError("dictionary_refit_iters is not supported with objective_weights yet")
+    adaptive_sparse_budgeting = (adaptive_sparse_budgeting or "none").strip().lower()
+    adaptive_sparse_enabled = adaptive_sparse_budgeting not in {"", "none", "off", "false"}
+    if adaptive_sparse_enabled and adaptive_sparse_budgeting not in {
+        "coef_marginal",
+        "marginal_coef",
+        "weighted_coef_marginal",
+        "weighted_marginal",
+    }:
+        raise ValueError(
+            f"Unknown adaptive_sparse_budgeting={adaptive_sparse_budgeting!r}; "
+            "expected none or weighted_coef_marginal"
+        )
+    if adaptive_sparse_enabled and adaptive_sparse_target_average is None:
+        raise ValueError("adaptive_sparse_target_average is required when adaptive sparse budgeting is enabled")
+    adaptive_sparse_min = int(adaptive_sparse_min)
 
     fixed_basis_tensor = (
         make_dct_basis(subdim, start=0, stop=dct_lowband_r, device=device, dtype=torch.float32)
@@ -1900,6 +2094,12 @@ def build_sparse_coded_ple_from_weight(
     dict_full = torch.empty(num_layers, num_groups, num_atoms, atom_dim, dtype=output_dtype)
     coef_full = torch.zeros(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
     idx_full = torch.zeros(num_support_blocks, num_groups, vocab_size, num_sparse, dtype=torch.int64)
+    row_sparse_counts_full = (
+        torch.zeros(num_support_blocks, num_groups, vocab_size, dtype=torch.int16)
+        if adaptive_sparse_enabled
+        else None
+    )
+    adaptive_sparse_stats: list[dict[str, Any]] = []
     fixed_width = 0 if fixed_basis_tensor is None else int(fixed_basis_tensor.shape[0])
     fixed_coef_full = (
         torch.empty(num_layers, num_groups, vocab_size, fixed_width, dtype=output_dtype)
@@ -2060,6 +2260,39 @@ def build_sparse_coded_ple_from_weight(
                             num_iters=dictionary_refit_iters,
                             batch_size=dictionary_refit_batch,
                             sample_weight=row_weights_device,
+                        )
+                if adaptive_sparse_enabled:
+                    row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
+                        coefs.unsqueeze(0),
+                        sample_weight=row_weights_device,
+                        min_sparse=adaptive_sparse_min,
+                        target_average=min(float(adaptive_sparse_target_average), float(active_num_sparse)),
+                    )
+                    coefs = _refit_adaptive_sparse_prefixes(
+                        [x_fit],
+                        [dictionary],
+                        idx,
+                        coefs.unsqueeze(0),
+                        row_counts,
+                        batch_size=dictionary_refit_batch,
+                    )[0]
+                    if row_sparse_counts_full is None:
+                        raise AssertionError("missing adaptive row sparse count buffer")
+                    row_sparse_counts_full[layer_idx, group_idx] = row_counts.cpu()
+                    adaptive_stats.update(
+                        {
+                            "layer": int(layer_idx),
+                            "group": int(group_idx),
+                            "support_block": int(layer_idx),
+                            "active_sparse": int(active_num_sparse),
+                        }
+                    )
+                    adaptive_sparse_stats.append(adaptive_stats)
+                    if verbose:
+                        print(
+                            f"  group {group_idx + 1}/{num_groups}: adaptive sparse "
+                            f"avg={adaptive_stats['mean_sparse']:.2f} "
+                            f"min={adaptive_stats['min_sparse']} max={adaptive_stats['max_sparse']}"
                         )
                 if fold_prenorm:
                     coefs = coefs * sigma
@@ -2333,6 +2566,38 @@ def build_sparse_coded_ple_from_weight(
                                     for layer_idx in block_layers
                                 ],
                             )
+                if adaptive_sparse_enabled:
+                    row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
+                        coefs_by_layer,
+                        sample_weight=row_weights_device,
+                        min_sparse=adaptive_sparse_min,
+                        target_average=min(float(adaptive_sparse_target_average), float(active_num_sparse)),
+                    )
+                    coefs_by_layer = _refit_adaptive_sparse_prefixes(
+                        x_fits,
+                        dictionaries,
+                        idx,
+                        coefs_by_layer,
+                        row_counts,
+                        batch_size=dictionary_refit_batch,
+                    )
+                    if row_sparse_counts_full is None:
+                        raise AssertionError("missing adaptive row sparse count buffer")
+                    row_sparse_counts_full[block_idx, group_idx] = row_counts.cpu()
+                    adaptive_stats.update(
+                        {
+                            "support_block": int(block_idx),
+                            "group": int(group_idx),
+                            "layers": [int(layer_idx) for layer_idx in block_layers],
+                            "active_sparse": int(active_num_sparse),
+                        }
+                    )
+                    adaptive_sparse_stats.append(adaptive_stats)
+                    if verbose:
+                        print(
+                            f"    adaptive sparse avg={adaptive_stats['mean_sparse']:.2f} "
+                            f"min={adaptive_stats['min_sparse']} max={adaptive_stats['max_sparse']}"
+                        )
                 idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):
                     coefs = coefs_by_layer[local_idx]
@@ -2349,7 +2614,7 @@ def build_sparse_coded_ple_from_weight(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    return SparseCodedPLEEmbedding.from_fp(
+    result = SparseCodedPLEEmbedding.from_fp(
         indices=idx_full,
         dict_fp=dict_full,
         coef_fp=coef_full,
@@ -2364,7 +2629,10 @@ def build_sparse_coded_ple_from_weight(
         support_block_layers=support_block_layers,
         num_sparse_by_support_block=sparse_schedule,
         index_storage_bits=index_storage_bits,
+        row_sparse_counts=row_sparse_counts_full,
     )
+    result.adaptive_sparse_stats = adaptive_sparse_stats if adaptive_sparse_enabled else None
+    return result
 
 
 @torch.no_grad()
@@ -2421,6 +2689,11 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "num_support_blocks": compressed.num_support_blocks,
         "index_storage_bits": compressed.index_storage_bits,
         "num_sparse_by_support_block": sparse_schedule,
+        "row_sparse_counts": (
+            compressed.row_sparse_counts.detach().cpu()
+            if compressed.row_sparse_counts is not None
+            else None
+        ),
         "dict_quantized": compressed.dict_quantized,
         "coef_quantized": compressed.coef_quantized,
         "use_prenorm": compressed.use_prenorm,
@@ -2547,6 +2820,7 @@ def sparse_ple_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dty
         compute_dtype=compute_dtype,
         support_block_layers=int(payload.get("support_block_layers", 1)),
         num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+        row_sparse_counts=payload.get("row_sparse_counts"),
         index_storage_bits=payload.get("index_storage_bits"),
         fixed_basis=payload.get("fixed_basis"),
         tail_basis=payload.get("tail_basis"),
