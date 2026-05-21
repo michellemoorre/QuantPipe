@@ -27,11 +27,11 @@ def main() -> None:
     parser.add_argument("--add-special-tokens", action="store_true")
     args = parser.parse_args()
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM
 
     token = _resolve_hf_token()
     dtype = getattr(torch, args.dtype)
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id, token=token)
+    tokenizer = _load_tokenizer(args.model_id, token=token)
     model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype, token=token)
     model.eval().to(args.device)
     model.config.use_cache = False
@@ -39,8 +39,9 @@ def main() -> None:
         param.requires_grad_(False)
 
     ple_module = _find_ple_module(model)
-    ple_dim = int(getattr(model.config, "per_layer_input_size", 256))
-    num_layers = int(getattr(model.config, "num_hidden_layers", 35))
+    text_config = getattr(model.config, "text_config", model.config)
+    ple_dim = int(getattr(text_config, "per_layer_input_size", getattr(text_config, "hidden_size", 256)))
+    num_layers = int(getattr(text_config, "num_hidden_layers", 35))
     packed_dim = num_layers * ple_dim
 
     captured: list[torch.Tensor] = []
@@ -148,6 +149,43 @@ def _resolve_hf_token() -> str | None:
         if value:
             return value
     return None
+
+
+def _load_tokenizer(model_id: str, *, token: str | None) -> Any:
+    from transformers import AutoProcessor, AutoTokenizer
+
+    try:
+        processor = AutoProcessor.from_pretrained(model_id, token=token)
+        tokenizer = getattr(processor, "tokenizer", None)
+        if tokenizer is not None:
+            return tokenizer
+    except Exception:
+        pass
+
+    try:
+        return AutoTokenizer.from_pretrained(model_id, token=token)
+    except Exception as exc:
+        if "PyPreTokenizerTypeWrapper" in str(exc):
+            return AutoTokenizer.from_pretrained(model_id, token=token, use_fast=False)
+        return _load_tokenizer_json(model_id, token=token)
+
+
+def _load_tokenizer_json(model_id: str, *, token: str | None) -> Any:
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+
+    tokenizer_path = hf_hub_download(repo_id=model_id, filename="tokenizer.json", token=token)
+    tokenizer = Tokenizer.from_file(tokenizer_path)
+    return _TokenizerJsonAdapter(tokenizer)
+
+
+class _TokenizerJsonAdapter:
+    def __init__(self, tokenizer: Any) -> None:
+        self.tokenizer = tokenizer
+        self.eos_token_id = tokenizer.token_to_id("<eos>")
+
+    def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+        return {"input_ids": self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids}
 
 
 def _find_ple_module(model: Any) -> Any:
