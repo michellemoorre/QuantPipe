@@ -4,9 +4,14 @@ set -euo pipefail
 OUT_DIR="${1:-/tmp/ple_sparse_rowimportance_fisherdiag_calib_configs}"
 CALIB_TEXT_FILE="${CALIB_TEXT_FILE:-/workspace/logs/calibration-data/merged_dedup_atomic.jsonl}"
 FISHER_PROMPT_FILE="${FISHER_PROMPT_FILE:-/workspace/misc/gemma4_dist_proxy/standard.jsonl}"
+SUPPORT_SEARCH_METHOD="${SUPPORT_SEARCH_METHOD:-omp}"
+SUPPORT_TOP_M="${SUPPORT_TOP_M:-1}"
+DICT_REFIT_REFRESH_SUPPORT="${DICT_REFIT_REFRESH_SUPPORT:-false}"
+DICT_REFIT_REFRESH_TOP_M="${DICT_REFIT_REFRESH_TOP_M:-${SUPPORT_TOP_M}}"
+RUN_SUFFIX="${RUN_SUFFIX:-}"
 mkdir -p "$OUT_DIR"
 
-python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_PROMPT_FILE" <<'PY'
+python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_PROMPT_FILE" "$SUPPORT_SEARCH_METHOD" "$SUPPORT_TOP_M" "$DICT_REFIT_REFRESH_SUPPORT" "$DICT_REFIT_REFRESH_TOP_M" "$RUN_SUFFIX" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,6 +20,11 @@ import sys
 out_dir = Path(sys.argv[1])
 calib_text_file = sys.argv[2]
 fisher_prompt_file = sys.argv[3]
+support_search_method = sys.argv[4]
+support_top_m = int(sys.argv[5])
+dict_refit_refresh_support = sys.argv[6].strip().lower() in {"1", "true", "yes", "on"}
+dict_refit_refresh_top_m = int(sys.argv[7])
+run_suffix = sys.argv[8].strip()
 
 
 def schedule(base: int, values: dict[int, int]) -> list[int]:
@@ -33,6 +43,8 @@ values = {block: 16 for block in TOP4}
 values.update({block: 14 for block in NEXT2})
 
 name = "r2_rowimpavg10p75_min4_s16top4_s14top2_fisherdiag05_calibrowfreq05_km30_seed123"
+if run_suffix:
+    name = f"{name}_{run_suffix}"
 schedule_text = ", ".join(str(value) for value in schedule(12, values))
 run_name = (
     "gemma4_e2b_it_bf16_ple_sparse_v3_dcttail_"
@@ -79,8 +91,8 @@ ple_sparse_coding:
     num_groups: 1
     support_block_layers: 2
     shared_support_score: l2
-    support_search_method: omp
-    support_candidate_top_m: 1
+    support_search_method: {support_search_method}
+    support_candidate_top_m: {support_top_m}
     index_storage_bits: auto
     kmeans_iters: 30
     kmeans_chunk: 2048
@@ -91,6 +103,8 @@ ple_sparse_coding:
     dictionary_residual_refresh_batch: 512
     dictionary_refit_iters: 1
     dictionary_refit_batch: 512
+    dictionary_refit_refresh_support: {str(dict_refit_refresh_support).lower()}
+    dictionary_refit_refresh_top_m: {dict_refit_refresh_top_m}
     row_weighting: calibration_text
     row_weight_text_file: {calib_text_file}
     row_weight_text_key: text
