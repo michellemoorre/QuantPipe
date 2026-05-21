@@ -483,6 +483,7 @@ def _refit_dictionary_fixed_support(
     num_iters: int,
     batch_size: int,
     sample_weight: Optional[torch.Tensor] = None,
+    objective_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Atomwise fixed-support dictionary refit.
 
@@ -502,14 +503,20 @@ def _refit_dictionary_fixed_support(
     dictionary_fit = dictionary.float()
     coefs_fit = coefs.float()
     supports_fit = supports.to(torch.long)
+    num_rows = x_fit.shape[0]
+    num_atoms, atom_dim = dictionary_fit.shape
     weights_fit = None
     if sample_weight is not None:
         weights_fit = sample_weight.to(device=x_fit.device, dtype=torch.float32).flatten()
         if weights_fit.numel() != x_fit.shape[0]:
             raise ValueError(f"sample_weight has {weights_fit.numel()} rows, expected {x_fit.shape[0]}")
         weights_fit = weights_fit.clamp_min(1.0e-8)
-    num_rows = x_fit.shape[0]
-    num_atoms, atom_dim = dictionary_fit.shape
+    sqrt_objective_weight = None
+    if objective_weight is not None:
+        objective_weight = objective_weight.to(device=x_fit.device, dtype=torch.float32).flatten()
+        if objective_weight.numel() != atom_dim:
+            raise ValueError(f"objective_weight has {objective_weight.numel()} coords, expected {atom_dim}")
+        sqrt_objective_weight = objective_weight.clamp_min(1.0e-8).sqrt()
 
     for _ in range(num_iters):
         numerator = torch.zeros(num_atoms, atom_dim, dtype=torch.float32, device=x_fit.device)
@@ -545,9 +552,14 @@ def _refit_dictionary_fixed_support(
         next_coefs = torch.empty_like(coefs_fit)
         for start in range(0, num_rows, batch_size):
             stop = min(start + batch_size, num_rows)
+            solve_x = x_fit[start:stop]
+            solve_dictionary = dictionary_fit
+            if sqrt_objective_weight is not None:
+                solve_x = solve_x * sqrt_objective_weight
+                solve_dictionary = solve_dictionary * sqrt_objective_weight
             solved, _ = _solve_support_coefficients(
-                x_fit[start:stop],
-                dictionary_fit,
+                solve_x,
+                solve_dictionary,
                 supports_fit[start:stop],
             )
             next_coefs[start:stop] = solved
@@ -722,6 +734,7 @@ def _refit_dictionary_then_refresh_support(
             num_iters=1,
             batch_size=refit_batch_size,
             sample_weight=sample_weight,
+            objective_weight=objective_weight,
         )
         refreshed_supports, refreshed_coefs = batched_omp(
             x,
@@ -2152,8 +2165,6 @@ def build_sparse_coded_ple_from_weight(
     dictionary_refit_refresh_top_m = max(1, int(dictionary_refit_refresh_top_m or support_candidate_top_m))
     if dictionary_refit_iters and shared_dictionary_over_support_block:
         raise ValueError("dictionary_refit_iters is not supported with shared_dictionary_over_support_block=true")
-    if dictionary_refit_iters and objective_weights is not None:
-        raise ValueError("dictionary_refit_iters is not supported with objective_weights yet")
     adaptive_sparse_budgeting = (adaptive_sparse_budgeting or "none").strip().lower()
     adaptive_sparse_enabled = adaptive_sparse_budgeting not in {"", "none", "off", "false"}
     if adaptive_sparse_enabled and adaptive_sparse_budgeting not in {
@@ -2355,6 +2366,7 @@ def build_sparse_coded_ple_from_weight(
                             num_iters=dictionary_refit_iters,
                             batch_size=dictionary_refit_batch,
                             sample_weight=row_weights_device,
+                            objective_weight=fit_weight,
                         )
                 if adaptive_sparse_enabled:
                     target_average = min(float(adaptive_sparse_target_average), float(active_num_sparse))
@@ -2641,6 +2653,13 @@ def build_sparse_coded_ple_from_weight(
                                 num_iters=1,
                                 batch_size=dictionary_refit_batch,
                                 sample_weight=row_weights_device,
+                                objective_weight=_fit_space_objective_weight(
+                                    objective_weights[block_layers[local_idx], group_idx]
+                                    if objective_weights is not None
+                                    else None,
+                                    tail_basis=tail_basis_tensor,
+                                    device=device,
+                                ),
                             )
                             refit_dictionaries.append(refit_dictionary)
                             refit_coefs.append(refit_coef)
