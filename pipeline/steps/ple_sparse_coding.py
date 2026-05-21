@@ -84,6 +84,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         float(adaptive_sparse_target_average_raw) if adaptive_sparse_target_average_raw is not None else None
     )
     objective_weighting = str(config.get("objective_weighting", "none"))
+    objective_weight_file = config.get("objective_weight_file")
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
     row_weighting = str(config.get("row_weighting", "none"))
@@ -145,6 +146,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     objective_weights, objective_weight_stats = _build_objective_weights(
         model=model,
         mode=objective_weighting,
+        file_path=objective_weight_file,
         num_layers=num_layers,
         ple_dim=ple_dim,
         num_groups=num_groups,
@@ -320,6 +322,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "adaptive_sparse_target_average": adaptive_sparse_target_average,
         "adaptive_sparse_stats": getattr(compressed, "adaptive_sparse_stats", None),
         "objective_weighting": objective_weighting,
+        "objective_weight_file": str(objective_weight_file) if objective_weight_file is not None else None,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
         "objective_weight_stats": objective_weight_stats,
@@ -408,6 +411,7 @@ def _build_objective_weights(
     *,
     model: Any,
     mode: str,
+    file_path: Any,
     num_layers: int,
     ple_dim: int,
     num_groups: int,
@@ -421,9 +425,35 @@ def _build_objective_weights(
     if ple_dim % num_groups != 0:
         raise ValueError(f"ple_dim={ple_dim} must be divisible by num_groups={num_groups}")
     subdim = ple_dim // num_groups
+    file_modes = {"file", "diag_file", "fisher_diag", "grad_diag", "sensitivity_diag"}
+    if resolved in file_modes:
+        if file_path is None:
+            raise ValueError(f"objective_weighting={mode!r} requires objective_weight_file")
+        weights = _load_objective_weight_file(
+            file_path,
+            num_layers=num_layers,
+            ple_dim=ple_dim,
+            num_groups=num_groups,
+            subdim=subdim,
+            torch=torch,
+        )
+        weights = _normalize_objective_weights(weights, clip=clip, power=power)
+        flat = weights.reshape(-1)
+        stats = {
+            "mode": resolved,
+            "source": str(file_path),
+            "shape": [int(value) for value in weights.shape],
+            "min": float(flat.min().item()),
+            "max": float(flat.max().item()),
+            "mean": float(flat.mean().item()),
+            "std": float(flat.std(unbiased=False).item()),
+            "clip": float(clip),
+            "power": float(power),
+        }
+        return weights, stats
     if resolved not in {"consumer_diag", "per_layer_projection_colnorm", "projection_colnorm"}:
         raise ValueError(
-            f"Unknown objective_weighting={mode!r}; expected none or consumer_diag"
+            f"Unknown objective_weighting={mode!r}; expected none, consumer_diag, or file"
         )
 
     modules = dict(model.named_modules())
@@ -442,14 +472,11 @@ def _build_objective_weights(
             norm_weight = modules[norm_name].weight.detach().float().cpu()
             if int(norm_weight.numel()) == int(proj_weight.shape[0]):
                 proj_weight = proj_weight * norm_weight.view(-1, 1)
-        coord_weight = proj_weight.square().sum(dim=0).clamp_min(1e-8)
-        coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
-        if power != 1.0:
-            coord_weight = coord_weight.pow(float(power))
-            coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
-        if clip > 0:
-            coord_weight = coord_weight.clamp(min=1.0 / float(clip), max=float(clip))
-            coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
+        coord_weight = _normalize_objective_weights(
+            proj_weight.square().sum(dim=0).view(1, 1, ple_dim),
+            clip=clip,
+            power=power,
+        ).view(ple_dim)
         weights[layer_idx] = coord_weight.view(num_groups, subdim)
 
     flat = weights.reshape(-1)
@@ -464,6 +491,59 @@ def _build_objective_weights(
         "power": float(power),
     }
     return weights, stats
+
+
+def _load_objective_weight_file(
+    file_path: Any,
+    *,
+    num_layers: int,
+    ple_dim: int,
+    num_groups: int,
+    subdim: int,
+    torch: Any,
+) -> Any:
+    path = Path(str(file_path))
+    if not path.exists():
+        raise FileNotFoundError(f"objective_weight_file does not exist: {path}")
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict):
+        for key in (
+            "weights",
+            "objective_weights",
+            "ple_objective_weights",
+            "ple_fisher_diag",
+            "fisher_diag",
+            "grad_diag",
+            "diag",
+        ):
+            if key in payload:
+                payload = payload[key]
+                break
+        else:
+            raise ValueError(
+                f"objective_weight_file dict has no supported tensor key: {path}"
+            )
+    weights = torch.as_tensor(payload, dtype=torch.float32)
+    if tuple(weights.shape) == (num_layers, ple_dim):
+        return weights.view(num_layers, num_groups, subdim).contiguous()
+    if tuple(weights.shape) == (num_layers, num_groups, subdim):
+        return weights.contiguous()
+    raise ValueError(
+        f"objective_weight_file tensor shape {tuple(weights.shape)} is incompatible; "
+        f"expected {(num_layers, ple_dim)} or {(num_layers, num_groups, subdim)}"
+    )
+
+
+def _normalize_objective_weights(weights: Any, *, clip: float, power: float) -> Any:
+    weights = weights.float().clamp_min(1.0e-8)
+    weights = weights / weights.mean(dim=-1, keepdim=True).clamp_min(1.0e-8)
+    if power != 1.0:
+        weights = weights.pow(float(power))
+        weights = weights / weights.mean(dim=-1, keepdim=True).clamp_min(1.0e-8)
+    if clip > 0:
+        weights = weights.clamp(min=1.0 / float(clip), max=float(clip))
+        weights = weights / weights.mean(dim=-1, keepdim=True).clamp_min(1.0e-8)
+    return weights
 
 
 def _build_row_weights(
