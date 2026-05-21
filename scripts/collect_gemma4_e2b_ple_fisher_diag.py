@@ -16,6 +16,7 @@ def main() -> None:
     parser.add_argument("--model-id", default="google/gemma-4-E2B-it")
     parser.add_argument("--text-file", required=True)
     parser.add_argument("--text-key", default="text")
+    parser.add_argument("--input-ids-key", default="input_ids")
     parser.add_argument("--output", required=True)
     parser.add_argument("--json-summary", default=None)
     parser.add_argument("--max-records", type=int, default=512)
@@ -31,7 +32,6 @@ def main() -> None:
 
     token = _resolve_hf_token()
     dtype = getattr(torch, args.dtype)
-    tokenizer = _load_tokenizer(args.model_id, token=token)
     model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype, token=token)
     model.eval().to(args.device)
     model.config.use_cache = False
@@ -55,13 +55,22 @@ def main() -> None:
         return tracked
 
     handle = ple_module.register_forward_hook(hook)
-    token_ids = _load_token_ids(
-        path=Path(args.text_file),
-        text_key=args.text_key,
-        tokenizer=tokenizer,
+    text_path = Path(args.text_file)
+    token_ids = _load_existing_input_ids(
+        path=text_path,
+        input_ids_key=args.input_ids_key,
         max_records=args.max_records,
-        add_special_tokens=bool(args.add_special_tokens),
     )
+    if not token_ids:
+        tokenizer = _load_tokenizer(args.model_id, token=token)
+        token_ids = _load_token_ids(
+            path=text_path,
+            text_key=args.text_key,
+            input_ids_key=args.input_ids_key,
+            tokenizer=tokenizer,
+            max_records=args.max_records,
+            add_special_tokens=bool(args.add_special_tokens),
+        )
     batches = list(_iter_token_batches(token_ids, seq_len=args.seq_len, batch_size=args.batch_size))
     if args.max_batches > 0:
         batches = batches[: args.max_batches]
@@ -117,6 +126,7 @@ def main() -> None:
             "model_id": args.model_id,
             "text_file": str(args.text_file),
             "text_key": args.text_key,
+            "input_ids_key": args.input_ids_key,
             "max_records": int(args.max_records),
             "max_batches": int(args.max_batches),
             "seq_len": int(args.seq_len),
@@ -188,6 +198,24 @@ class _TokenizerJsonAdapter:
         return {"input_ids": self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids}
 
 
+def _load_existing_input_ids(*, path: Path, input_ids_key: str, max_records: int) -> list[int]:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    ids: list[int] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_index, line in enumerate(handle):
+            if max_records > 0 and line_index >= max_records:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            input_ids = record.get(input_ids_key)
+            if isinstance(input_ids, list) and input_ids and all(isinstance(item, int) for item in input_ids):
+                ids.extend(int(value) for value in input_ids)
+    return ids
+
+
 def _find_ple_module(model: Any) -> Any:
     for module in model.modules():
         if hasattr(module, "embed_tokens_per_layer"):
@@ -199,6 +227,7 @@ def _load_token_ids(
     *,
     path: Path,
     text_key: str,
+    input_ids_key: str,
     tokenizer: Any,
     max_records: int,
     add_special_tokens: bool,
@@ -215,6 +244,10 @@ def _load_token_ids(
             if not line:
                 continue
             record = json.loads(line)
+            input_ids = record.get(input_ids_key)
+            if isinstance(input_ids, list) and input_ids and all(isinstance(item, int) for item in input_ids):
+                ids.extend(int(value) for value in input_ids)
+                continue
             text = str(record.get(text_key) or "")
             if not text:
                 continue

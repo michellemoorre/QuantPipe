@@ -3,15 +3,21 @@ set -euo pipefail
 
 OUT_DIR="${1:-/tmp/ple_sparse_rowimportance_fisherdiag_calib_configs}"
 CALIB_TEXT_FILE="${CALIB_TEXT_FILE:-/workspace/logs/calibration-data/merged_dedup_atomic.jsonl}"
+FISHER_SOURCE_FILE="${FISHER_SOURCE_FILE:-/workspace/misc/gemma4_dist_proxy/standard.jsonl}"
 FISHER_FILE="${FISHER_FILE:-/workspace/logs/calibration-data/gemma4_e2b_ple_fisher_diag_ce_64x512.pt}"
 mkdir -p "$OUT_DIR"
 mkdir -p "$(dirname "$FISHER_FILE")"
 
+if [[ ! -f "$FISHER_SOURCE_FILE" ]]; then
+  FISHER_SOURCE_FILE="$CALIB_TEXT_FILE"
+fi
+
 if [[ ! -f "$FISHER_FILE" ]]; then
   python scripts/collect_gemma4_e2b_ple_fisher_diag.py \
     --model-id google/gemma-4-E2B-it \
-    --text-file "$CALIB_TEXT_FILE" \
+    --text-file "$FISHER_SOURCE_FILE" \
     --text-key text \
+    --input-ids-key input_ids \
     --output "$FISHER_FILE" \
     --max-records 512 \
     --max-batches 64 \
