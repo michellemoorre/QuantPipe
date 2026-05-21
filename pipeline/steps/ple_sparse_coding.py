@@ -45,6 +45,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     num_groups = int(config.get("num_groups", 1))
     num_atoms = int(config.get("num_atoms", 32768))
     num_sparse = int(config.get("num_sparse", 4))
+    support_block_layers = int(config.get("support_block_layers", 1))
     kmeans_iters = int(config.get("kmeans_iters", 10))
     kmeans_chunk = int(config.get("kmeans_chunk", 2048))
     omp_batch = int(config.get("omp_batch", 512))
@@ -73,7 +74,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "PLE sparse coding: "
         f"target={target} V={vocab_size} L={num_layers} D={ple_dim} "
         f"G={num_groups} K={num_atoms} s={num_sparse} prenorm={prenorm} "
-        f"fold_prenorm={fold_prenorm} fixed_basis={fixed_basis} qmode={quantization_mode}"
+        f"support_L={support_block_layers} fold_prenorm={fold_prenorm} "
+        f"fixed_basis={fixed_basis} qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -91,6 +93,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         prenorm=prenorm,
         fold_prenorm=fold_prenorm,
         fixed_basis=fixed_basis,
+        support_block_layers=support_block_layers,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -155,6 +158,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "num_groups": num_groups,
         "num_atoms": num_atoms,
         "num_sparse": num_sparse,
+        "support_block_layers": support_block_layers,
         "prenorm": prenorm,
         "fold_prenorm": fold_prenorm,
         "fixed_basis": fixed_basis,

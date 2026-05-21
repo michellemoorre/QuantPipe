@@ -224,6 +224,60 @@ def batched_omp(
     return all_idx, all_coefs
 
 
+@torch.no_grad()
+def batched_shared_support_omp(
+    xs: list[torch.Tensor],
+    dictionaries: list[torch.Tensor],
+    num_sparse: int,
+    batch_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """OMP with one shared support and per-layer coefficients."""
+    if not xs or len(xs) != len(dictionaries):
+        raise ValueError("xs and dictionaries must be non-empty lists of the same length")
+    num_layers = len(xs)
+    num_rows = xs[0].shape[0]
+    for x, dictionary in zip(xs, dictionaries):
+        if x.shape[0] != num_rows:
+            raise ValueError("all x tensors must have the same row count")
+        if dictionary.shape[1] != x.shape[1]:
+            raise ValueError("dictionary width must match x width")
+
+    all_idx = torch.empty(num_rows, num_sparse, dtype=torch.long, device=xs[0].device)
+    all_coefs = torch.empty(num_layers, num_rows, num_sparse, dtype=xs[0].dtype, device=xs[0].device)
+
+    for start in range(0, num_rows, batch_size):
+        stop = min(start + batch_size, num_rows)
+        xb_list = [x[start:stop] for x in xs]
+        batch = xb_list[0].shape[0]
+        residuals = [xb.clone() for xb in xb_list]
+        supports = torch.empty(batch, num_sparse, dtype=torch.long, device=xs[0].device)
+        coefs_by_layer = torch.zeros(num_layers, batch, num_sparse, dtype=xs[0].dtype, device=xs[0].device)
+
+        for step in range(num_sparse):
+            score = None
+            for residual, dictionary in zip(residuals, dictionaries):
+                corr_abs = (residual @ dictionary.T).abs()
+                score = corr_abs if score is None else score + corr_abs
+            if step:
+                score.scatter_(1, supports[:, :step], 0.0)
+            best = score.argmax(dim=1)
+            supports[:, step] = best
+
+            for layer_idx, (xb, dictionary) in enumerate(zip(xb_list, dictionaries)):
+                atoms = dictionary[supports[:, : step + 1]]
+                gram = atoms @ atoms.transpose(-1, -2)
+                rhs = (atoms @ xb.unsqueeze(-1)).squeeze(-1)
+                ridge = 1e-6 * torch.eye(step + 1, dtype=gram.dtype, device=gram.device).unsqueeze(0)
+                coefs = torch.linalg.solve(gram + ridge, rhs.unsqueeze(-1)).squeeze(-1)
+                residuals[layer_idx] = xb - torch.bmm(coefs.unsqueeze(1), atoms).squeeze(1)
+                coefs_by_layer[layer_idx, :, : step + 1] = coefs
+
+        all_idx[start:stop] = supports
+        all_coefs[:, start:stop] = coefs_by_layer
+
+    return all_idx, all_coefs
+
+
 class SparseCodedPLEEmbedding(nn.Module):
     """Drop-in replacement for Gemma4 embed_tokens_per_layer."""
 
@@ -240,6 +294,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         vocab_size: int,
         embed_scale: float,
         compute_dtype: torch.dtype,
+        support_block_layers: int = 1,
         dict_fp: Optional[torch.Tensor] = None,
         coef_fp: Optional[torch.Tensor] = None,
         dict_q4: Optional[torch.Tensor] = None,
@@ -263,7 +318,11 @@ class SparseCodedPLEEmbedding(nn.Module):
         super().__init__()
         if ple_dim != subdim * num_groups:
             raise ValueError("ple_dim must equal subdim * num_groups")
-        if tuple(indices.shape) != (num_layers, num_groups, vocab_size, num_sparse):
+        support_block_layers = int(support_block_layers)
+        if support_block_layers <= 0:
+            raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
+        num_support_blocks = math.ceil(num_layers / support_block_layers)
+        if tuple(indices.shape) != (num_support_blocks, num_groups, vocab_size, num_sparse):
             raise ValueError(f"bad indices shape: {tuple(indices.shape)}")
 
         self.num_layers = num_layers
@@ -273,6 +332,8 @@ class SparseCodedPLEEmbedding(nn.Module):
         self.num_atoms = num_atoms
         self.num_sparse = num_sparse
         self.vocab_size = vocab_size
+        self.support_block_layers = support_block_layers
+        self.num_support_blocks = num_support_blocks
         self.embed_scale = float(embed_scale)
         self.compute_dtype = compute_dtype
         self.quantization_mode = str(quantization_mode)
@@ -397,6 +458,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         row_sigma: Optional[torch.Tensor] = None,
         fixed_basis: Optional[torch.Tensor] = None,
         fixed_coef_fp: Optional[torch.Tensor] = None,
+        support_block_layers: int = 1,
     ) -> "SparseCodedPLEEmbedding":
         num_layers, num_groups, num_atoms, subdim = dict_fp.shape
         vocab_size = coef_fp.shape[2]
@@ -412,6 +474,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             vocab_size=vocab_size,
             embed_scale=embed_scale,
             compute_dtype=compute_dtype,
+            support_block_layers=support_block_layers,
             dict_fp=dict_fp,
             coef_fp=coef_fp,
             row_mu=row_mu,
@@ -485,6 +548,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             vocab_size=self.vocab_size,
             embed_scale=self.embed_scale,
             compute_dtype=self.compute_dtype,
+            support_block_layers=self.support_block_layers,
             dict_q4=dict_q4,
             dict_scales=dict_scales,
             dict_offsets=dict_offsets,
@@ -575,9 +639,10 @@ class SparseCodedPLEEmbedding(nn.Module):
 
         layer_outs = []
         for layer_idx in range(self.num_layers):
+            support_idx = min(layer_idx // self.support_block_layers, self.indices.shape[0] - 1)
             group_outs = []
             for group_idx in range(self.num_groups):
-                idx = self.indices[layer_idx, group_idx].index_select(0, flat_ids).to(torch.long)
+                idx = self.indices[support_idx, group_idx].index_select(0, flat_ids).to(torch.long)
                 coefs = self._gather_coefs(layer_idx, group_idx, flat_ids)
                 atoms = self._gather_atoms(layer_idx, group_idx, idx.reshape(-1))
                 atoms = atoms.view(num_tokens, self.num_sparse, self.subdim)
@@ -647,6 +712,7 @@ def build_sparse_coded_ple_from_weight(
     prenorm: bool,
     fold_prenorm: bool = False,
     fixed_basis: str = "none",
+    support_block_layers: int = 1,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -663,10 +729,14 @@ def build_sparse_coded_ple_from_weight(
         raise ValueError("fold_prenorm requires prenorm=true")
     if prenorm and not fold_prenorm and (fixed_basis or "none").strip().lower() not in {"", "none", "off", "false"}:
         raise ValueError("fixed_basis with legacy prenorm would leave coefficients ambiguous; use fold_prenorm=true")
+    support_block_layers = int(support_block_layers)
+    if support_block_layers <= 0:
+        raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
+    num_support_blocks = math.ceil(num_layers / support_block_layers)
 
     dict_full = torch.empty(num_layers, num_groups, num_atoms, subdim, dtype=output_dtype)
     coef_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
-    idx_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=torch.int64)
+    idx_full = torch.empty(num_support_blocks, num_groups, vocab_size, num_sparse, dtype=torch.int64)
     fixed_basis_tensor = make_fixed_basis(fixed_basis, subdim, device=device, dtype=torch.float32)
     fixed_width = 0 if fixed_basis_tensor is None else int(fixed_basis_tensor.shape[0])
     fixed_coef_full = (
@@ -680,69 +750,167 @@ def build_sparse_coded_ple_from_weight(
     else:
         mu_full = sigma_full = None
 
-    for layer_idx in range(num_layers):
-        if verbose:
-            print(f"PLE sparse layer {layer_idx + 1}/{num_layers}")
-        layer_w = weight_cpu[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
+    if support_block_layers == 1:
+        for layer_idx in range(num_layers):
+            if verbose:
+                print(f"PLE sparse layer {layer_idx + 1}/{num_layers}")
+            layer_w = weight_cpu[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
+            for group_idx in range(num_groups):
+                x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(
+                    device=device, dtype=torch.float32
+                )
+                if fold_prenorm:
+                    if fixed_basis_tensor is not None:
+                        fixed_coef = x @ fixed_basis_tensor.T
+                        residual = x - fixed_coef @ fixed_basis_tensor
+                        fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                    else:
+                        residual = x
+                    sigma = residual.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+                    x_fit = residual / sigma
+                elif prenorm:
+                    mu = x.mean(dim=1, keepdim=True)
+                    sigma = x.std(dim=1, keepdim=True).clamp_min(1e-6)
+                    x_fit = (x - mu) / sigma
+                    mu_full[layer_idx, group_idx] = mu.squeeze(-1).to(output_dtype).cpu()
+                    sigma_full[layer_idx, group_idx] = sigma.squeeze(-1).to(output_dtype).cpu()
+                else:
+                    if fixed_basis_tensor is not None:
+                        fixed_coef = x @ fixed_basis_tensor.T
+                        x_fit = x - fixed_coef @ fixed_basis_tensor
+                        fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                    else:
+                        x_fit = x
+
+                if verbose:
+                    print(f"  group {group_idx + 1}/{num_groups}: kmeans K={num_atoms} subdim={subdim}")
+                centers, _ = gpu_kmeans(
+                    x_fit,
+                    num_codes=num_atoms,
+                    n_iter=kmeans_iters,
+                    chunk=kmeans_chunk,
+                    seed=seed + 1000 * layer_idx + group_idx,
+                )
+                dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
+
+                if verbose:
+                    print(f"  group {group_idx + 1}/{num_groups}: omp s={num_sparse}")
+                idx, coefs = batched_omp(x_fit, dictionary, num_sparse=num_sparse, batch_size=omp_batch)
+                if fold_prenorm:
+                    coefs = coefs * sigma
+                dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
+                coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
+                idx_full[layer_idx, group_idx] = idx.cpu()
+
+                del x, x_fit, centers, dictionary, idx, coefs
+                if fold_prenorm:
+                    del sigma
+                    if fixed_basis_tensor is not None:
+                        del fixed_coef, residual
+                    else:
+                        del residual
+                elif prenorm:
+                    del mu, sigma
+                elif fixed_basis_tensor is not None:
+                    del fixed_coef
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+    else:
         for group_idx in range(num_groups):
-            x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(device=device, dtype=torch.float32)
-            if fold_prenorm:
-                if fixed_basis_tensor is not None:
-                    fixed_coef = x @ fixed_basis_tensor.T
-                    residual = x - fixed_coef @ fixed_basis_tensor
-                    fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
-                else:
-                    residual = x
-                sigma = residual.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
-                x_fit = residual / sigma
-            elif prenorm:
-                mu = x.mean(dim=1, keepdim=True)
-                sigma = x.std(dim=1, keepdim=True).clamp_min(1e-6)
-                x_fit = (x - mu) / sigma
-                mu_full[layer_idx, group_idx] = mu.squeeze(-1).to(output_dtype).cpu()
-                sigma_full[layer_idx, group_idx] = sigma.squeeze(-1).to(output_dtype).cpu()
-            else:
-                if fixed_basis_tensor is not None:
-                    fixed_coef = x @ fixed_basis_tensor.T
-                    x_fit = x - fixed_coef @ fixed_basis_tensor
-                    fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
-                else:
-                    x_fit = x
-
             if verbose:
-                print(f"  group {group_idx + 1}/{num_groups}: kmeans K={num_atoms} subdim={subdim}")
-            centers, _ = gpu_kmeans(
-                x_fit,
-                num_codes=num_atoms,
-                n_iter=kmeans_iters,
-                chunk=kmeans_chunk,
-                seed=seed + 1000 * layer_idx + group_idx,
-            )
-            dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
+                print(f"PLE sparse shared-support group {group_idx + 1}/{num_groups}")
+            for block_start in range(0, num_layers, support_block_layers):
+                block_stop = min(block_start + support_block_layers, num_layers)
+                block_idx = block_start // support_block_layers
+                x_fits: list[torch.Tensor] = []
+                dictionaries: list[torch.Tensor] = []
+                fold_sigmas: list[torch.Tensor | None] = []
+                block_layers = list(range(block_start, block_stop))
+                if verbose:
+                    layer_text = ",".join(str(layer + 1) for layer in block_layers)
+                    print(f"  support block {block_idx + 1}/{num_support_blocks}: layers={layer_text}")
 
-            if verbose:
-                print(f"  group {group_idx + 1}/{num_groups}: omp s={num_sparse}")
-            idx, coefs = batched_omp(x_fit, dictionary, num_sparse=num_sparse, batch_size=omp_batch)
-            if fold_prenorm:
-                coefs = coefs * sigma
-            dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
-            coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
-            idx_full[layer_idx, group_idx] = idx.cpu()
+                for layer_idx in block_layers:
+                    layer_w = weight_cpu[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
+                    x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(
+                        device=device, dtype=torch.float32
+                    )
+                    if fold_prenorm:
+                        if fixed_basis_tensor is not None:
+                            fixed_coef = x @ fixed_basis_tensor.T
+                            residual = x - fixed_coef @ fixed_basis_tensor
+                            fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                        else:
+                            residual = x
+                        sigma = residual.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+                        x_fit = residual / sigma
+                        fold_sigmas.append(sigma)
+                    elif prenorm:
+                        mu = x.mean(dim=1, keepdim=True)
+                        sigma = x.std(dim=1, keepdim=True).clamp_min(1e-6)
+                        x_fit = (x - mu) / sigma
+                        mu_full[layer_idx, group_idx] = mu.squeeze(-1).to(output_dtype).cpu()
+                        sigma_full[layer_idx, group_idx] = sigma.squeeze(-1).to(output_dtype).cpu()
+                        fold_sigmas.append(None)
+                    else:
+                        if fixed_basis_tensor is not None:
+                            fixed_coef = x @ fixed_basis_tensor.T
+                            x_fit = x - fixed_coef @ fixed_basis_tensor
+                            fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                        else:
+                            x_fit = x
+                        fold_sigmas.append(None)
 
-            del x, x_fit, centers, dictionary, idx, coefs
-            if fold_prenorm:
-                del sigma
-                if fixed_basis_tensor is not None:
-                    del fixed_coef, residual
-                else:
-                    del residual
-            elif prenorm:
-                del mu, sigma
-            elif fixed_basis_tensor is not None:
-                del fixed_coef
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                    if verbose:
+                        print(
+                            f"    layer {layer_idx + 1}/{num_layers}: "
+                            f"kmeans K={num_atoms} subdim={subdim}"
+                        )
+                    centers, _ = gpu_kmeans(
+                        x_fit,
+                        num_codes=num_atoms,
+                        n_iter=kmeans_iters,
+                        chunk=kmeans_chunk,
+                        seed=seed + 1000 * layer_idx + group_idx,
+                    )
+                    dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
+                    dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
+                    x_fits.append(x_fit)
+                    dictionaries.append(dictionary)
+                    del x, centers
+                    if fold_prenorm:
+                        if fixed_basis_tensor is not None:
+                            del fixed_coef, residual
+                        else:
+                            del residual
+                    elif prenorm:
+                        del mu, sigma
+                    elif fixed_basis_tensor is not None:
+                        del fixed_coef
+
+                if verbose:
+                    print(f"    shared-support omp L={len(block_layers)} s={num_sparse}")
+                idx, coefs_by_layer = batched_shared_support_omp(
+                    x_fits,
+                    dictionaries,
+                    num_sparse=num_sparse,
+                    batch_size=omp_batch,
+                )
+                idx_full[block_idx, group_idx] = idx.cpu()
+                for local_idx, layer_idx in enumerate(block_layers):
+                    coefs = coefs_by_layer[local_idx]
+                    if fold_prenorm:
+                        sigma = fold_sigmas[local_idx]
+                        if sigma is None:
+                            raise AssertionError("missing fold sigma")
+                        coefs = coefs * sigma
+                    coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
+
+                del idx, coefs_by_layer, x_fits, dictionaries, fold_sigmas
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     return SparseCodedPLEEmbedding.from_fp(
         indices=idx_full,
@@ -755,6 +923,7 @@ def build_sparse_coded_ple_from_weight(
         row_sigma=sigma_full,
         fixed_basis=fixed_basis_tensor.cpu().to(output_dtype) if fixed_basis_tensor is not None else None,
         fixed_coef_fp=fixed_coef_full,
+        support_block_layers=support_block_layers,
     )
 
 
@@ -802,6 +971,8 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "num_atoms": compressed.num_atoms,
         "num_sparse": compressed.num_sparse,
         "vocab_size": compressed.vocab_size,
+        "support_block_layers": compressed.support_block_layers,
+        "num_support_blocks": compressed.num_support_blocks,
         "dict_quantized": compressed.dict_quantized,
         "coef_quantized": compressed.coef_quantized,
         "use_prenorm": compressed.use_prenorm,
