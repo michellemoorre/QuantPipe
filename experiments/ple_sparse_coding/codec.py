@@ -230,6 +230,114 @@ def restore_active_indices(
     return out.contiguous()
 
 
+def _schedule_list(
+    num_sparse_by_support_block: Optional[Sequence[int] | torch.Tensor],
+) -> Optional[list[int]]:
+    if num_sparse_by_support_block is None:
+        return None
+    if isinstance(num_sparse_by_support_block, torch.Tensor):
+        return [int(value) for value in num_sparse_by_support_block.detach().cpu().tolist()]
+    return [int(value) for value in num_sparse_by_support_block]
+
+
+def _layer_block_span(block_idx: int, *, support_block_layers: int, num_layers: int) -> tuple[int, int]:
+    block_start = int(block_idx) * int(support_block_layers)
+    block_stop = min(block_start + int(support_block_layers), int(num_layers))
+    return block_start, block_stop
+
+
+def _active_scheduled_width(sparse_count: int, *, mode: str, group_size: Optional[int] = None) -> int:
+    if mode == "values":
+        return int(sparse_count)
+    if mode == "q4":
+        return int(math.ceil(int(sparse_count) / 2))
+    if mode == "scale":
+        if group_size is None:
+            raise ValueError("group_size is required for scheduled scale packing")
+        return int(math.ceil(int(sparse_count) / int(group_size)))
+    raise ValueError(f"unknown scheduled width mode {mode!r}")
+
+
+def flatten_active_scheduled_tensor(
+    tensor: torch.Tensor,
+    *,
+    num_sparse_by_support_block: Optional[Sequence[int] | torch.Tensor],
+    support_block_layers: int,
+    mode: str,
+    group_size: Optional[int] = None,
+) -> torch.Tensor:
+    """Flatten deploy-active per-layer coefficient payload entries.
+
+    The runtime module keeps padded [num_layers, groups, vocab, max_width]
+    tensors. For variable support schedules, only the prefix corresponding to
+    each support block is used. This helper serializes only those active
+    prefixes so torch payload size matches storage accounting.
+    """
+    schedule = _schedule_list(num_sparse_by_support_block)
+    if schedule is None:
+        return tensor.detach().cpu().reshape(-1).contiguous()
+    tensor_cpu = tensor.detach().cpu()
+    if tensor_cpu.ndim != 4:
+        raise ValueError(f"scheduled tensor must be rank-4 [L,G,V,W], got {tuple(tensor_cpu.shape)}")
+    num_layers = int(tensor_cpu.shape[0])
+    parts = []
+    for block_idx, sparse_count in enumerate(schedule):
+        start, stop = _layer_block_span(block_idx, support_block_layers=support_block_layers, num_layers=num_layers)
+        active_width = _active_scheduled_width(sparse_count, mode=mode, group_size=group_size)
+        if active_width > int(tensor_cpu.shape[-1]):
+            raise ValueError(
+                f"active width {active_width} exceeds tensor width {int(tensor_cpu.shape[-1])} "
+                f"for block {block_idx}"
+            )
+        if stop > start and active_width:
+            parts.append(tensor_cpu[start:stop, :, :, :active_width].reshape(-1))
+    if not parts:
+        return torch.empty(0, dtype=tensor_cpu.dtype)
+    return torch.cat(parts, dim=0).contiguous()
+
+
+def restore_active_scheduled_tensor(
+    flat: torch.Tensor,
+    *,
+    tensor_shape: Sequence[int] | torch.Tensor,
+    num_sparse_by_support_block: Optional[Sequence[int] | torch.Tensor],
+    support_block_layers: int,
+    mode: str,
+    group_size: Optional[int] = None,
+) -> torch.Tensor:
+    """Restore a padded runtime coefficient tensor from active payload values."""
+    shape = tuple(int(value) for value in (
+        tensor_shape.detach().cpu().tolist() if isinstance(tensor_shape, torch.Tensor) else tensor_shape
+    ))
+    if len(shape) != 4:
+        raise ValueError(f"scheduled tensor shape must have 4 values, got {shape}")
+    flat_cpu = flat.detach().cpu().reshape(-1).contiguous()
+    out = torch.zeros(shape, dtype=flat_cpu.dtype)
+    schedule = _schedule_list(num_sparse_by_support_block)
+    if schedule is None:
+        expected = int(math.prod(shape))
+        if flat_cpu.numel() != expected:
+            raise ValueError(f"flat tensor count {flat_cpu.numel()} does not match expected {expected}")
+        return flat_cpu.view(shape).contiguous()
+    offset = 0
+    num_layers, num_groups, vocab_size, _ = shape
+    for block_idx, sparse_count in enumerate(schedule):
+        start, stop = _layer_block_span(block_idx, support_block_layers=support_block_layers, num_layers=num_layers)
+        active_width = _active_scheduled_width(sparse_count, mode=mode, group_size=group_size)
+        count = max(stop - start, 0) * num_groups * vocab_size * active_width
+        if count:
+            out[start:stop, :, :, :active_width] = flat_cpu[offset : offset + count].view(
+                stop - start,
+                num_groups,
+                vocab_size,
+                active_width,
+            )
+        offset += count
+    if offset != flat_cpu.numel():
+        raise ValueError(f"unused scheduled tensor values: consumed {offset}, total {flat_cpu.numel()}")
+    return out.contiguous()
+
+
 def make_dct_basis(
     width: int,
     *,
@@ -1670,14 +1778,54 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
     else:
         payload["dict_fp"] = compressed.dict_fp.detach().cpu()
     if compressed.coef_quantized:
-        payload["coef_q4"] = compressed.coef_q4.detach().cpu()
-        payload["coef_scales"] = compressed.coef_scales.detach().cpu()
+        if sparse_schedule is not None:
+            payload["coef_encoding"] = "scheduled_active"
+            payload["coef_q4_shape"] = tuple(int(value) for value in compressed.coef_q4.shape)
+            payload["coef_q4"] = flatten_active_scheduled_tensor(
+                compressed.coef_q4,
+                num_sparse_by_support_block=sparse_schedule,
+                support_block_layers=compressed.support_block_layers,
+                mode="q4",
+            )
+            payload["coef_scales_shape"] = tuple(int(value) for value in compressed.coef_scales.shape)
+            payload["coef_scales"] = flatten_active_scheduled_tensor(
+                compressed.coef_scales,
+                num_sparse_by_support_block=sparse_schedule,
+                support_block_layers=compressed.support_block_layers,
+                mode="scale",
+                group_size=compressed.coef_group_size,
+            )
+        else:
+            payload["coef_encoding"] = "tensor"
+            payload["coef_q4"] = compressed.coef_q4.detach().cpu()
+            payload["coef_scales"] = compressed.coef_scales.detach().cpu()
         payload["coef_symmetric"] = compressed.coef_symmetric
         if compressed.coef_offsets is not None:
-            payload["coef_offsets"] = compressed.coef_offsets.detach().cpu()
+            if sparse_schedule is not None:
+                payload["coef_offsets_shape"] = tuple(int(value) for value in compressed.coef_offsets.shape)
+                payload["coef_offsets"] = flatten_active_scheduled_tensor(
+                    compressed.coef_offsets,
+                    num_sparse_by_support_block=sparse_schedule,
+                    support_block_layers=compressed.support_block_layers,
+                    mode="scale",
+                    group_size=compressed.coef_group_size,
+                )
+            else:
+                payload["coef_offsets"] = compressed.coef_offsets.detach().cpu()
         payload["coef_group_size"] = compressed.coef_group_size
     else:
-        payload["coef_fp"] = compressed.coef_fp.detach().cpu()
+        if sparse_schedule is not None:
+            payload["coef_encoding"] = "scheduled_active"
+            payload["coef_fp_shape"] = tuple(int(value) for value in compressed.coef_fp.shape)
+            payload["coef_fp"] = flatten_active_scheduled_tensor(
+                compressed.coef_fp,
+                num_sparse_by_support_block=sparse_schedule,
+                support_block_layers=compressed.support_block_layers,
+                mode="values",
+            )
+        else:
+            payload["coef_encoding"] = "tensor"
+            payload["coef_fp"] = compressed.coef_fp.detach().cpu()
     if compressed.fixed_width:
         if compressed.fixed_coef_quantized:
             payload["fixed_coef_q4"] = compressed.fixed_coef_q4.detach().cpu()
@@ -1742,14 +1890,57 @@ def sparse_ple_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dty
 
     coef_kwargs: dict[str, Any]
     if payload.get("coef_quantized", False):
+        coef_encoding = str(payload.get("coef_encoding", "tensor"))
+        coef_q4 = payload["coef_q4"]
+        coef_scales = payload["coef_scales"]
+        coef_offsets = payload.get("coef_offsets")
+        if coef_encoding == "scheduled_active":
+            coef_q4 = restore_active_scheduled_tensor(
+                coef_q4,
+                tensor_shape=payload["coef_q4_shape"],
+                num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+                support_block_layers=int(payload.get("support_block_layers", 1)),
+                mode="q4",
+            )
+            coef_scales = restore_active_scheduled_tensor(
+                coef_scales,
+                tensor_shape=payload["coef_scales_shape"],
+                num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+                support_block_layers=int(payload.get("support_block_layers", 1)),
+                mode="scale",
+                group_size=int(payload["coef_group_size"]),
+            )
+            if coef_offsets is not None:
+                coef_offsets = restore_active_scheduled_tensor(
+                    coef_offsets,
+                    tensor_shape=payload["coef_offsets_shape"],
+                    num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+                    support_block_layers=int(payload.get("support_block_layers", 1)),
+                    mode="scale",
+                    group_size=int(payload["coef_group_size"]),
+                )
+        elif coef_encoding != "tensor":
+            raise ValueError(f"Unsupported sparse PLE coefficient encoding: {coef_encoding!r}")
         coef_kwargs = dict(
-            coef_q4=payload["coef_q4"],
-            coef_scales=payload["coef_scales"],
-            coef_offsets=payload.get("coef_offsets"),
+            coef_q4=coef_q4,
+            coef_scales=coef_scales,
+            coef_offsets=coef_offsets,
             coef_group_size=int(payload["coef_group_size"]),
         )
     else:
-        coef_kwargs = dict(coef_fp=payload["coef_fp"])
+        coef_encoding = str(payload.get("coef_encoding", "tensor"))
+        coef_fp = payload["coef_fp"]
+        if coef_encoding == "scheduled_active":
+            coef_fp = restore_active_scheduled_tensor(
+                coef_fp,
+                tensor_shape=payload["coef_fp_shape"],
+                num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+                support_block_layers=int(payload.get("support_block_layers", 1)),
+                mode="values",
+            )
+        elif coef_encoding != "tensor":
+            raise ValueError(f"Unsupported sparse PLE coefficient encoding: {coef_encoding!r}")
+        coef_kwargs = dict(coef_fp=coef_fp)
 
     fixed_coef_kwargs: dict[str, Any] = {}
     if int(payload.get("fixed_width", 0)):
