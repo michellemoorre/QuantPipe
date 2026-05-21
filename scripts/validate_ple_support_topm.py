@@ -8,7 +8,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiments.ple_sparse_coding.codec import batched_omp, batched_shared_support_omp
+from experiments.ple_sparse_coding.codec import (
+    _refresh_dictionary_from_residuals,
+    batched_omp,
+    batched_shared_support_omp,
+)
 
 
 def _reconstruct(x: torch.Tensor, dictionary: torch.Tensor, idx: torch.Tensor, coefs: torch.Tensor) -> torch.Tensor:
@@ -57,6 +61,20 @@ def _check_independent() -> None:
     err_ols = _mse(x, _reconstruct(x, dictionary, idx_ols, coef_ols))
     if err_ols > err1 + 1e-5:
         raise AssertionError(f"independent OLS support worsened MSE: top1={err1} ols={err_ols}")
+
+    refreshed, stats = _refresh_dictionary_from_residuals(
+        x,
+        dictionary,
+        idx1,
+        coef1,
+        replace_fraction=0.05,
+        batch_size=17,
+    )
+    if refreshed.shape != dictionary.shape or not stats.get("enabled"):
+        raise AssertionError("residual refresh returned unexpected output")
+    idx_r, coef_r = batched_omp(x, refreshed, num_sparse=5, batch_size=17, candidate_top_m=1)
+    if idx_r.shape != idx1.shape or coef_r.shape != coef1.shape:
+        raise AssertionError("residual-refresh independent OMP returned unexpected shapes")
 
 
 def _check_shared() -> None:

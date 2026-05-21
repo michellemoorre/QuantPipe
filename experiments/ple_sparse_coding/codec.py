@@ -527,6 +527,69 @@ def _refit_dictionary_fixed_support(
 
 
 @torch.no_grad()
+def _refresh_dictionary_from_residuals(
+    x: torch.Tensor,
+    dictionary: torch.Tensor,
+    supports: torch.Tensor,
+    coefs: torch.Tensor,
+    *,
+    replace_fraction: float,
+    batch_size: int,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Replace least-used atoms with high-error residual directions."""
+    replace_fraction = float(replace_fraction)
+    if replace_fraction <= 0.0:
+        return dictionary, {"enabled": False}
+    batch_size = max(1, int(batch_size))
+    x_fit = x.float()
+    dictionary_fit = dictionary.float()
+    supports_fit = supports.to(torch.long)
+    coefs_fit = coefs.float()
+    num_rows = int(x_fit.shape[0])
+    num_atoms = int(dictionary_fit.shape[0])
+    atom_dim = int(dictionary_fit.shape[1])
+    n_replace = max(1, min(num_atoms, num_rows, int(round(num_atoms * replace_fraction))))
+
+    usage = torch.zeros(num_atoms, dtype=torch.float32, device=x_fit.device)
+    residual_norm = torch.empty(num_rows, dtype=torch.float32, device=x_fit.device)
+    for start in range(0, num_rows, batch_size):
+        stop = min(start + batch_size, num_rows)
+        idx = supports_fit[start:stop]
+        c = coefs_fit[start:stop]
+        atoms = dictionary_fit[idx]
+        recon = (c.unsqueeze(-1) * atoms).sum(dim=1)
+        residual = x_fit[start:stop] - recon
+        residual_norm[start:stop] = residual.square().sum(dim=1)
+        usage.index_add_(0, idx.reshape(-1), torch.ones(idx.numel(), dtype=torch.float32, device=x_fit.device))
+
+    replace_atoms = usage.argsort()[:n_replace]
+    source_rows = residual_norm.topk(n_replace).indices
+    source_idx = supports_fit[source_rows]
+    source_coef = coefs_fit[source_rows]
+    source_atoms = dictionary_fit[source_idx]
+    source_recon = (source_coef.unsqueeze(-1) * source_atoms).sum(dim=1)
+    source_residual = x_fit[source_rows] - source_recon
+    source_residual = source_residual / source_residual.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
+
+    refreshed = dictionary_fit.clone()
+    if source_residual.shape[1] != atom_dim:
+        raise AssertionError("residual width does not match dictionary width")
+    refreshed[replace_atoms] = source_residual
+    stats = {
+        "enabled": True,
+        "replace_fraction": replace_fraction,
+        "num_atoms": num_atoms,
+        "num_replaced": int(n_replace),
+        "min_replaced_usage": float(usage[replace_atoms].min().item()),
+        "max_replaced_usage": float(usage[replace_atoms].max().item()),
+        "mean_replaced_usage": float(usage[replace_atoms].mean().item()),
+        "mean_source_residual_norm": float(residual_norm[source_rows].mean().item()),
+        "max_source_residual_norm": float(residual_norm[source_rows].max().item()),
+    }
+    return refreshed.to(dictionary.dtype), stats
+
+
+@torch.no_grad()
 def _refit_dictionary_then_refresh_support(
     x: torch.Tensor,
     dictionary: torch.Tensor,
@@ -1613,6 +1676,8 @@ def build_sparse_coded_ple_from_weight(
     support_search_method: str = "omp",
     support_candidate_top_m: int = 1,
     ols_candidate_chunk: int = 1024,
+    dictionary_residual_refresh_fraction: float = 0.0,
+    dictionary_residual_refresh_batch: Optional[int] = None,
     dictionary_refit_iters: int = 0,
     dictionary_refit_batch: Optional[int] = None,
     dictionary_refit_refresh_support: bool = False,
@@ -1685,8 +1750,10 @@ def build_sparse_coded_ple_from_weight(
         raise ValueError(f"Unknown support_search_method={support_search_method!r}")
     support_candidate_top_m = max(1, int(support_candidate_top_m))
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
+    dictionary_residual_refresh_fraction = max(0.0, float(dictionary_residual_refresh_fraction))
     dictionary_refit_iters = max(0, int(dictionary_refit_iters))
     dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
+    dictionary_residual_refresh_batch = max(1, int(dictionary_residual_refresh_batch or dictionary_refit_batch))
     dictionary_refit_refresh_support = bool(dictionary_refit_refresh_support)
     dictionary_refit_refresh_top_m = max(1, int(dictionary_refit_refresh_top_m or support_candidate_top_m))
     if dictionary_refit_iters and shared_dictionary_over_support_block:
@@ -1795,6 +1862,37 @@ def build_sparse_coded_ple_from_weight(
                     support_search_method=support_search_method,
                     ols_candidate_chunk=ols_candidate_chunk,
                 )
+                if dictionary_residual_refresh_fraction > 0.0:
+                    if verbose:
+                        print(
+                            f"  group {group_idx + 1}/{num_groups}: residual atom refresh "
+                            f"fraction={dictionary_residual_refresh_fraction:g}"
+                        )
+                    dictionary, refresh_stats = _refresh_dictionary_from_residuals(
+                        x_fit,
+                        dictionary,
+                        idx,
+                        coefs,
+                        replace_fraction=dictionary_residual_refresh_fraction,
+                        batch_size=dictionary_residual_refresh_batch,
+                    )
+                    if verbose:
+                        print(
+                            f"    refreshed atoms={refresh_stats['num_replaced']} "
+                            f"usage={refresh_stats['min_replaced_usage']:.0f}"
+                            f"..{refresh_stats['max_replaced_usage']:.0f} "
+                            f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                        )
+                    idx, coefs = batched_omp(
+                        x_fit,
+                        dictionary,
+                        num_sparse=active_num_sparse,
+                        batch_size=omp_batch,
+                        candidate_top_m=support_candidate_top_m,
+                        objective_weight=fit_weight,
+                        support_search_method=support_search_method,
+                        ols_candidate_chunk=ols_candidate_chunk,
+                    )
                 if dictionary_refit_iters:
                     if verbose:
                         print(
@@ -1989,6 +2087,49 @@ def build_sparse_coded_ple_from_weight(
                         for layer_idx in block_layers
                     ],
                 )
+                if dictionary_residual_refresh_fraction > 0.0:
+                    if verbose:
+                        print(
+                            f"    residual atom refresh fraction={dictionary_residual_refresh_fraction:g}"
+                        )
+                    refreshed_dictionaries: list[torch.Tensor] = []
+                    for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
+                        refreshed_dictionary, refresh_stats = _refresh_dictionary_from_residuals(
+                            x_fit,
+                            dictionary,
+                            idx,
+                            coefs_by_layer[local_idx],
+                            replace_fraction=dictionary_residual_refresh_fraction,
+                            batch_size=dictionary_residual_refresh_batch,
+                        )
+                        refreshed_dictionaries.append(refreshed_dictionary)
+                        if verbose:
+                            print(
+                                f"      layer {block_layers[local_idx] + 1}: "
+                                f"refreshed={refresh_stats['num_replaced']} "
+                                f"usage={refresh_stats['min_replaced_usage']:.0f}"
+                                f"..{refresh_stats['max_replaced_usage']:.0f} "
+                                f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                            )
+                    dictionaries = refreshed_dictionaries
+                    idx, coefs_by_layer = batched_shared_support_omp(
+                        x_fits,
+                        dictionaries,
+                        num_sparse=active_num_sparse,
+                        batch_size=omp_batch,
+                        score_mode=shared_support_score,
+                        candidate_top_m=support_candidate_top_m,
+                        support_search_method=support_search_method,
+                        ols_candidate_chunk=ols_candidate_chunk,
+                        objective_weights=[
+                            _fit_space_objective_weight(
+                                objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
+                                tail_basis=tail_basis_tensor,
+                                device=device,
+                            )
+                            for layer_idx in block_layers
+                        ],
+                    )
                 if dictionary_refit_iters:
                     if verbose:
                         print(
