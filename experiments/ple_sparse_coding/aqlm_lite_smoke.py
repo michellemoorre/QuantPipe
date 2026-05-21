@@ -434,6 +434,12 @@ def parse_args() -> argparse.Namespace:
         default=[],
         help="Optional NAME=PATH sparse_ple payload baseline to evaluate on the same val rows.",
     )
+    parser.add_argument(
+        "--sparse-payload-mib",
+        type=float,
+        default=None,
+        help="Override sparse payload storage estimate when comparing against an active packed artifact.",
+    )
     parser.add_argument("--out-dir", default="/workspace/logs/ple_aqlm_lite_smoke")
     return parser.parse_args()
 
@@ -492,7 +498,11 @@ def main() -> int:
         payload_module = load_sparse_ple_payload(payload_path, compute_dtype=dtype).to(device)
         payload_module.eval()
         storage = payload_module.storage_bytes()
-        payload_mib = sum(storage.values()) / (1024.0 * 1024.0)
+        payload_mib = (
+            float(args.sparse_payload_mib)
+            if args.sparse_payload_mib is not None
+            else sum(storage.values()) / (1024.0 * 1024.0)
+        )
         sparse_payloads.append((name, payload_module, payload_mib))
 
     all_results: list[AQResult] = []

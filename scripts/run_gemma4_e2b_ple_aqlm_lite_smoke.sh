@@ -53,4 +53,5 @@ fi
   --no-stage-gain \
   --refine-iters "${REFINE_ITERS:-0}" \
   --out-dir "${OUT_DIR}" \
+  --sparse-payload-mib "${SPARSE_PAYLOAD_MIB:-249.0}" \
   "${payload_args[@]}"
