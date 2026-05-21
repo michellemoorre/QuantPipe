@@ -395,7 +395,7 @@ eval:
 
 (out_dir / "run_order.txt").write_text("\n".join(str(path) for path in paths) + "\n", encoding="utf-8")
 (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-print(f"Generated {len(paths)} full-eval configs in {out_dir}")
+print(f"Generated {len(paths)} full-eval configs in {out_dir} with W_BITS={w_bits} ({w_tag})")
 for row in manifest:
     print(f"{row['kind']}: {row['run_name']} -> {row['config_path']}")
 PY

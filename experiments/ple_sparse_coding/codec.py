@@ -711,6 +711,189 @@ def _refresh_dictionary_from_residuals(
 
 
 @torch.no_grad()
+def _refresh_shared_dictionaries_from_aligned_residuals(
+    xs: Sequence[torch.Tensor],
+    dictionaries: Sequence[torch.Tensor],
+    supports: torch.Tensor,
+    coefs_by_layer: torch.Tensor,
+    *,
+    replace_fraction: float,
+    batch_size: int,
+    method: str = "top_residual",
+    oversample: int = 8,
+    diversity_strength: float = 0.5,
+    sample_weight: Optional[torch.Tensor] = None,
+    objective_weights: Optional[Sequence[Optional[torch.Tensor]]] = None,
+) -> tuple[list[torch.Tensor], dict[str, Any]]:
+    """Refresh shared-support dictionaries using the same source rows.
+
+    With shared supports, atom id `k` is a cross-layer concept: selecting `k`
+    should be meaningful for every layer in the block. The per-layer residual
+    refresh path can accidentally replace atom `k` from different token rows in
+    neighboring layer dictionaries. This aligned variant ranks token rows by
+    summed block residual score, then replaces the same atom ids using residuals
+    from those same rows in every layer dictionary.
+    """
+    replace_fraction = float(replace_fraction)
+    if replace_fraction <= 0.0:
+        return [dictionary for dictionary in dictionaries], {"enabled": False}
+    if not xs or len(xs) != len(dictionaries):
+        raise ValueError("xs and dictionaries must be non-empty matching sequences")
+    if coefs_by_layer.shape[0] != len(xs):
+        raise ValueError("coefs_by_layer must have one entry per shared-support layer")
+
+    batch_size = max(1, int(batch_size))
+    method = (method or "top_residual").strip().lower()
+    if method not in {"top_residual", "diverse_top_residual"}:
+        raise ValueError(
+            "aligned shared residual refresh currently supports only "
+            f"top_residual/diverse_top_residual, got {method!r}"
+        )
+    oversample = max(1, int(oversample))
+    diversity_strength = max(0.0, float(diversity_strength))
+
+    x_fits = [x.float() for x in xs]
+    dictionary_fits = [dictionary.float() for dictionary in dictionaries]
+    supports_fit = supports.to(torch.long)
+    coefs_fit = coefs_by_layer.float()
+    num_layers = len(x_fits)
+    num_rows = int(x_fits[0].shape[0])
+    num_atoms = int(dictionary_fits[0].shape[0])
+    atom_dim = int(dictionary_fits[0].shape[1])
+    n_replace = max(1, min(num_atoms, num_rows, int(round(num_atoms * replace_fraction))))
+
+    for x_fit, dictionary_fit in zip(x_fits, dictionary_fits):
+        if x_fit.shape[0] != num_rows:
+            raise ValueError("all xs must have the same row count")
+        if dictionary_fit.shape != dictionary_fits[0].shape:
+            raise ValueError("aligned shared refresh requires matching dictionary shapes")
+
+    weights_fit = None
+    if sample_weight is not None:
+        weights_fit = sample_weight.to(device=x_fits[0].device, dtype=torch.float32).flatten()
+        if weights_fit.numel() != num_rows:
+            raise ValueError(f"sample_weight has {weights_fit.numel()} rows, expected {num_rows}")
+        weights_fit = weights_fit.clamp_min(1.0e-8)
+
+    if objective_weights is None:
+        objective_weights = [None for _ in range(num_layers)]
+    if len(objective_weights) != num_layers:
+        raise ValueError("objective_weights must be absent or match xs length")
+    objective_weight_fits: list[Optional[torch.Tensor]] = []
+    for weight in objective_weights:
+        if weight is None:
+            objective_weight_fits.append(None)
+            continue
+        weight_fit = weight.to(device=x_fits[0].device, dtype=torch.float32).flatten()
+        if weight_fit.numel() != atom_dim:
+            raise ValueError(f"objective_weight has {weight_fit.numel()} coords, expected {atom_dim}")
+        objective_weight_fits.append(weight_fit.clamp_min(1.0e-8))
+
+    usage = torch.zeros(num_atoms, dtype=torch.float32, device=x_fits[0].device)
+    residual_score = torch.zeros(num_rows, dtype=torch.float32, device=x_fits[0].device)
+    residual_norm = torch.zeros(num_rows, dtype=torch.float32, device=x_fits[0].device)
+
+    for start in range(0, num_rows, batch_size):
+        stop = min(start + batch_size, num_rows)
+        idx = supports_fit[start:stop]
+        if weights_fit is None:
+            block_weight = torch.ones(stop - start, dtype=torch.float32, device=x_fits[0].device)
+        else:
+            block_weight = weights_fit[start:stop]
+        usage.index_add_(0, idx.reshape(-1), block_weight[:, None].expand_as(idx).reshape(-1))
+
+        block_score = torch.zeros(stop - start, dtype=torch.float32, device=x_fits[0].device)
+        block_norm = torch.zeros_like(block_score)
+        for layer_idx, (x_fit, dictionary_fit, objective_weight_fit) in enumerate(
+            zip(x_fits, dictionary_fits, objective_weight_fits)
+        ):
+            c = coefs_fit[layer_idx, start:stop]
+            atoms = dictionary_fit[idx]
+            recon = (c.unsqueeze(-1) * atoms).sum(dim=1)
+            residual = x_fit[start:stop] - recon
+            layer_norm = residual.square().sum(dim=1)
+            block_norm = block_norm + layer_norm
+            if objective_weight_fit is None:
+                block_score = block_score + layer_norm
+            else:
+                block_score = block_score + (residual.square() * objective_weight_fit.unsqueeze(0)).sum(dim=1)
+        residual_norm[start:stop] = block_norm
+        residual_score[start:stop] = block_score * block_weight
+
+    replace_atoms = usage.argsort()[:n_replace]
+    pool_size = n_replace
+    if method == "diverse_top_residual":
+        pool_size = min(num_rows, max(n_replace, n_replace * oversample))
+    source_rows = residual_score.topk(pool_size).indices
+
+    source_residuals: list[torch.Tensor] = []
+    source_residual_norms: list[torch.Tensor] = []
+    source_idx = supports_fit[source_rows]
+    for layer_idx, (x_fit, dictionary_fit) in enumerate(zip(x_fits, dictionary_fits)):
+        source_coef = coefs_fit[layer_idx, source_rows]
+        source_atoms = dictionary_fit[source_idx]
+        source_recon = (source_coef.unsqueeze(-1) * source_atoms).sum(dim=1)
+        source_residual = x_fit[source_rows] - source_recon
+        source_norm = source_residual.norm(dim=1)
+        source_residuals.append(source_residual / source_norm[:, None].clamp_min(1.0e-6))
+        source_residual_norms.append(source_norm)
+
+    if method == "diverse_top_residual" and pool_size > n_replace:
+        combined = torch.cat(source_residuals, dim=1)
+        combined = combined / combined.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
+        source_score = residual_score[source_rows]
+        norm_score = (source_score / source_score.max().clamp_min(1.0e-6)).float()
+        active = torch.ones(pool_size, dtype=torch.bool, device=x_fits[0].device)
+        max_abs_cos = torch.zeros(pool_size, dtype=torch.float32, device=x_fits[0].device)
+        selected: list[torch.Tensor] = []
+        for _ in range(n_replace):
+            diversity_penalty = (1.0 - diversity_strength * max_abs_cos).clamp_min(0.0)
+            score = norm_score * diversity_penalty
+            score = score.masked_fill(~active, -torch.inf)
+            chosen = score.argmax()
+            selected.append(chosen)
+            active[chosen] = False
+            cos = (combined @ combined[chosen].unsqueeze(1)).squeeze(1).abs()
+            max_abs_cos = torch.maximum(max_abs_cos, cos)
+        select_idx = torch.stack(selected).to(torch.long)
+        source_rows = source_rows[select_idx]
+        source_residuals = [source_residual[select_idx] for source_residual in source_residuals]
+        source_residual_norms = [source_norm[select_idx] for source_norm in source_residual_norms]
+
+    refreshed: list[torch.Tensor] = []
+    for dictionary_fit, source_residual in zip(dictionary_fits, source_residuals):
+        if source_residual.shape != (n_replace, atom_dim):
+            raise AssertionError("aligned source residual shape does not match replacement atoms")
+        refreshed_dictionary = dictionary_fit.clone()
+        refreshed_dictionary[replace_atoms] = source_residual
+        refreshed.append(refreshed_dictionary.to(dictionaries[0].dtype))
+
+    norm_stack = torch.stack(source_residual_norms, dim=0)
+    stats = {
+        "enabled": True,
+        "method": method,
+        "aligned_shared_rows": True,
+        "replace_fraction": replace_fraction,
+        "num_layers": int(num_layers),
+        "num_atoms": int(num_atoms),
+        "num_replaced": int(n_replace),
+        "source_pool_size": int(pool_size),
+        "diversity_strength": float(diversity_strength) if method == "diverse_top_residual" else None,
+        "objective_weighted_score": any(weight is not None for weight in objective_weight_fits),
+        "min_replaced_usage": float(usage[replace_atoms].min().item()),
+        "max_replaced_usage": float(usage[replace_atoms].max().item()),
+        "mean_replaced_usage": float(usage[replace_atoms].mean().item()),
+        "mean_source_residual_norm": float(residual_norm[source_rows].mean().item()),
+        "max_source_residual_norm": float(residual_norm[source_rows].max().item()),
+        "mean_source_residual_score": float(residual_score[source_rows].mean().item()),
+        "max_source_residual_score": float(residual_score[source_rows].max().item()),
+        "mean_source_vector_norm": float(norm_stack.mean().item()),
+        "max_source_vector_norm": float(norm_stack.max().item()),
+    }
+    return refreshed, stats
+
+
+@torch.no_grad()
 def _refit_dictionary_then_refresh_support(
     x: torch.Tensor,
     dictionary: torch.Tensor,
@@ -2292,6 +2475,7 @@ def build_sparse_coded_ple_from_weight(
     dictionary_residual_refresh_oversample: int = 8,
     dictionary_residual_refresh_kmeans_iters: int = 8,
     dictionary_residual_refresh_diversity_strength: float = 0.5,
+    dictionary_residual_refresh_shared_rows: bool = False,
     dictionary_refit_iters: int = 0,
     dictionary_refit_batch: Optional[int] = None,
     dictionary_refit_refresh_support: bool = False,
@@ -2397,6 +2581,7 @@ def build_sparse_coded_ple_from_weight(
         0.0,
         float(dictionary_residual_refresh_diversity_strength),
     )
+    dictionary_residual_refresh_shared_rows = bool(dictionary_residual_refresh_shared_rows)
     dictionary_refit_iters = max(0, int(dictionary_refit_iters))
     dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
     dictionary_residual_refresh_batch = max(1, int(dictionary_residual_refresh_batch or dictionary_refit_batch))
