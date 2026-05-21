@@ -52,6 +52,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     prenorm = bool(config.get("prenorm", True))
     fold_prenorm = bool(config.get("fold_prenorm", False))
     fixed_basis = str(config.get("fixed_basis", "none"))
+    transform_domain = str(config.get("transform_domain", "none"))
+    dct_lowband_r = int(config.get("dct_lowband_r", 0))
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -75,7 +77,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"target={target} V={vocab_size} L={num_layers} D={ple_dim} "
         f"G={num_groups} K={num_atoms} s={num_sparse} prenorm={prenorm} "
         f"support_L={support_block_layers} fold_prenorm={fold_prenorm} "
-        f"fixed_basis={fixed_basis} qmode={quantization_mode}"
+        f"fixed_basis={fixed_basis} transform_domain={transform_domain} "
+        f"dct_lowband_r={dct_lowband_r} qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -93,6 +96,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         prenorm=prenorm,
         fold_prenorm=fold_prenorm,
         fixed_basis=fixed_basis,
+        transform_domain=transform_domain,
+        dct_lowband_r=dct_lowband_r,
         support_block_layers=support_block_layers,
         verbose=verbose,
     )
@@ -162,6 +167,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "prenorm": prenorm,
         "fold_prenorm": fold_prenorm,
         "fixed_basis": fixed_basis,
+        "transform_domain": transform_domain,
+        "dct_lowband_r": dct_lowband_r,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,

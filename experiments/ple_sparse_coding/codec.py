@@ -66,11 +66,13 @@ def quantize_int4_symmetric_groupwise(
     """Symmetric signed int4 quantization along the last dimension."""
     if group_size <= 0:
         raise ValueError(f"group_size must be positive, got {group_size}")
-    if values.shape[-1] % group_size != 0:
-        raise ValueError(f"last dim {values.shape[-1]} must be divisible by group_size={group_size}")
     orig_shape = values.shape
     width = int(orig_shape[-1])
-    num_groups = width // group_size
+    num_groups = math.ceil(width / group_size)
+    padded_width = num_groups * group_size
+    if padded_width != width:
+        pad = torch.zeros(*orig_shape[:-1], padded_width - width, dtype=values.dtype, device=values.device)
+        values = torch.cat([values, pad], dim=-1)
     grouped = values.reshape(*orig_shape[:-1], num_groups, group_size)
 
     qmax = 8.0
@@ -82,7 +84,7 @@ def quantize_int4_symmetric_groupwise(
         scales = (numerator / denominator).abs().clamp_min(1.0e-8)
         codes = torch.round(grouped / scales).clamp(-8.0, 7.0)
 
-    packed = _pack_int4_signed(codes.reshape(*orig_shape).to(torch.int8))
+    packed = _pack_int4_signed(codes.reshape(*orig_shape[:-1], padded_width).to(torch.int8))
     return packed, scales.squeeze(-1).contiguous()
 
 
@@ -94,11 +96,39 @@ def dequantize_int4_symmetric_groupwise(
     width: int,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    codes = unpack_int4_signed(packed, width).to(dtype)
+    num_groups = int(scales.shape[-1])
+    padded_width = num_groups * group_size
+    codes = unpack_int4_signed(packed, padded_width).to(dtype)
     rows = codes.shape[:-1]
-    grouped = codes.view(*rows, width // group_size, group_size)
+    grouped = codes.view(*rows, num_groups, group_size)
     deq = grouped * scales.to(dtype).unsqueeze(-1)
-    return deq.view(*rows, width)
+    return deq.view(*rows, padded_width)[..., :width]
+
+
+def make_dct_basis(
+    width: int,
+    *,
+    start: int = 0,
+    stop: int | None = None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return orthonormal DCT-II rows over a PLE sub-vector dimension."""
+    start = int(start)
+    stop = width if stop is None else int(stop)
+    if start < 0 or stop < start or stop > width:
+        raise ValueError(f"bad DCT row range start={start} stop={stop} width={width}")
+    n = torch.arange(width, device=device, dtype=torch.float32)
+    rows = []
+    for k in range(start, stop):
+        if k == 0:
+            row = torch.full((width,), 1.0 / math.sqrt(width), device=device, dtype=torch.float32)
+        else:
+            row = torch.cos(math.pi * (n + 0.5) * k / width) * math.sqrt(2.0 / width)
+        rows.append(row)
+    if not rows:
+        return torch.empty(0, width, device=device, dtype=dtype)
+    return torch.stack(rows, dim=0).to(dtype=dtype)
 
 
 def make_fixed_basis(kind: str, width: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor | None:
@@ -115,16 +145,7 @@ def make_fixed_basis(kind: str, width: int, *, device: torch.device, dtype: torc
         raise ValueError(f"Unknown fixed_basis={kind!r}; expected none, dc, dct<N>.")
     if num_basis <= 0 or num_basis > width:
         raise ValueError(f"fixed_basis {kind!r} is invalid for width={width}")
-
-    n = torch.arange(width, device=device, dtype=torch.float32)
-    rows = []
-    for k in range(num_basis):
-        if k == 0:
-            row = torch.full((width,), 1.0 / math.sqrt(width), device=device, dtype=torch.float32)
-        else:
-            row = torch.cos(math.pi * (n + 0.5) * k / width) * math.sqrt(2.0 / width)
-        rows.append(row)
-    return torch.stack(rows, dim=0).to(dtype=dtype)
+    return make_dct_basis(width, start=0, stop=num_basis, device=device, dtype=dtype)
 
 
 @torch.no_grad()
@@ -295,6 +316,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         embed_scale: float,
         compute_dtype: torch.dtype,
         support_block_layers: int = 1,
+        atom_dim: Optional[int] = None,
         dict_fp: Optional[torch.Tensor] = None,
         coef_fp: Optional[torch.Tensor] = None,
         dict_q4: Optional[torch.Tensor] = None,
@@ -311,6 +333,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         fixed_coef_scales: Optional[torch.Tensor] = None,
         fixed_coef_offsets: Optional[torch.Tensor] = None,
         fixed_coef_group_size: Optional[int] = None,
+        tail_basis: Optional[torch.Tensor] = None,
         quantization_mode: str = "affine",
         row_mu: Optional[torch.Tensor] = None,
         row_sigma: Optional[torch.Tensor] = None,
@@ -334,6 +357,9 @@ class SparseCodedPLEEmbedding(nn.Module):
         self.vocab_size = vocab_size
         self.support_block_layers = support_block_layers
         self.num_support_blocks = num_support_blocks
+        self.atom_dim = int(atom_dim or subdim)
+        if self.atom_dim <= 0:
+            raise ValueError(f"atom_dim must be positive, got {self.atom_dim}")
         self.embed_scale = float(embed_scale)
         self.compute_dtype = compute_dtype
         self.quantization_mode = str(quantization_mode)
@@ -359,10 +385,25 @@ class SparseCodedPLEEmbedding(nn.Module):
         else:
             if dict_fp is None:
                 raise ValueError("dict_fp is required when dict_q4 is absent")
+            if int(dict_fp.shape[-1]) != self.atom_dim:
+                raise ValueError(f"dict_fp width {int(dict_fp.shape[-1])} does not match atom_dim={self.atom_dim}")
             self.dict_quantized = False
             self.dict_group_size = None
             self.dict_symmetric = False
             self.dict_fp = nn.Parameter(dict_fp.to(compute_dtype).contiguous(), requires_grad=False)
+
+        if tail_basis is not None:
+            if tail_basis.ndim != 2 or tuple(tail_basis.shape) != (self.atom_dim, subdim):
+                raise ValueError(
+                    f"bad tail_basis shape: {tuple(tail_basis.shape)}, expected {(self.atom_dim, subdim)}"
+                )
+            self.register_buffer("tail_basis", tail_basis.to(compute_dtype).contiguous(), persistent=True)
+            self.use_tail_basis = True
+        else:
+            if self.atom_dim != subdim:
+                raise ValueError("tail_basis is required when atom_dim differs from output subdim")
+            self.tail_basis = None
+            self.use_tail_basis = False
 
         if coef_q4 is not None:
             if coef_scales is None or coef_group_size is None:
@@ -458,29 +499,33 @@ class SparseCodedPLEEmbedding(nn.Module):
         row_sigma: Optional[torch.Tensor] = None,
         fixed_basis: Optional[torch.Tensor] = None,
         fixed_coef_fp: Optional[torch.Tensor] = None,
+        tail_basis: Optional[torch.Tensor] = None,
         support_block_layers: int = 1,
     ) -> "SparseCodedPLEEmbedding":
         num_layers, num_groups, num_atoms, subdim = dict_fp.shape
         vocab_size = coef_fp.shape[2]
+        output_subdim = ple_dim // num_groups
         num_sparse = coef_fp.shape[3]
         return cls(
             indices=indices,
             num_layers=num_layers,
             num_groups=num_groups,
             ple_dim=ple_dim,
-            subdim=subdim,
+            subdim=output_subdim,
             num_atoms=num_atoms,
             num_sparse=num_sparse,
             vocab_size=vocab_size,
             embed_scale=embed_scale,
             compute_dtype=compute_dtype,
             support_block_layers=support_block_layers,
+            atom_dim=subdim,
             dict_fp=dict_fp,
             coef_fp=coef_fp,
             row_mu=row_mu,
             row_sigma=row_sigma,
             fixed_basis=fixed_basis,
             fixed_coef_fp=fixed_coef_fp,
+            tail_basis=tail_basis,
         )
 
     def to_int4(
@@ -494,13 +539,13 @@ class SparseCodedPLEEmbedding(nn.Module):
     ) -> "SparseCodedPLEEmbedding":
         if self.dict_quantized or self.coef_quantized:
             raise RuntimeError("to_int4 expects fp dictionary and coefficients")
-        if self.subdim % dict_group_size != 0:
-            raise ValueError("subdim must be divisible by dict_group_size")
-        if self.num_sparse % coef_group_size != 0:
-            raise ValueError("num_sparse must be divisible by coef_group_size")
         device = self.dict_fp.device
         mode = quantization_mode.strip().lower()
         if mode == "affine":
+            if self.atom_dim % dict_group_size != 0:
+                raise ValueError("atom_dim must be divisible by dict_group_size for affine quantization")
+            if self.num_sparse % coef_group_size != 0:
+                raise ValueError("num_sparse must be divisible by coef_group_size for affine quantization")
             dict_q4, dict_scales, dict_offsets = quantize_uint4_affine_groupwise(
                 self.dict_fp.detach().float(), group_size=dict_group_size
             )
@@ -549,6 +594,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             embed_scale=self.embed_scale,
             compute_dtype=self.compute_dtype,
             support_block_layers=self.support_block_layers,
+            atom_dim=self.atom_dim,
             dict_q4=dict_q4,
             dict_scales=dict_scales,
             dict_offsets=dict_offsets,
@@ -562,6 +608,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             fixed_coef_scales=fixed_coef_scales,
             fixed_coef_offsets=fixed_coef_offsets,
             fixed_coef_group_size=resolved_fixed_group,
+            tail_basis=self.tail_basis.detach().clone() if self.use_tail_basis else None,
             quantization_mode=mode,
             row_mu=self.row_mu.detach().clone() if self.use_prenorm else None,
             row_sigma=self.row_sigma.detach().clone() if self.use_prenorm else None,
@@ -578,7 +625,7 @@ class SparseCodedPLEEmbedding(nn.Module):
                 packed,
                 scales,
                 group_size=self.dict_group_size,
-                width=self.subdim,
+                width=self.atom_dim,
                 dtype=self.compute_dtype,
             )
         offsets = self.dict_offsets[layer_idx, group_idx].index_select(0, flat_atom_idx)
@@ -645,8 +692,10 @@ class SparseCodedPLEEmbedding(nn.Module):
                 idx = self.indices[support_idx, group_idx].index_select(0, flat_ids).to(torch.long)
                 coefs = self._gather_coefs(layer_idx, group_idx, flat_ids)
                 atoms = self._gather_atoms(layer_idx, group_idx, idx.reshape(-1))
-                atoms = atoms.view(num_tokens, self.num_sparse, self.subdim)
+                atoms = atoms.view(num_tokens, self.num_sparse, self.atom_dim)
                 sub = (coefs.unsqueeze(-1) * atoms).sum(dim=1)
+                if self.use_tail_basis:
+                    sub = sub @ self.tail_basis.to(self.compute_dtype)
                 if self.fixed_width:
                     fixed_coefs = self._gather_fixed_coefs(layer_idx, group_idx, flat_ids)
                     sub = sub + fixed_coefs @ self.fixed_basis.to(self.compute_dtype)
@@ -690,6 +739,8 @@ class SparseCodedPLEEmbedding(nn.Module):
         if self.use_prenorm:
             out["row_mu"] = self.row_mu.numel() * self.row_mu.element_size()
             out["row_sigma"] = self.row_sigma.numel() * self.row_sigma.element_size()
+        if self.use_tail_basis:
+            out["tail_basis"] = self.tail_basis.numel() * self.tail_basis.element_size()
         out["total"] = sum(out.values())
         return out
 
@@ -712,6 +763,8 @@ def build_sparse_coded_ple_from_weight(
     prenorm: bool,
     fold_prenorm: bool = False,
     fixed_basis: str = "none",
+    transform_domain: str = "none",
+    dct_lowband_r: int = 0,
     support_block_layers: int = 1,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
@@ -727,17 +780,45 @@ def build_sparse_coded_ple_from_weight(
     subdim = ple_dim // num_groups
     if fold_prenorm and not prenorm:
         raise ValueError("fold_prenorm requires prenorm=true")
-    if prenorm and not fold_prenorm and (fixed_basis or "none").strip().lower() not in {"", "none", "off", "false"}:
+    transform_domain = (transform_domain or "none").strip().lower()
+    use_dct_tail = transform_domain in {"dct_tail", "dct_full", "dct"}
+    if transform_domain in {"", "none", "off", "false"}:
+        use_dct_tail = False
+    elif not use_dct_tail:
+        raise ValueError(f"Unknown transform_domain={transform_domain!r}; expected none or dct_tail")
+    if use_dct_tail and prenorm and not fold_prenorm:
+        raise ValueError("transform_domain=dct_tail with prenorm requires fold_prenorm=true")
+    if (
+        prenorm
+        and not fold_prenorm
+        and (fixed_basis or "none").strip().lower() not in {"", "none", "off", "false"}
+    ):
         raise ValueError("fixed_basis with legacy prenorm would leave coefficients ambiguous; use fold_prenorm=true")
+    if use_dct_tail and (fixed_basis or "none").strip().lower() not in {"", "none", "off", "false"}:
+        raise ValueError("transform_domain=dct_tail owns the lowband basis; set fixed_basis=none")
+    dct_lowband_r = int(dct_lowband_r)
+    if use_dct_tail and not (0 <= dct_lowband_r < subdim):
+        raise ValueError(f"dct_lowband_r must satisfy 0 <= r < {subdim}, got {dct_lowband_r}")
     support_block_layers = int(support_block_layers)
     if support_block_layers <= 0:
         raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
     num_support_blocks = math.ceil(num_layers / support_block_layers)
 
-    dict_full = torch.empty(num_layers, num_groups, num_atoms, subdim, dtype=output_dtype)
+    fixed_basis_tensor = (
+        make_dct_basis(subdim, start=0, stop=dct_lowband_r, device=device, dtype=torch.float32)
+        if use_dct_tail and dct_lowband_r
+        else make_fixed_basis(fixed_basis, subdim, device=device, dtype=torch.float32)
+    )
+    tail_basis_tensor = (
+        make_dct_basis(subdim, start=dct_lowband_r, stop=subdim, device=device, dtype=torch.float32)
+        if use_dct_tail
+        else None
+    )
+    atom_dim = int(tail_basis_tensor.shape[0]) if tail_basis_tensor is not None else subdim
+
+    dict_full = torch.empty(num_layers, num_groups, num_atoms, atom_dim, dtype=output_dtype)
     coef_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
     idx_full = torch.empty(num_support_blocks, num_groups, vocab_size, num_sparse, dtype=torch.int64)
-    fixed_basis_tensor = make_fixed_basis(fixed_basis, subdim, device=device, dtype=torch.float32)
     fixed_width = 0 if fixed_basis_tensor is None else int(fixed_basis_tensor.shape[0])
     fixed_coef_full = (
         torch.empty(num_layers, num_groups, vocab_size, fixed_width, dtype=output_dtype)
@@ -759,7 +840,17 @@ def build_sparse_coded_ple_from_weight(
                 x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(
                     device=device, dtype=torch.float32
                 )
-                if fold_prenorm:
+                if use_dct_tail:
+                    if fixed_basis_tensor is not None:
+                        fixed_coef = x @ fixed_basis_tensor.T
+                        fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                    tail = x @ tail_basis_tensor.T
+                    if fold_prenorm:
+                        sigma = tail.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+                        x_fit = tail / sigma
+                    else:
+                        x_fit = tail
+                elif fold_prenorm:
                     if fixed_basis_tensor is not None:
                         fixed_coef = x @ fixed_basis_tensor.T
                         residual = x - fixed_coef @ fixed_basis_tensor
@@ -783,7 +874,7 @@ def build_sparse_coded_ple_from_weight(
                         x_fit = x
 
                 if verbose:
-                    print(f"  group {group_idx + 1}/{num_groups}: kmeans K={num_atoms} subdim={subdim}")
+                    print(f"  group {group_idx + 1}/{num_groups}: kmeans K={num_atoms} atom_dim={atom_dim}")
                 centers, _ = gpu_kmeans(
                     x_fit,
                     num_codes=num_atoms,
@@ -803,7 +894,13 @@ def build_sparse_coded_ple_from_weight(
                 idx_full[layer_idx, group_idx] = idx.cpu()
 
                 del x, x_fit, centers, dictionary, idx, coefs
-                if fold_prenorm:
+                if use_dct_tail:
+                    del tail
+                    if fixed_basis_tensor is not None:
+                        del fixed_coef
+                    if fold_prenorm:
+                        del sigma
+                elif fold_prenorm:
                     del sigma
                     if fixed_basis_tensor is not None:
                         del fixed_coef, residual
@@ -836,7 +933,19 @@ def build_sparse_coded_ple_from_weight(
                     x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(
                         device=device, dtype=torch.float32
                     )
-                    if fold_prenorm:
+                    if use_dct_tail:
+                        if fixed_basis_tensor is not None:
+                            fixed_coef = x @ fixed_basis_tensor.T
+                            fixed_coef_full[layer_idx, group_idx] = fixed_coef.to(output_dtype).cpu()
+                        tail = x @ tail_basis_tensor.T
+                        if fold_prenorm:
+                            sigma = tail.square().mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+                            x_fit = tail / sigma
+                            fold_sigmas.append(sigma)
+                        else:
+                            x_fit = tail
+                            fold_sigmas.append(None)
+                    elif fold_prenorm:
                         if fixed_basis_tensor is not None:
                             fixed_coef = x @ fixed_basis_tensor.T
                             residual = x - fixed_coef @ fixed_basis_tensor
@@ -865,7 +974,7 @@ def build_sparse_coded_ple_from_weight(
                     if verbose:
                         print(
                             f"    layer {layer_idx + 1}/{num_layers}: "
-                            f"kmeans K={num_atoms} subdim={subdim}"
+                            f"kmeans K={num_atoms} atom_dim={atom_dim}"
                         )
                     centers, _ = gpu_kmeans(
                         x_fit,
@@ -879,7 +988,11 @@ def build_sparse_coded_ple_from_weight(
                     x_fits.append(x_fit)
                     dictionaries.append(dictionary)
                     del x, centers
-                    if fold_prenorm:
+                    if use_dct_tail:
+                        del tail
+                        if fixed_basis_tensor is not None:
+                            del fixed_coef
+                    elif fold_prenorm:
                         if fixed_basis_tensor is not None:
                             del fixed_coef, residual
                         else:
@@ -923,6 +1036,7 @@ def build_sparse_coded_ple_from_weight(
         row_sigma=sigma_full,
         fixed_basis=fixed_basis_tensor.cpu().to(output_dtype) if fixed_basis_tensor is not None else None,
         fixed_coef_fp=fixed_coef_full,
+        tail_basis=tail_basis_tensor.cpu().to(output_dtype) if tail_basis_tensor is not None else None,
         support_block_layers=support_block_layers,
     )
 
@@ -968,6 +1082,7 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "num_groups": compressed.num_groups,
         "ple_dim": compressed.ple_dim,
         "subdim": compressed.subdim,
+        "atom_dim": compressed.atom_dim,
         "num_atoms": compressed.num_atoms,
         "num_sparse": compressed.num_sparse,
         "vocab_size": compressed.vocab_size,
@@ -978,9 +1093,12 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "use_prenorm": compressed.use_prenorm,
         "quantization_mode": compressed.quantization_mode,
         "fixed_width": compressed.fixed_width,
+        "use_tail_basis": compressed.use_tail_basis,
     }
     if compressed.fixed_width:
         payload["fixed_basis"] = compressed.fixed_basis.detach().cpu()
+    if compressed.use_tail_basis:
+        payload["tail_basis"] = compressed.tail_basis.detach().cpu()
     if compressed.use_prenorm:
         payload["row_mu"] = compressed.row_mu.detach().cpu()
         payload["row_sigma"] = compressed.row_sigma.detach().cpu()
