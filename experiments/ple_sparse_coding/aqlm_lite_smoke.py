@@ -8,9 +8,14 @@ import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import sys
 from typing import Iterable
 
 import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from experiments.ple_sparse_coding.codec import gpu_kmeans, load_sparse_ple_payload, make_dct_basis
 
