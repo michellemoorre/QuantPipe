@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,11 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     row_weight_smoothing = float(config.get("row_weight_smoothing", 1.0))
     row_weight_prompt_file = config.get("row_weight_prompt_file")
     row_weight_meta_file = config.get("row_weight_meta_file")
+    row_weight_text_file = config.get("row_weight_text_file")
+    row_weight_text_key = str(config.get("row_weight_text_key", "text"))
+    row_weight_text_limit_raw = config.get("row_weight_text_limit")
+    row_weight_text_limit = int(row_weight_text_limit_raw) if row_weight_text_limit_raw is not None else None
+    row_weight_text_add_special_tokens = bool(config.get("row_weight_text_add_special_tokens", False))
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -144,6 +150,10 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         processor=context.state.get("processor"),
         prompt_file=row_weight_prompt_file,
         meta_file=row_weight_meta_file,
+        text_file=row_weight_text_file,
+        text_key=row_weight_text_key,
+        text_limit=row_weight_text_limit,
+        text_add_special_tokens=row_weight_text_add_special_tokens,
         smoothing=row_weight_smoothing,
         power=row_weight_power,
         clip=row_weight_clip,
@@ -303,6 +313,10 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "row_weight_smoothing": row_weight_smoothing,
         "row_weight_prompt_file": row_weight_prompt_file,
         "row_weight_meta_file": row_weight_meta_file,
+        "row_weight_text_file": row_weight_text_file,
+        "row_weight_text_key": row_weight_text_key,
+        "row_weight_text_limit": row_weight_text_limit,
+        "row_weight_text_add_special_tokens": row_weight_text_add_special_tokens,
         "row_weight_stats": row_weight_stats,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
@@ -444,6 +458,10 @@ def _build_row_weights(
     processor: Any,
     prompt_file: Any,
     meta_file: Any,
+    text_file: Any,
+    text_key: str,
+    text_limit: int | None,
+    text_add_special_tokens: bool,
     smoothing: float,
     power: float,
     clip: float,
@@ -468,7 +486,38 @@ def _build_row_weights(
         "dist_proxy_fast": "fast",
         "dist_proxy_ultrafast": "ultrafast",
     }
-    if prompt_file is not None:
+    text_aliases = {
+        "jsonl_text",
+        "calibration_text",
+        "calibration_merged",
+        "calibration_merged_text",
+    }
+    if text_file is None and resolved in {"calibration_merged", "calibration_merged_text"}:
+        text_file = "/workspace/logs/calibration-data/merged_dedup_atomic.jsonl"
+
+    if text_file is not None or resolved in text_aliases:
+        text_path = Path(str(text_file)).expanduser() if text_file is not None else None
+        if text_path is None:
+            raise ValueError(
+                f"row_weighting={mode!r} requires row_weight_text_file unless using calibration_merged"
+            )
+        if not text_path.is_absolute():
+            text_path = Path.cwd() / text_path
+        counts, snapshot = _count_jsonl_text_tokens(
+            text_path=text_path,
+            text_key=text_key,
+            limit=text_limit,
+            add_special_tokens=text_add_special_tokens,
+            vocab_size=vocab_size,
+            tokenizer=tokenizer,
+            smoothing=smoothing,
+            torch=torch,
+        )
+        source = "jsonl_text"
+        profile_name = None
+        prompt_tokens = int(snapshot["text_tokens"])
+        in_vocab_tokens = int(snapshot["in_vocab_tokens"])
+    elif prompt_file is not None:
         data_cfg = {"prompt_file": str(prompt_file)}
         if meta_file is not None:
             data_cfg["meta_file"] = str(meta_file)
@@ -480,26 +529,27 @@ def _build_row_weights(
         data_cfg = dict(proxy_cfg["data"])
         source = f"dist_proxy:{profile_name}"
     else:
-        expected = ", ".join(sorted(["none", *profile_aliases, "prompt_file"]))
+        expected = ", ".join(sorted(["none", *profile_aliases, *text_aliases, "prompt_file", "jsonl_text"]))
         raise ValueError(f"Unknown row_weighting={mode!r}; expected {expected}")
 
-    records, snapshot = load_distribution_prompt_records(
-        data_cfg=data_cfg,
-        tokenizer=tokenizer,
-        processor=processor,
-        seed=0,
-    )
-    smoothing = max(0.0, float(smoothing))
-    counts = torch.full((int(vocab_size),), smoothing, dtype=torch.float32)
-    prompt_tokens = 0
-    in_vocab_tokens = 0
-    for record in records:
-        for token_id in record["input_ids"]:
-            prompt_tokens += 1
-            token_id = int(token_id)
-            if 0 <= token_id < int(vocab_size):
-                counts[token_id] += 1.0
-                in_vocab_tokens += 1
+    if text_file is None and resolved not in text_aliases:
+        records, snapshot = load_distribution_prompt_records(
+            data_cfg=data_cfg,
+            tokenizer=tokenizer,
+            processor=processor,
+            seed=0,
+        )
+        smoothing = max(0.0, float(smoothing))
+        counts = torch.full((int(vocab_size),), smoothing, dtype=torch.float32)
+        prompt_tokens = 0
+        in_vocab_tokens = 0
+        for record in records:
+            for token_id in record["input_ids"]:
+                prompt_tokens += 1
+                token_id = int(token_id)
+                if 0 <= token_id < int(vocab_size):
+                    counts[token_id] += 1.0
+                    in_vocab_tokens += 1
 
     weights = counts.clamp_min(1.0e-8)
     if power != 1.0:
@@ -515,8 +565,13 @@ def _build_row_weights(
         "source": source,
         "profile": profile_name,
         "prompt_file": snapshot.get("prompt_file"),
-        "n_prompts": int(snapshot.get("n_prompts", len(records))),
+        "text_file": snapshot.get("text_file"),
+        "text_key": snapshot.get("text_key"),
+        "text_add_special_tokens": snapshot.get("text_add_special_tokens"),
+        "n_prompts": int(snapshot.get("n_prompts", 0)),
+        "n_text_records": int(snapshot.get("n_text_records", 0)),
         "prompt_tokens": int(prompt_tokens),
+        "text_tokens": int(snapshot.get("text_tokens", 0)),
         "in_vocab_tokens": int(in_vocab_tokens),
         "touched_vocab": int(touched.sum().item()),
         "touched_vocab_fraction": float(touched.float().mean().item()),
@@ -532,6 +587,83 @@ def _build_row_weights(
         "p99": float(weights.quantile(0.99).item()),
     }
     return weights.contiguous(), stats
+
+
+def _count_jsonl_text_tokens(
+    *,
+    text_path: Path,
+    text_key: str,
+    limit: int | None,
+    add_special_tokens: bool,
+    vocab_size: int,
+    tokenizer: Any,
+    smoothing: float,
+    torch: Any,
+) -> tuple[Any, dict[str, Any]]:
+    if not text_path.exists():
+        raise FileNotFoundError(f"row_weight_text_file does not exist: {text_path}")
+
+    smoothing = max(0.0, float(smoothing))
+    counts = torch.full((int(vocab_size),), smoothing, dtype=torch.float32)
+    n_records = 0
+    text_tokens = 0
+    in_vocab_tokens = 0
+    with text_path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            payload = json.loads(line)
+            if not isinstance(payload, dict):
+                raise ValueError(f"{text_path}:{line_number} is not a JSON object.")
+            text = payload.get(text_key)
+            if not isinstance(text, str) or not text:
+                raise ValueError(f"{text_path}:{line_number} missing non-empty text key {text_key!r}.")
+            input_ids = _tokenize_raw_text(
+                tokenizer=tokenizer,
+                text=text,
+                add_special_tokens=add_special_tokens,
+            )
+            n_records += 1
+            for token_id in input_ids:
+                text_tokens += 1
+                token_id = int(token_id)
+                if 0 <= token_id < int(vocab_size):
+                    counts[token_id] += 1.0
+                    in_vocab_tokens += 1
+            if limit is not None and n_records >= int(limit):
+                break
+
+    if n_records <= 0:
+        raise ValueError(f"row_weight_text_file has no usable records: {text_path}")
+
+    snapshot = {
+        "text_file": str(text_path),
+        "text_key": text_key,
+        "text_add_special_tokens": bool(add_special_tokens),
+        "n_text_records": int(n_records),
+        "text_tokens": int(text_tokens),
+        "in_vocab_tokens": int(in_vocab_tokens),
+        "limit": int(limit) if limit is not None else None,
+    }
+    return counts, snapshot
+
+
+def _tokenize_raw_text(*, tokenizer: Any, text: str, add_special_tokens: bool) -> list[int]:
+    if hasattr(tokenizer, "encode"):
+        encoded = tokenizer.encode(text, add_special_tokens=bool(add_special_tokens))
+    else:
+        encoded = tokenizer(text, add_special_tokens=bool(add_special_tokens))
+        encoded = encoded["input_ids"] if isinstance(encoded, dict) else encoded
+    if hasattr(encoded, "tolist"):
+        encoded = encoded.tolist()
+    if encoded and isinstance(encoded[0], list):
+        if len(encoded) != 1:
+            raise ValueError("Raw text tokenizer returned multiple sequences.")
+        encoded = encoded[0]
+    if not isinstance(encoded, list) or not all(isinstance(item, int) for item in encoded):
+        raise ValueError("Raw text tokenizer did not return list[int] input_ids.")
+    return list(encoded)
 
 
 def _storage_metrics(storage: dict[str, int], original_bytes: int) -> dict[str, Any]:
