@@ -1291,6 +1291,66 @@ def _adaptive_sparse_counts_from_coefs(
 
 
 @torch.no_grad()
+def _adaptive_sparse_counts_from_row_weight(
+    *,
+    sample_weight: Optional[torch.Tensor],
+    num_rows: int,
+    max_sparse: int,
+    min_sparse: int,
+    target_average: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Allocate per-row prefix lengths directly from row/task importance."""
+    num_rows = int(num_rows)
+    max_sparse = int(max_sparse)
+    min_sparse = max(1, min(int(min_sparse), max_sparse))
+    target_average = max(float(min_sparse), min(float(target_average), float(max_sparse)))
+    counts = torch.full((num_rows,), min_sparse, dtype=torch.int16, device=device)
+    if target_average >= float(max_sparse) - 1.0e-6:
+        counts.fill_(max_sparse)
+    else:
+        base_total = min_sparse * num_rows
+        target_total = int(round(target_average * num_rows))
+        extra_budget = max(0, min((max_sparse - min_sparse) * num_rows, target_total - base_total))
+        if extra_budget:
+            if sample_weight is None:
+                scores = torch.ones(num_rows, dtype=torch.float32, device=device)
+            else:
+                scores = sample_weight.to(device=device, dtype=torch.float32).flatten()
+                if scores.numel() != num_rows:
+                    raise ValueError(f"sample_weight has {scores.numel()} rows, expected {num_rows}")
+                scores = scores.clamp_min(1.0e-8)
+            # Allocate each additional prefix slot independently. This makes
+            # frequent/calibration-important rows saturate before tail rows.
+            score_matrix = scores.unsqueeze(1).expand(num_rows, max_sparse - min_sparse).contiguous()
+            flat_idx = torch.topk(score_matrix.reshape(-1), k=extra_budget, largest=True).indices
+            selected = torch.zeros(num_rows * (max_sparse - min_sparse), dtype=torch.bool, device=device)
+            selected[flat_idx] = True
+            counts = counts + selected.view(num_rows, max_sparse - min_sparse).sum(dim=1).to(torch.int16)
+
+    counts_float = counts.float()
+    hist = torch.bincount(counts.to(torch.long).cpu(), minlength=max_sparse + 1)
+    stats: dict[str, Any] = {
+        "enabled": True,
+        "mode": "row_weight_prefix",
+        "min_sparse": int(min_sparse),
+        "target_average": float(target_average),
+        "mean_sparse": float(counts_float.mean().item()),
+        "p50_sparse": float(counts_float.quantile(0.50).item()),
+        "p90_sparse": float(counts_float.quantile(0.90).item()),
+        "p99_sparse": float(counts_float.quantile(0.99).item()),
+        "max_sparse": int(counts.max().item()),
+        "histogram": {str(idx): int(value) for idx, value in enumerate(hist.tolist()) if value},
+    }
+    if sample_weight is not None:
+        weights = sample_weight.to(device=device, dtype=torch.float32).flatten()
+        high_mask = counts == int(counts.max().item())
+        stats["mean_weight_all"] = float(weights.mean().item())
+        stats["mean_weight_max_sparse"] = float(weights[high_mask].mean().item()) if high_mask.any() else None
+    return counts, stats
+
+
+@torch.no_grad()
 def _refit_adaptive_sparse_prefixes(
     x_fits: Sequence[torch.Tensor],
     dictionaries: Sequence[torch.Tensor],
@@ -1825,6 +1885,9 @@ class SparseCodedPLEEmbedding(nn.Module):
             out: dict[str, int] = {"indices": index_count * self.indices.element_size()}
         else:
             out = {"indices": int(math.ceil(index_count * self.index_storage_bits / 8))}
+        if row_sparse_counts is not None:
+            # Store one 4-bit active prefix length per support-block/group/token.
+            out["row_sparse_counts"] = int(math.ceil(row_sparse_counts.numel() * 4 / 8))
         if self.dict_quantized:
             out["dict_q4"] = self.dict_q4.numel() * self.dict_q4.element_size()
             out["dict_scales"] = self.dict_scales.numel() * self.dict_scales.element_size()
@@ -2070,10 +2133,14 @@ def build_sparse_coded_ple_from_weight(
         "marginal_coef",
         "weighted_coef_marginal",
         "weighted_marginal",
+        "row_weight",
+        "row_weight_rank",
+        "token_weight",
+        "token_frequency",
     }:
         raise ValueError(
             f"Unknown adaptive_sparse_budgeting={adaptive_sparse_budgeting!r}; "
-            "expected none or weighted_coef_marginal"
+            "expected none, weighted_coef_marginal, or row_weight"
         )
     if adaptive_sparse_enabled and adaptive_sparse_target_average is None:
         raise ValueError("adaptive_sparse_target_average is required when adaptive sparse budgeting is enabled")
@@ -2262,12 +2329,23 @@ def build_sparse_coded_ple_from_weight(
                             sample_weight=row_weights_device,
                         )
                 if adaptive_sparse_enabled:
-                    row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
-                        coefs.unsqueeze(0),
-                        sample_weight=row_weights_device,
-                        min_sparse=adaptive_sparse_min,
-                        target_average=min(float(adaptive_sparse_target_average), float(active_num_sparse)),
-                    )
+                    target_average = min(float(adaptive_sparse_target_average), float(active_num_sparse))
+                    if adaptive_sparse_budgeting in {"row_weight", "row_weight_rank", "token_weight", "token_frequency"}:
+                        row_counts, adaptive_stats = _adaptive_sparse_counts_from_row_weight(
+                            sample_weight=row_weights_device,
+                            num_rows=vocab_size,
+                            max_sparse=active_num_sparse,
+                            min_sparse=adaptive_sparse_min,
+                            target_average=target_average,
+                            device=device,
+                        )
+                    else:
+                        row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
+                            coefs.unsqueeze(0),
+                            sample_weight=row_weights_device,
+                            min_sparse=adaptive_sparse_min,
+                            target_average=target_average,
+                        )
                     coefs = _refit_adaptive_sparse_prefixes(
                         [x_fit],
                         [dictionary],
@@ -2567,12 +2645,23 @@ def build_sparse_coded_ple_from_weight(
                                 ],
                             )
                 if adaptive_sparse_enabled:
-                    row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
-                        coefs_by_layer,
-                        sample_weight=row_weights_device,
-                        min_sparse=adaptive_sparse_min,
-                        target_average=min(float(adaptive_sparse_target_average), float(active_num_sparse)),
-                    )
+                    target_average = min(float(adaptive_sparse_target_average), float(active_num_sparse))
+                    if adaptive_sparse_budgeting in {"row_weight", "row_weight_rank", "token_weight", "token_frequency"}:
+                        row_counts, adaptive_stats = _adaptive_sparse_counts_from_row_weight(
+                            sample_weight=row_weights_device,
+                            num_rows=vocab_size,
+                            max_sparse=active_num_sparse,
+                            min_sparse=adaptive_sparse_min,
+                            target_average=target_average,
+                            device=device,
+                        )
+                    else:
+                        row_counts, adaptive_stats = _adaptive_sparse_counts_from_coefs(
+                            coefs_by_layer,
+                            sample_weight=row_weights_device,
+                            min_sparse=adaptive_sparse_min,
+                            target_average=target_average,
+                        )
                     coefs_by_layer = _refit_adaptive_sparse_prefixes(
                         x_fits,
                         dictionaries,
