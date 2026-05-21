@@ -59,6 +59,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     dct_lowband_r = int(config.get("dct_lowband_r", 0))
     shared_dictionary_over_support_block = bool(config.get("shared_dictionary_over_support_block", False))
     shared_support_score = str(config.get("shared_support_score", "abs"))
+    support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -85,6 +86,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"fixed_basis={fixed_basis} transform_domain={transform_domain} "
         f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
         f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
+        f"support_top_m={support_candidate_top_m} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
@@ -110,6 +112,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         index_storage_bits=index_storage_bits,
         shared_dictionary_over_support_block=shared_dictionary_over_support_block,
         shared_support_score=shared_support_score,
+        support_candidate_top_m=support_candidate_top_m,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -184,6 +187,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "dct_lowband_r": dct_lowband_r,
         "shared_dictionary_over_support_block": shared_dictionary_over_support_block,
         "shared_support_score": shared_support_score,
+        "support_candidate_top_m": support_candidate_top_m,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,

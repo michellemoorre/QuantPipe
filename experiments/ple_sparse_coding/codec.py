@@ -330,13 +330,64 @@ def gpu_kmeans(
 
 
 @torch.no_grad()
+def _solve_support_coefficients(
+    xb: torch.Tensor,
+    dictionary: torch.Tensor,
+    supports: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Solve least-squares coefficients for per-row supports."""
+    atoms = dictionary[supports]
+    gram = atoms @ atoms.transpose(-1, -2)
+    rhs = (atoms @ xb.unsqueeze(-1)).squeeze(-1)
+    ridge = 1e-6 * torch.eye(
+        supports.shape[1],
+        dtype=gram.dtype,
+        device=gram.device,
+    ).unsqueeze(0)
+    coefs = torch.linalg.solve(gram + ridge, rhs.unsqueeze(-1)).squeeze(-1)
+    residual = xb - torch.bmm(coefs.unsqueeze(1), atoms).squeeze(1)
+    return coefs, residual
+
+
+@torch.no_grad()
+def _candidate_refit_objective(
+    xb: torch.Tensor,
+    dictionary: torch.Tensor,
+    support_prefix: torch.Tensor,
+    candidates: torch.Tensor,
+) -> torch.Tensor:
+    """Exact LS explained energy for adding each candidate to the current support."""
+    batch, top_m = candidates.shape
+    if support_prefix.numel():
+        prefix = support_prefix.unsqueeze(1).expand(batch, top_m, support_prefix.shape[1])
+        supports = torch.cat([prefix, candidates.unsqueeze(-1)], dim=-1)
+    else:
+        supports = candidates.unsqueeze(-1)
+    support_width = supports.shape[-1]
+    atoms = dictionary[supports.reshape(batch * top_m, support_width)]
+    atoms = atoms.view(batch, top_m, support_width, dictionary.shape[1])
+    gram = atoms @ atoms.transpose(-1, -2)
+    rhs = (atoms @ xb[:, None, :, None]).squeeze(-1)
+    ridge = 1e-6 * torch.eye(support_width, dtype=gram.dtype, device=gram.device).view(
+        1, 1, support_width, support_width
+    )
+    coefs = torch.linalg.solve(
+        (gram + ridge).reshape(batch * top_m, support_width, support_width),
+        rhs.reshape(batch * top_m, support_width).unsqueeze(-1),
+    ).reshape(batch, top_m, support_width)
+    return (rhs * coefs).sum(dim=-1)
+
+
+@torch.no_grad()
 def batched_omp(
     x: torch.Tensor,
     dictionary: torch.Tensor,
     num_sparse: int,
     batch_size: int,
+    candidate_top_m: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Orthogonal Matching Pursuit for row vectors."""
+    candidate_top_m = max(1, int(candidate_top_m))
     num_rows = x.shape[0]
     all_idx = torch.empty(num_rows, num_sparse, dtype=torch.long, device=x.device)
     all_coefs = torch.empty(num_rows, num_sparse, dtype=x.dtype, device=x.device)
@@ -353,15 +404,16 @@ def batched_omp(
             corr_abs = (residual @ dictionary.T).abs()
             if step:
                 corr_abs.scatter_(1, supports[:, :step], 0.0)
-            best = corr_abs.argmax(dim=1)
+            if candidate_top_m <= 1:
+                best = corr_abs.argmax(dim=1)
+            else:
+                top_m = min(candidate_top_m, dictionary.shape[0] - step)
+                candidates = corr_abs.topk(top_m, dim=1).indices
+                objective = _candidate_refit_objective(xb, dictionary, supports[:, :step], candidates)
+                best = candidates.gather(1, objective.argmax(dim=1, keepdim=True)).squeeze(1)
             supports[:, step] = best
 
-            atoms = dictionary[supports[:, : step + 1]]
-            gram = atoms @ atoms.transpose(-1, -2)
-            rhs = (atoms @ xb.unsqueeze(-1)).squeeze(-1)
-            ridge = 1e-6 * torch.eye(step + 1, dtype=gram.dtype, device=gram.device).unsqueeze(0)
-            coefs = torch.linalg.solve(gram + ridge, rhs.unsqueeze(-1)).squeeze(-1)
-            residual = xb - torch.bmm(coefs.unsqueeze(1), atoms).squeeze(1)
+            coefs, residual = _solve_support_coefficients(xb, dictionary, supports[:, : step + 1])
             coefs_b[:, : step + 1] = coefs
 
         all_idx[start:stop] = supports
@@ -377,10 +429,12 @@ def batched_shared_support_omp(
     num_sparse: int,
     batch_size: int,
     score_mode: str = "abs",
+    candidate_top_m: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """OMP with one shared support and per-layer coefficients."""
     if not xs or len(xs) != len(dictionaries):
         raise ValueError("xs and dictionaries must be non-empty lists of the same length")
+    candidate_top_m = max(1, int(candidate_top_m))
     score_mode = (score_mode or "abs").strip().lower()
     if score_mode not in {"abs", "l2", "square", "squared"}:
         raise ValueError(f"Unknown shared support score_mode={score_mode!r}")
@@ -411,16 +465,31 @@ def batched_shared_support_omp(
                 score = layer_score if score is None else score + layer_score
             if step:
                 score.scatter_(1, supports[:, :step], 0.0)
-            best = score.argmax(dim=1)
+            if candidate_top_m <= 1:
+                best = score.argmax(dim=1)
+            else:
+                top_m = min(candidate_top_m, dictionaries[0].shape[0] - step)
+                candidates = score.topk(top_m, dim=1).indices
+                objective = None
+                for xb, dictionary in zip(xb_list, dictionaries):
+                    layer_objective = _candidate_refit_objective(
+                        xb,
+                        dictionary,
+                        supports[:, :step],
+                        candidates,
+                    )
+                    objective = layer_objective if objective is None else objective + layer_objective
+                if objective is None:
+                    raise AssertionError("missing shared-support objective")
+                best = candidates.gather(1, objective.argmax(dim=1, keepdim=True)).squeeze(1)
             supports[:, step] = best
 
             for layer_idx, (xb, dictionary) in enumerate(zip(xb_list, dictionaries)):
-                atoms = dictionary[supports[:, : step + 1]]
-                gram = atoms @ atoms.transpose(-1, -2)
-                rhs = (atoms @ xb.unsqueeze(-1)).squeeze(-1)
-                ridge = 1e-6 * torch.eye(step + 1, dtype=gram.dtype, device=gram.device).unsqueeze(0)
-                coefs = torch.linalg.solve(gram + ridge, rhs.unsqueeze(-1)).squeeze(-1)
-                residuals[layer_idx] = xb - torch.bmm(coefs.unsqueeze(1), atoms).squeeze(1)
+                coefs, residuals[layer_idx] = _solve_support_coefficients(
+                    xb,
+                    dictionary,
+                    supports[:, : step + 1],
+                )
                 coefs_by_layer[layer_idx, :, : step + 1] = coefs
 
         all_idx[start:stop] = supports
@@ -995,6 +1064,7 @@ def build_sparse_coded_ple_from_weight(
     index_storage_bits: Optional[int] = None,
     shared_dictionary_over_support_block: bool = False,
     shared_support_score: str = "abs",
+    support_candidate_top_m: int = 1,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -1042,6 +1112,7 @@ def build_sparse_coded_ple_from_weight(
     shared_support_score = (shared_support_score or "abs").strip().lower()
     if shared_support_score not in {"abs", "l2", "square", "squared"}:
         raise ValueError(f"Unknown shared_support_score={shared_support_score!r}")
+    support_candidate_top_m = max(1, int(support_candidate_top_m))
 
     fixed_basis_tensor = (
         make_dct_basis(subdim, start=0, stop=dct_lowband_r, device=device, dtype=torch.float32)
@@ -1125,12 +1196,16 @@ def build_sparse_coded_ple_from_weight(
                 dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
 
                 if verbose:
-                    print(f"  group {group_idx + 1}/{num_groups}: omp s={active_num_sparse}/{num_sparse}")
+                    print(
+                        f"  group {group_idx + 1}/{num_groups}: "
+                        f"omp s={active_num_sparse}/{num_sparse} top_m={support_candidate_top_m}"
+                    )
                 idx, coefs = batched_omp(
                     x_fit,
                     dictionary,
                     num_sparse=active_num_sparse,
                     batch_size=omp_batch,
+                    candidate_top_m=support_candidate_top_m,
                 )
                 if fold_prenorm:
                     coefs = coefs * sigma
@@ -1274,7 +1349,7 @@ def build_sparse_coded_ple_from_weight(
                 if verbose:
                     print(
                         f"    shared-support omp L={len(block_layers)} s={active_num_sparse}/{num_sparse} "
-                        f"score={shared_support_score}"
+                        f"score={shared_support_score} top_m={support_candidate_top_m}"
                     )
                 idx, coefs_by_layer = batched_shared_support_omp(
                     x_fits,
@@ -1282,6 +1357,7 @@ def build_sparse_coded_ple_from_weight(
                     num_sparse=active_num_sparse,
                     batch_size=omp_batch,
                     score_mode=shared_support_score,
+                    candidate_top_m=support_candidate_top_m,
                 )
                 idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):

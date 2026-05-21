@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from experiments.ple_sparse_coding.codec import batched_omp, batched_shared_support_omp
+
+
+def _reconstruct(x: torch.Tensor, dictionary: torch.Tensor, idx: torch.Tensor, coefs: torch.Tensor) -> torch.Tensor:
+    atoms = dictionary[idx]
+    return (coefs.unsqueeze(-1) * atoms).sum(dim=1)
+
+
+def _mse(x: torch.Tensor, recon: torch.Tensor) -> float:
+    return float((x - recon).square().mean().item())
+
+
+def _check_independent() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    dictionary = torch.randn(128, 24, generator=gen)
+    dictionary = dictionary / dictionary.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    x = torch.randn(96, 24, generator=gen)
+
+    idx1, coef1 = batched_omp(x, dictionary, num_sparse=5, batch_size=17, candidate_top_m=1)
+    idx8, coef8 = batched_omp(x, dictionary, num_sparse=5, batch_size=17, candidate_top_m=8)
+
+    err1 = _mse(x, _reconstruct(x, dictionary, idx1, coef1))
+    err8 = _mse(x, _reconstruct(x, dictionary, idx8, coef8))
+    if err8 > err1 + 1e-5:
+        raise AssertionError(f"independent topM refit worsened MSE: top1={err1} top8={err8}")
+
+
+def _check_shared() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(1)
+    dictionaries = []
+    xs = []
+    for _ in range(2):
+        dictionary = torch.randn(96, 20, generator=gen)
+        dictionary = dictionary / dictionary.norm(dim=1, keepdim=True).clamp_min(1e-6)
+        dictionaries.append(dictionary)
+        xs.append(torch.randn(80, 20, generator=gen))
+
+    idx1, coef1 = batched_shared_support_omp(
+        xs,
+        dictionaries,
+        num_sparse=4,
+        batch_size=13,
+        score_mode="l2",
+        candidate_top_m=1,
+    )
+    idx8, coef8 = batched_shared_support_omp(
+        xs,
+        dictionaries,
+        num_sparse=4,
+        batch_size=13,
+        score_mode="l2",
+        candidate_top_m=8,
+    )
+
+    err1 = 0.0
+    err8 = 0.0
+    for layer_idx, (x, dictionary) in enumerate(zip(xs, dictionaries)):
+        err1 += _mse(x, _reconstruct(x, dictionary, idx1, coef1[layer_idx]))
+        err8 += _mse(x, _reconstruct(x, dictionary, idx8, coef8[layer_idx]))
+    if err8 > err1 + 1e-5:
+        raise AssertionError(f"shared topM refit worsened MSE: top1={err1} top8={err8}")
+
+
+def main() -> None:
+    _check_independent()
+    _check_shared()
+    print("PLE support topM validation passed")
+
+
+if __name__ == "__main__":
+    main()
