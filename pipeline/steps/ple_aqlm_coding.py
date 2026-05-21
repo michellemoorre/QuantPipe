@@ -77,8 +77,11 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     pv_tune_seq_len = int(config.get("pv_tune_seq_len", 512))
     pv_tune_batch_size = int(config.get("pv_tune_batch_size", 1))
     pv_tune_eval_batches = int(config.get("pv_tune_eval_batches", 4))
+    pv_tune_heldout_batches = int(config.get("pv_tune_heldout_batches", pv_tune_eval_batches))
     pv_tune_log_every = int(config.get("pv_tune_log_every", 10))
     pv_tune_text_add_special_tokens = _config_bool(config, "pv_tune_text_add_special_tokens", False)
+    pv_tune_eval_storage_dtypes = str(config.get("pv_tune_eval_storage_dtypes", "bfloat16,float16"))
+    pv_tune_final_codebook_dtype = str(config.get("pv_tune_final_codebook_dtype", "compute_dtype"))
 
     row_weighting = str(config.get("row_weighting", "none"))
     row_weight_view_file = config.get("row_weight_view_file")
@@ -242,6 +245,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
             input_ids_key=pv_tune_input_ids_key,
             max_records=pv_tune_max_records,
             max_batches=pv_tune_max_batches,
+            heldout_batches=pv_tune_heldout_batches,
             seq_len=pv_tune_seq_len,
             batch_size=pv_tune_batch_size,
             steps=pv_tune_steps,
@@ -251,6 +255,8 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
             eval_batches=pv_tune_eval_batches,
             log_every=pv_tune_log_every,
             text_add_special_tokens=pv_tune_text_add_special_tokens,
+            eval_storage_dtypes=pv_tune_eval_storage_dtypes,
+            final_codebook_dtype=pv_tune_final_codebook_dtype,
             torch=torch,
         )
 
@@ -350,9 +356,12 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "pv_tune_prompt_file": str(pv_tune_prompt_file) if pv_tune_prompt_file is not None else None,
         "pv_tune_max_records": pv_tune_max_records,
         "pv_tune_max_batches": pv_tune_max_batches,
+        "pv_tune_heldout_batches": pv_tune_heldout_batches,
         "pv_tune_seq_len": pv_tune_seq_len,
         "pv_tune_batch_size": pv_tune_batch_size,
         "pv_tune_eval_batches": pv_tune_eval_batches,
+        "pv_tune_eval_storage_dtypes": pv_tune_eval_storage_dtypes,
+        "pv_tune_final_codebook_dtype": pv_tune_final_codebook_dtype,
         "pv_tune_stats": pv_tune_stats,
         "original_dtype": str(original_dtype),
         "original_bytes": int(original_bytes),
@@ -396,6 +405,7 @@ def _pv_tune_clean_aqlm_codebooks(
     input_ids_key: str,
     max_records: int,
     max_batches: int,
+    heldout_batches: int,
     seq_len: int,
     batch_size: int,
     steps: int,
@@ -405,6 +415,8 @@ def _pv_tune_clean_aqlm_codebooks(
     eval_batches: int,
     log_every: int,
     text_add_special_tokens: bool,
+    eval_storage_dtypes: str,
+    final_codebook_dtype: str,
     torch: Any,
 ) -> dict[str, Any]:
     if int(steps) <= 0:
@@ -428,6 +440,9 @@ def _pv_tune_clean_aqlm_codebooks(
         text_add_special_tokens=text_add_special_tokens,
         torch=torch,
     )
+    requested_train_batches = max(0, int(max_batches))
+    requested_heldout_batches = max(0, int(heldout_batches))
+    requested_total_batches = requested_train_batches + requested_heldout_batches
     batches = list(
         _iter_objective_token_batches(
             token_ids,
@@ -436,10 +451,23 @@ def _pv_tune_clean_aqlm_codebooks(
             torch=torch,
         )
     )
-    if int(max_batches) > 0:
-        batches = batches[: int(max_batches)]
+    if requested_total_batches > 0:
+        batches = batches[:requested_total_batches]
     if not batches:
         raise RuntimeError("PV tuning token source produced no full token batches")
+    if requested_train_batches > 0:
+        train_batches = batches[:requested_train_batches]
+        heldout_eval_source = batches[requested_train_batches:]
+    else:
+        train_batches = batches
+        heldout_eval_source = []
+    if not train_batches:
+        raise RuntimeError("PV tuning has no train batches after split")
+    if not heldout_eval_source:
+        heldout_eval_source = train_batches[: max(1, min(int(eval_batches), len(train_batches)))]
+    eval_count = max(1, min(int(eval_batches), len(train_batches)))
+    train_eval_batches = train_batches[:eval_count]
+    heldout_eval_batches = heldout_eval_source[: max(1, min(int(eval_batches), len(heldout_eval_source)))]
 
     device = torch.device(str(device))
     old_use_cache = getattr(model.config, "use_cache", None) if hasattr(model, "config") else None
@@ -447,12 +475,18 @@ def _pv_tune_clean_aqlm_codebooks(
     init_buffer = compressed.codebooks.detach().to(device=device, dtype=torch.float32).clone()
     param = torch.nn.Parameter(init_buffer.clone(), requires_grad=True)
     trainable_params = int(param.numel())
+    restore_dtype = _resolve_pv_codebook_dtype(
+        final_codebook_dtype,
+        compute_dtype=compressed.compute_dtype,
+        torch=torch,
+    )
 
     log.info(
         "PV tuning clean AQLM PLE codebooks: "
         f"steps={int(steps)} lr={float(lr)} l2={float(l2)} tau={float(tau)} "
-        f"batches={len(batches)} seq_len={int(seq_len)} batch_size={int(batch_size)} "
-        f"trainable_params={trainable_params}"
+        f"train_batches={len(train_batches)} heldout_batches={len(heldout_eval_source)} "
+        f"seq_len={int(seq_len)} batch_size={int(batch_size)} "
+        f"trainable_params={trainable_params} final_dtype={restore_dtype}"
     )
 
     for model_param in model.parameters():
@@ -469,25 +503,36 @@ def _pv_tune_clean_aqlm_codebooks(
             model.config.use_cache = False
         model.eval()
         setattr(owner, attr, compressed)
-        initial_eval = _pv_eval_clean_aqlm_kl(
+        initial_train_eval = _pv_eval_clean_aqlm_kl(
             model=model,
             owner=owner,
             attr=attr,
             original_embedding=original_embedding,
             compressed=compressed,
-            batches=batches[: max(1, min(int(eval_batches), len(batches)))],
+            batches=train_eval_batches,
+            device=device,
+            tau=float(tau),
+            torch=torch,
+        )
+        initial_heldout_eval = _pv_eval_clean_aqlm_kl(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            batches=heldout_eval_batches,
             device=device,
             tau=float(tau),
             torch=torch,
         )
         log.info(
             "PV tuning initial eval: "
-            f"kl_mean={initial_eval['kl_mean']:.6f} kl_p95={initial_eval['kl_p95']:.6f} "
-            f"positions={initial_eval['positions']}"
+            f"train_kl={initial_train_eval['kl_mean']:.6f}/{initial_train_eval['kl_p95']:.6f} "
+            f"heldout_kl={initial_heldout_eval['kl_mean']:.6f}/{initial_heldout_eval['kl_p95']:.6f}"
         )
 
         for step_idx in range(1, int(steps) + 1):
-            batch_cpu = batches[(step_idx - 1) % len(batches)]
+            batch_cpu = train_batches[(step_idx - 1) % len(train_batches)]
             input_ids = batch_cpu.to(device=device)
             attention_mask = torch.ones_like(input_ids, device=device)
             optimizer.zero_grad(set_to_none=True)
@@ -547,13 +592,24 @@ def _pv_tune_clean_aqlm_codebooks(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        final_eval = _pv_eval_clean_aqlm_kl(
+        final_train_eval = _pv_eval_clean_aqlm_kl(
             model=model,
             owner=owner,
             attr=attr,
             original_embedding=original_embedding,
             compressed=compressed,
-            batches=batches[: max(1, min(int(eval_batches), len(batches)))],
+            batches=train_eval_batches,
+            device=device,
+            tau=float(tau),
+            torch=torch,
+        )
+        final_heldout_eval = _pv_eval_clean_aqlm_kl(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            batches=heldout_eval_batches,
             device=device,
             tau=float(tau),
             torch=torch,
@@ -563,9 +619,30 @@ def _pv_tune_clean_aqlm_codebooks(
             codebook_delta_rms = float(final_delta.square().mean().sqrt().item())
             codebook_delta_max = float(final_delta.abs().max().item())
             codebook_l2_sum = float(final_delta.square().sum().item())
+            dtype_survival = _pv_codebook_delta_survival(
+                tuned=compressed.codebooks.detach(),
+                init=init_buffer,
+                dtype_names=eval_storage_dtypes,
+                compute_dtype=compressed.compute_dtype,
+                torch=torch,
+            )
+        storage_dtype_evals = _pv_eval_storage_dtype_copies(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            tuned_codebooks=compressed.codebooks.detach(),
+            dtype_names=eval_storage_dtypes,
+            batches=heldout_eval_batches,
+            device=device,
+            tau=float(tau),
+            torch=torch,
+        )
         log.info(
             "PV tuning final eval: "
-            f"kl_mean={final_eval['kl_mean']:.6f} kl_p95={final_eval['kl_p95']:.6f} "
+            f"train_kl={final_train_eval['kl_mean']:.6f}/{final_train_eval['kl_p95']:.6f} "
+            f"heldout_kl={final_heldout_eval['kl_mean']:.6f}/{final_heldout_eval['kl_p95']:.6f} "
             f"delta_rms={codebook_delta_rms:.6e}"
         )
         return {
@@ -573,22 +650,31 @@ def _pv_tune_clean_aqlm_codebooks(
             "skipped": False,
             "source": source_snapshot,
             "batches": int(len(batches)),
+            "train_batches": int(len(train_batches)),
+            "heldout_batches": int(len(heldout_eval_source)),
             "steps": int(steps),
             "lr": float(lr),
             "l2": float(l2),
             "tau": float(tau),
+            "final_codebook_dtype": str(restore_dtype),
             "trainable_params": trainable_params,
-            "initial_eval": initial_eval,
-            "final_eval": final_eval,
+            "initial_train_eval": initial_train_eval,
+            "initial_heldout_eval": initial_heldout_eval,
+            "final_train_eval_live": final_train_eval,
+            "final_heldout_eval_live": final_heldout_eval,
+            "storage_dtype_evals": storage_dtype_evals,
+            "dtype_survival": dtype_survival,
             "history": history,
             "codebook_delta_rms": codebook_delta_rms,
             "codebook_delta_max": codebook_delta_max,
             "codebook_l2_sum": codebook_l2_sum,
         }
     finally:
-        if isinstance(getattr(compressed, "codebooks", None), torch.nn.Parameter):
-            restored = compressed.codebooks.detach().to(dtype=compressed.compute_dtype).contiguous()
+        current_codebooks = getattr(compressed, "codebooks", None)
+        if current_codebooks is not None:
+            restored = current_codebooks.detach().to(dtype=restore_dtype).contiguous()
             compressed._parameters.pop("codebooks", None)
+            compressed._buffers.pop("codebooks", None)
             compressed.register_buffer("codebooks", restored, persistent=True)
         compressed.to(device)
         setattr(owner, attr, original_embedding)
@@ -596,6 +682,109 @@ def _pv_tune_clean_aqlm_codebooks(
             model.config.use_cache = old_use_cache
         if was_training:
             model.train()
+
+
+def _pv_eval_storage_dtype_copies(
+    *,
+    model: Any,
+    owner: Any,
+    attr: str,
+    original_embedding: Any,
+    compressed: Any,
+    tuned_codebooks: Any,
+    dtype_names: str,
+    batches: list[Any],
+    device: Any,
+    tau: float,
+    torch: Any,
+) -> dict[str, Any]:
+    original_codebooks = getattr(compressed, "codebooks")
+    out: dict[str, Any] = {}
+    for dtype_name in _pv_dtype_names(dtype_names):
+        dtype = _resolve_pv_codebook_dtype(dtype_name, compute_dtype=compressed.compute_dtype, torch=torch)
+        key = str(dtype).removeprefix("torch.")
+        compressed._parameters.pop("codebooks", None)
+        compressed._buffers.pop("codebooks", None)
+        compressed.register_buffer(
+            "codebooks",
+            tuned_codebooks.detach().to(device=device, dtype=dtype).contiguous(),
+            persistent=True,
+        )
+        try:
+            out[key] = _pv_eval_clean_aqlm_kl(
+                model=model,
+                owner=owner,
+                attr=attr,
+                original_embedding=original_embedding,
+                compressed=compressed,
+                batches=batches,
+                device=device,
+                tau=float(tau),
+                torch=torch,
+            )
+        finally:
+            compressed._buffers.pop("codebooks", None)
+            compressed.register_parameter("codebooks", original_codebooks)
+    setattr(owner, attr, compressed)
+    return out
+
+
+def _pv_codebook_delta_survival(
+    *,
+    tuned: Any,
+    init: Any,
+    dtype_names: str,
+    compute_dtype: Any,
+    torch: Any,
+) -> dict[str, Any]:
+    delta = tuned.detach().float() - init.detach().float()
+    denom = delta.norm().clamp_min(1.0e-12)
+    out: dict[str, Any] = {
+        "float32_live": {
+            "survival_norm": 1.0,
+            "changed_frac": float((delta != 0).float().mean().item()),
+            "delta_rms": float(delta.square().mean().sqrt().item()),
+            "delta_max": float(delta.abs().max().item()),
+        }
+    }
+    for dtype_name in _pv_dtype_names(dtype_names):
+        dtype = _resolve_pv_codebook_dtype(dtype_name, compute_dtype=compute_dtype, torch=torch)
+        key = str(dtype).removeprefix("torch.")
+        tuned_q = tuned.detach().to(dtype=dtype)
+        init_q = init.detach().to(dtype=dtype)
+        delta_q = tuned_q.float() - init_q.float()
+        out[key] = {
+            "survival_norm": float((delta_q.norm() / denom).item()),
+            "changed_frac": float((tuned_q != init_q).float().mean().item()),
+            "delta_rms": float(delta_q.square().mean().sqrt().item()),
+            "delta_max": float(delta_q.abs().max().item()),
+        }
+    return out
+
+
+def _pv_dtype_names(value: str) -> list[str]:
+    names = [part.strip() for part in str(value or "").split(",") if part.strip()]
+    return names or ["bfloat16", "float16"]
+
+
+def _resolve_pv_codebook_dtype(value: Any, *, compute_dtype: Any, torch: Any) -> Any:
+    normalized = str(value or "compute_dtype").strip().lower().removeprefix("torch.")
+    if normalized in {"", "default", "compute", "compute_dtype"}:
+        return compute_dtype
+    aliases = {
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "fp16": "float16",
+        "float16": "float16",
+        "half": "float16",
+        "fp32": "float32",
+        "float32": "float32",
+    }
+    attr = aliases.get(normalized, normalized)
+    dtype = getattr(torch, attr, None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unknown PV codebook dtype: {value!r}")
+    return dtype
 
 
 def _pv_eval_clean_aqlm_kl(

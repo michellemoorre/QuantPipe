@@ -51,13 +51,16 @@ PV_TUNE_PROMPT_FILE_VALUE="${PV_TUNE_PROMPT_FILE:-}"
 PV_TUNE_TEXT_FILE_VALUE="${PV_TUNE_TEXT_FILE:-/workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl}"
 PV_TUNE_MAX_RECORDS_VALUE="${PV_TUNE_MAX_RECORDS:-256}"
 PV_TUNE_MAX_BATCHES_VALUE="${PV_TUNE_MAX_BATCHES:-16}"
+PV_TUNE_HELDOUT_BATCHES_VALUE="${PV_TUNE_HELDOUT_BATCHES:-4}"
 PV_TUNE_SEQ_LEN_VALUE="${PV_TUNE_SEQ_LEN:-512}"
 PV_TUNE_BATCH_SIZE_VALUE="${PV_TUNE_BATCH_SIZE:-1}"
 PV_TUNE_EVAL_BATCHES_VALUE="${PV_TUNE_EVAL_BATCHES:-4}"
 PV_TUNE_LOG_EVERY_VALUE="${PV_TUNE_LOG_EVERY:-10}"
+PV_TUNE_EVAL_STORAGE_DTYPES_VALUE="${PV_TUNE_EVAL_STORAGE_DTYPES:-bfloat16,float16}"
+PV_TUNE_FINAL_CODEBOOK_DTYPE_VALUE="${PV_TUNE_FINAL_CODEBOOK_DTYPE:-compute_dtype}"
 CANDIDATES_VALUE="${CANDIDATES:-g8_k128_m1_greedy}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_METRIC_IDENTITY_MIX_VALUE" "$OBJECTIVE_WEIGHT_SHARDS_VALUE" "$OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE" "$OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" "$PV_TUNE_VALUE" "$PV_TUNE_STEPS_VALUE" "$PV_TUNE_LR_VALUE" "$PV_TUNE_L2_VALUE" "$PV_TUNE_TAU_VALUE" "$PV_TUNE_PROFILE_VALUE" "$PV_TUNE_PROMPT_FILE_VALUE" "$PV_TUNE_TEXT_FILE_VALUE" "$PV_TUNE_MAX_RECORDS_VALUE" "$PV_TUNE_MAX_BATCHES_VALUE" "$PV_TUNE_SEQ_LEN_VALUE" "$PV_TUNE_BATCH_SIZE_VALUE" "$PV_TUNE_EVAL_BATCHES_VALUE" "$PV_TUNE_LOG_EVERY_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_METRIC_IDENTITY_MIX_VALUE" "$OBJECTIVE_WEIGHT_SHARDS_VALUE" "$OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE" "$OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" "$PV_TUNE_VALUE" "$PV_TUNE_STEPS_VALUE" "$PV_TUNE_LR_VALUE" "$PV_TUNE_L2_VALUE" "$PV_TUNE_TAU_VALUE" "$PV_TUNE_PROFILE_VALUE" "$PV_TUNE_PROMPT_FILE_VALUE" "$PV_TUNE_TEXT_FILE_VALUE" "$PV_TUNE_MAX_RECORDS_VALUE" "$PV_TUNE_MAX_BATCHES_VALUE" "$PV_TUNE_HELDOUT_BATCHES_VALUE" "$PV_TUNE_SEQ_LEN_VALUE" "$PV_TUNE_BATCH_SIZE_VALUE" "$PV_TUNE_EVAL_BATCHES_VALUE" "$PV_TUNE_LOG_EVERY_VALUE" "$PV_TUNE_EVAL_STORAGE_DTYPES_VALUE" "$PV_TUNE_FINAL_CODEBOOK_DTYPE_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -112,10 +115,13 @@ pv_tune_prompt_file = sys.argv[46]
 pv_tune_text_file = sys.argv[47]
 pv_tune_max_records = int(sys.argv[48])
 pv_tune_max_batches = int(sys.argv[49])
-pv_tune_seq_len = int(sys.argv[50])
-pv_tune_batch_size = int(sys.argv[51])
-pv_tune_eval_batches = int(sys.argv[52])
-pv_tune_log_every = int(sys.argv[53])
+pv_tune_heldout_batches = int(sys.argv[50])
+pv_tune_seq_len = int(sys.argv[51])
+pv_tune_batch_size = int(sys.argv[52])
+pv_tune_eval_batches = int(sys.argv[53])
+pv_tune_log_every = int(sys.argv[54])
+pv_tune_eval_storage_dtypes = sys.argv[55]
+pv_tune_final_codebook_dtype = sys.argv[56]
 
 candidates = [
     ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
@@ -153,7 +159,8 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
         pv_lr_tag = str(pv_tune_lr).replace(".", "p").replace("-", "m")
         pv_l2_tag = str(pv_tune_l2).replace(".", "p").replace("-", "m")
         pv_tau_tag = str(pv_tune_tau).replace(".", "p").replace("-", "m")
-        pv_tag = f"_pv{pv_tune_steps}_lr{pv_lr_tag}_l2{pv_l2_tag}_tau{pv_tau_tag}"
+        pv_dtype_tag = pv_tune_final_codebook_dtype.replace(".", "p").replace("-", "m")
+        pv_tag = f"_pv{pv_tune_steps}_lr{pv_lr_tag}_l2{pv_l2_tag}_tau{pv_tau_tag}_cb{pv_dtype_tag}"
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
         f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
@@ -242,10 +249,13 @@ ple_aqlm_coding:
     pv_tune_text_file: {pv_tune_text_file}
     pv_tune_max_records: {pv_tune_max_records}
     pv_tune_max_batches: {pv_tune_max_batches}
+    pv_tune_heldout_batches: {pv_tune_heldout_batches}
     pv_tune_seq_len: {pv_tune_seq_len}
     pv_tune_batch_size: {pv_tune_batch_size}
     pv_tune_eval_batches: {pv_tune_eval_batches}
     pv_tune_log_every: {pv_tune_log_every}
+    pv_tune_eval_storage_dtypes: {pv_tune_eval_storage_dtypes}
+    pv_tune_final_codebook_dtype: {pv_tune_final_codebook_dtype}
     reconstruction_sample_tokens: 2048
     save_payload: {str(save_payload).lower()}
     verbose: {str(verbose).lower()}
