@@ -64,6 +64,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     support_search_method = str(config.get("support_search_method", "omp"))
     support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
     ols_candidate_chunk = int(config.get("ols_candidate_chunk", 1024))
+    support_swap_sweeps = int(config.get("support_swap_sweeps", 0))
+    support_swap_top_m = int(config.get("support_swap_top_m", support_candidate_top_m))
     dictionary_refit_iters = int(config.get("dictionary_refit_iters", 0))
     dictionary_refit_batch = int(config.get("dictionary_refit_batch", omp_batch))
     dictionary_residual_refresh_fraction = float(config.get("dictionary_residual_refresh_fraction", 0.0))
@@ -139,6 +141,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"support_search={support_search_method} "
         f"support_top_m={support_candidate_top_m} "
         f"ols_chunk={ols_candidate_chunk} "
+        f"support_swap_sweeps={support_swap_sweeps} "
+        f"support_swap_top_m={support_swap_top_m} "
         f"residual_refresh={dictionary_residual_refresh_fraction:g} "
         f"residual_refresh_iters={dictionary_residual_refresh_iters} "
         f"residual_refresh_method={dictionary_residual_refresh_method} "
@@ -220,6 +224,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         support_search_method=support_search_method,
         support_candidate_top_m=support_candidate_top_m,
         ols_candidate_chunk=ols_candidate_chunk,
+        support_swap_sweeps=support_swap_sweeps,
+        support_swap_top_m=support_swap_top_m,
         dictionary_residual_refresh_fraction=dictionary_residual_refresh_fraction,
         dictionary_residual_refresh_batch=dictionary_residual_refresh_batch,
         dictionary_residual_refresh_iters=dictionary_residual_refresh_iters,
@@ -330,6 +336,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "support_search_method": support_search_method,
         "support_candidate_top_m": support_candidate_top_m,
         "ols_candidate_chunk": ols_candidate_chunk,
+        "support_swap_sweeps": support_swap_sweeps,
+        "support_swap_top_m": support_swap_top_m,
         "dictionary_residual_refresh_fraction": dictionary_residual_refresh_fraction,
         "dictionary_residual_refresh_batch": dictionary_residual_refresh_batch,
         "dictionary_residual_refresh_iters": dictionary_residual_refresh_iters,

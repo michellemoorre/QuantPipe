@@ -584,6 +584,7 @@ def _refresh_dictionary_from_residuals(
     diversity_strength: float = 0.5,
     seed: int = 0,
     sample_weight: Optional[torch.Tensor] = None,
+    objective_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Replace least-used atoms with high-error residual directions."""
     replace_fraction = float(replace_fraction)
@@ -606,6 +607,14 @@ def _refresh_dictionary_from_residuals(
         if weights_fit.numel() != x_fit.shape[0]:
             raise ValueError(f"sample_weight has {weights_fit.numel()} rows, expected {x_fit.shape[0]}")
         weights_fit = weights_fit.clamp_min(1.0e-8)
+    objective_weight_fit = None
+    if objective_weight is not None:
+        objective_weight_fit = objective_weight.to(device=x_fit.device, dtype=torch.float32).flatten()
+        if objective_weight_fit.numel() != x_fit.shape[1]:
+            raise ValueError(
+                f"objective_weight has {objective_weight_fit.numel()} coords, expected {x_fit.shape[1]}"
+            )
+        objective_weight_fit = objective_weight_fit.clamp_min(1.0e-8)
     num_rows = int(x_fit.shape[0])
     num_atoms = int(dictionary_fit.shape[0])
     atom_dim = int(dictionary_fit.shape[1])
@@ -623,11 +632,15 @@ def _refresh_dictionary_from_residuals(
         residual = x_fit[start:stop] - recon
         block_residual_norm = residual.square().sum(dim=1)
         residual_norm[start:stop] = block_residual_norm
+        if objective_weight_fit is None:
+            block_residual_score = block_residual_norm
+        else:
+            block_residual_score = (residual.square() * objective_weight_fit.unsqueeze(0)).sum(dim=1)
         if weights_fit is None:
             block_weight = torch.ones(stop - start, dtype=torch.float32, device=x_fit.device)
         else:
             block_weight = weights_fit[start:stop]
-        residual_score[start:stop] = block_residual_norm * block_weight
+        residual_score[start:stop] = block_residual_score * block_weight
         usage.index_add_(0, idx.reshape(-1), block_weight[:, None].expand_as(idx).reshape(-1))
 
     replace_atoms = usage.argsort()[:n_replace]
@@ -679,6 +692,7 @@ def _refresh_dictionary_from_residuals(
         "enabled": True,
         "method": method,
         "replace_fraction": replace_fraction,
+        "objective_weighted_score": objective_weight_fit is not None,
         "num_atoms": num_atoms,
         "num_replaced": int(n_replace),
         "source_pool_size": int(pool_size),
@@ -957,6 +971,46 @@ def _candidate_refit_objective(
 
 
 @torch.no_grad()
+def _resolve_support_objective(
+    xb: torch.Tensor,
+    dictionary: torch.Tensor,
+    supports: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resolve LS coefficients and explained energy for a complete support."""
+    if supports.numel() == 0 or supports.shape[1] == 0:
+        coefs = torch.empty(supports.shape[0], 0, dtype=xb.dtype, device=xb.device)
+        objective = torch.zeros(supports.shape[0], dtype=xb.dtype, device=xb.device)
+        return coefs, xb, objective
+    coefs, residual = _solve_support_coefficients(xb, dictionary, supports)
+    objective = xb.square().sum(dim=1) - residual.square().sum(dim=1)
+    return coefs, residual, objective
+
+
+@torch.no_grad()
+def _resolve_shared_support(
+    xb_list: Sequence[torch.Tensor],
+    dictionaries: Sequence[torch.Tensor],
+    supports: torch.Tensor,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+    """Resolve per-layer coefficients/residuals for one shared support."""
+    if len(xb_list) != len(dictionaries):
+        raise ValueError("xb_list and dictionaries must have matching length")
+    num_layers = len(xb_list)
+    batch = supports.shape[0]
+    support_width = supports.shape[1]
+    coefs_by_layer = torch.zeros(num_layers, batch, support_width, dtype=xb_list[0].dtype, device=xb_list[0].device)
+    residuals: list[torch.Tensor] = []
+    objective = torch.zeros(batch, dtype=xb_list[0].dtype, device=xb_list[0].device)
+    for layer_idx, (xb, dictionary) in enumerate(zip(xb_list, dictionaries)):
+        coefs, residual, layer_objective = _resolve_support_objective(xb, dictionary, supports)
+        if support_width:
+            coefs_by_layer[layer_idx] = coefs
+        residuals.append(residual)
+        objective = objective + layer_objective
+    return coefs_by_layer, residuals, objective
+
+
+@torch.no_grad()
 def _candidate_ols_gain_chunk(
     residual: torch.Tensor,
     dictionary: torch.Tensor,
@@ -1028,6 +1082,129 @@ def _select_ols_greedy_candidates(
 
 
 @torch.no_grad()
+def _select_refit_topm_shared_candidate(
+    *,
+    xb_list: Sequence[torch.Tensor],
+    residuals: Sequence[torch.Tensor],
+    dictionaries: Sequence[torch.Tensor],
+    dictionary_norms: Sequence[torch.Tensor],
+    support_prefix: torch.Tensor,
+    score_mode: str,
+    candidate_top_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select a shared-support candidate via cheap score then exact LS refit."""
+    if not xb_list or len(xb_list) != len(residuals) or len(xb_list) != len(dictionaries):
+        raise ValueError("xb_list, residuals and dictionaries must be non-empty matching sequences")
+    score = None
+    for residual, dictionary, dictionary_norm in zip(residuals, dictionaries, dictionary_norms):
+        corr_abs = (residual @ dictionary.T).abs()
+        if score_mode in {"l2", "square", "squared"}:
+            layer_score = corr_abs.square() / dictionary_norm.unsqueeze(0)
+        else:
+            layer_score = corr_abs / dictionary_norm.sqrt().unsqueeze(0)
+        score = layer_score if score is None else score + layer_score
+    if score is None:
+        raise AssertionError("missing shared-support score")
+    if support_prefix.numel():
+        score.scatter_(1, support_prefix, -torch.inf)
+    top_m = min(max(1, int(candidate_top_m)), dictionaries[0].shape[0] - support_prefix.shape[1])
+    candidates = score.topk(top_m, dim=1).indices
+    objective = None
+    for xb, dictionary in zip(xb_list, dictionaries):
+        layer_objective = _candidate_refit_objective(
+            xb,
+            dictionary,
+            support_prefix,
+            candidates,
+        )
+        objective = layer_objective if objective is None else objective + layer_objective
+    if objective is None:
+        raise AssertionError("missing shared-support objective")
+    best_local = objective.argmax(dim=1, keepdim=True)
+    best = candidates.gather(1, best_local).squeeze(1)
+    best_objective = objective.gather(1, best_local).squeeze(1)
+    return best, best_objective
+
+
+@torch.no_grad()
+def _refine_shared_support_swaps(
+    *,
+    xb_list: Sequence[torch.Tensor],
+    dictionaries: Sequence[torch.Tensor],
+    dictionary_norms: Sequence[torch.Tensor],
+    supports: torch.Tensor,
+    score_mode: str,
+    candidate_top_m: int,
+    num_sweeps: int,
+    use_ols_candidates: bool,
+    ols_candidate_chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Swap-descent refinement for shared support.
+
+    Greedy OMP can lock in an early atom that is locally attractive but bad for
+    the final shared support. This pass removes one selected atom at a time,
+    proposes a replacement, and accepts it only if the exact per-layer LS
+    objective improves for that row.
+    """
+    supports = supports.clone()
+    coefs_by_layer, residuals, current_objective = _resolve_shared_support(xb_list, dictionaries, supports)
+    num_sweeps = max(0, int(num_sweeps))
+    if num_sweeps <= 0 or supports.shape[1] <= 1:
+        return supports, coefs_by_layer
+
+    for _ in range(num_sweeps):
+        sweep_changed = False
+        for slot in range(supports.shape[1]):
+            prefix = torch.cat([supports[:, :slot], supports[:, slot + 1 :]], dim=1)
+            _, prefix_residuals, _ = _resolve_shared_support(xb_list, dictionaries, prefix)
+            if use_ols_candidates:
+                best = _select_ols_greedy_candidates(
+                    residuals=list(prefix_residuals),
+                    dictionaries=list(dictionaries),
+                    dictionary_norms=list(dictionary_norms),
+                    support_prefix=prefix,
+                    candidate_chunk=ols_candidate_chunk,
+                )
+                candidate_objective = None
+                candidates = best.unsqueeze(1)
+                for xb, dictionary in zip(xb_list, dictionaries):
+                    layer_objective = _candidate_refit_objective(
+                        xb,
+                        dictionary,
+                        prefix,
+                        candidates,
+                    ).squeeze(1)
+                    candidate_objective = (
+                        layer_objective if candidate_objective is None else candidate_objective + layer_objective
+                    )
+                if candidate_objective is None:
+                    raise AssertionError("missing swap objective")
+            else:
+                best, candidate_objective = _select_refit_topm_shared_candidate(
+                    xb_list=xb_list,
+                    residuals=prefix_residuals,
+                    dictionaries=dictionaries,
+                    dictionary_norms=dictionary_norms,
+                    support_prefix=prefix,
+                    score_mode=score_mode,
+                    candidate_top_m=candidate_top_m,
+                )
+            improve = candidate_objective > (current_objective + 1.0e-6)
+            if improve.any():
+                supports[improve, slot] = best[improve]
+                coefs_by_layer, residuals, current_objective = _resolve_shared_support(
+                    xb_list,
+                    dictionaries,
+                    supports,
+                )
+                sweep_changed = True
+        if not sweep_changed:
+            break
+
+    return supports, coefs_by_layer
+
+
+@torch.no_grad()
 def batched_omp(
     x: torch.Tensor,
     dictionary: torch.Tensor,
@@ -1044,13 +1221,22 @@ def batched_omp(
     if support_search_method not in {
         "omp",
         "refit_topm",
+        "refit_topm_swap",
+        "swap",
         "ols",
         "ols_greedy",
+        "ols_swap",
         "schur",
         "schur_greedy",
+        "schur_swap",
         "summed_schur",
+        "summed_schur_swap",
     }:
         raise ValueError(f"Unknown support_search_method={support_search_method!r}")
+    if support_search_method in {"refit_topm_swap", "swap"}:
+        support_search_method = "refit_topm"
+    elif support_search_method in {"ols_swap", "schur_swap", "summed_schur_swap"}:
+        support_search_method = "summed_schur"
     use_ols = support_search_method in {"ols", "ols_greedy", "schur", "schur_greedy", "summed_schur"}
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
     if objective_weight is not None:
@@ -1124,6 +1310,8 @@ def batched_shared_support_omp(
     objective_weights: Optional[list[Optional[torch.Tensor]]] = None,
     support_search_method: str = "omp",
     ols_candidate_chunk: int = 1024,
+    support_swap_sweeps: int = 0,
+    support_swap_top_m: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """OMP with one shared support and per-layer coefficients."""
     if not xs or len(xs) != len(dictionaries):
@@ -1133,9 +1321,38 @@ def batched_shared_support_omp(
     if score_mode not in {"abs", "l2", "square", "squared"}:
         raise ValueError(f"Unknown shared support score_mode={score_mode!r}")
     support_search_method = (support_search_method or "omp").strip().lower()
-    if support_search_method not in {"omp", "refit_topm", "ols", "ols_greedy", "summed_schur", "schur"}:
+    if support_search_method not in {
+        "omp",
+        "refit_topm",
+        "refit_topm_swap",
+        "swap",
+        "ols",
+        "ols_greedy",
+        "ols_swap",
+        "summed_schur",
+        "summed_schur_swap",
+        "schur",
+        "schur_swap",
+    }:
         raise ValueError(f"Unknown shared support_search_method={support_search_method!r}")
-    use_ols = support_search_method in {"ols", "ols_greedy", "summed_schur", "schur"}
+    swap_method = support_search_method in {
+        "refit_topm_swap",
+        "swap",
+        "ols_swap",
+        "summed_schur_swap",
+        "schur_swap",
+    }
+    if support_search_method in {"refit_topm_swap", "swap"}:
+        base_search_method = "refit_topm"
+    elif support_search_method in {"ols_swap", "summed_schur_swap", "schur_swap"}:
+        base_search_method = "summed_schur"
+    else:
+        base_search_method = support_search_method
+    support_swap_sweeps = max(0, int(support_swap_sweeps))
+    if swap_method and support_swap_sweeps <= 0:
+        support_swap_sweeps = 1
+    support_swap_top_m = max(1, int(support_swap_top_m or candidate_top_m))
+    use_ols = base_search_method in {"ols", "ols_greedy", "summed_schur", "schur"}
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
     if objective_weights is None:
         objective_weights = [None for _ in xs]
@@ -1224,6 +1441,19 @@ def batched_shared_support_omp(
                     supports[:, : step + 1],
                 )
                 coefs_by_layer[layer_idx, :, : step + 1] = coefs
+
+        if support_swap_sweeps:
+            supports, coefs_by_layer = _refine_shared_support_swaps(
+                xb_list=xb_list,
+                dictionaries=objective_dictionaries,
+                dictionary_norms=dictionary_norms,
+                supports=supports,
+                score_mode=score_mode,
+                candidate_top_m=support_swap_top_m,
+                num_sweeps=support_swap_sweeps,
+                use_ols_candidates=use_ols,
+                ols_candidate_chunk=ols_candidate_chunk,
+            )
 
         all_idx[start:stop] = supports
         all_coefs[:, start:stop] = coefs_by_layer
@@ -2053,6 +2283,8 @@ def build_sparse_coded_ple_from_weight(
     support_search_method: str = "omp",
     support_candidate_top_m: int = 1,
     ols_candidate_chunk: int = 1024,
+    support_swap_sweeps: int = 0,
+    support_swap_top_m: Optional[int] = None,
     dictionary_residual_refresh_fraction: float = 0.0,
     dictionary_residual_refresh_batch: Optional[int] = None,
     dictionary_residual_refresh_iters: int = 1,
@@ -2133,15 +2365,22 @@ def build_sparse_coded_ple_from_weight(
     if support_search_method not in {
         "omp",
         "refit_topm",
+        "refit_topm_swap",
+        "swap",
         "ols",
         "ols_greedy",
+        "ols_swap",
         "schur",
         "schur_greedy",
+        "schur_swap",
         "summed_schur",
+        "summed_schur_swap",
     }:
         raise ValueError(f"Unknown support_search_method={support_search_method!r}")
     support_candidate_top_m = max(1, int(support_candidate_top_m))
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
+    support_swap_sweeps = max(0, int(support_swap_sweeps))
+    support_swap_top_m = max(1, int(support_swap_top_m or support_candidate_top_m))
     dictionary_residual_refresh_fraction = max(0.0, float(dictionary_residual_refresh_fraction))
     dictionary_residual_refresh_iters = max(1, int(dictionary_residual_refresh_iters))
     dictionary_residual_refresh_method = (dictionary_residual_refresh_method or "top_residual").strip().lower()
@@ -2316,6 +2555,7 @@ def build_sparse_coded_ple_from_weight(
                             diversity_strength=dictionary_residual_refresh_diversity_strength,
                             seed=seed + 2000 * layer_idx + 97 * refresh_iter + group_idx,
                             sample_weight=row_weights_device,
+                            objective_weight=fit_weight,
                         )
                         if verbose:
                             print(
@@ -2561,7 +2801,8 @@ def build_sparse_coded_ple_from_weight(
                     print(
                         f"    shared-support omp L={len(block_layers)} s={active_num_sparse}/{num_sparse} "
                         f"score={shared_support_score} search={support_search_method} "
-                        f"top_m={support_candidate_top_m} ols_chunk={ols_candidate_chunk}"
+                        f"top_m={support_candidate_top_m} ols_chunk={ols_candidate_chunk} "
+                        f"swap_sweeps={support_swap_sweeps} swap_top_m={support_swap_top_m}"
                     )
                 idx, coefs_by_layer = batched_shared_support_omp(
                     x_fits,
@@ -2572,6 +2813,8 @@ def build_sparse_coded_ple_from_weight(
                     candidate_top_m=support_candidate_top_m,
                     support_search_method=support_search_method,
                     ols_candidate_chunk=ols_candidate_chunk,
+                    support_swap_sweeps=support_swap_sweeps,
+                    support_swap_top_m=support_swap_top_m,
                     objective_weights=[
                         _fit_space_objective_weight(
                             objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
@@ -2606,6 +2849,13 @@ def build_sparse_coded_ple_from_weight(
                                 diversity_strength=dictionary_residual_refresh_diversity_strength,
                                 seed=seed + 2000 * (block_layers[local_idx] + 1) + 97 * refresh_iter + group_idx,
                                 sample_weight=row_weights_device,
+                                objective_weight=_fit_space_objective_weight(
+                                    objective_weights[block_layers[local_idx], group_idx]
+                                    if objective_weights is not None
+                                    else None,
+                                    tail_basis=tail_basis_tensor,
+                                    device=device,
+                                ),
                             )
                             refreshed_dictionaries.append(refreshed_dictionary)
                             if verbose:
@@ -2626,6 +2876,8 @@ def build_sparse_coded_ple_from_weight(
                             candidate_top_m=support_candidate_top_m,
                             support_search_method=support_search_method,
                             ols_candidate_chunk=ols_candidate_chunk,
+                            support_swap_sweeps=support_swap_sweeps,
+                            support_swap_top_m=support_swap_top_m,
                             objective_weights=[
                                 _fit_space_objective_weight(
                                     objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
@@ -2680,6 +2932,8 @@ def build_sparse_coded_ple_from_weight(
                                 candidate_top_m=dictionary_refit_refresh_top_m,
                                 support_search_method=support_search_method,
                                 ols_candidate_chunk=ols_candidate_chunk,
+                                support_swap_sweeps=support_swap_sweeps,
+                                support_swap_top_m=support_swap_top_m,
                                 objective_weights=[
                                     _fit_space_objective_weight(
                                         objective_weights[layer_idx, group_idx]

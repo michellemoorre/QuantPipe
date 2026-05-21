@@ -6,12 +6,14 @@ CALIB_TEXT_FILE="${CALIB_TEXT_FILE:-/workspace/logs/calibration-data/merged_dedu
 FISHER_PROMPT_FILE="${FISHER_PROMPT_FILE:-/workspace/misc/gemma4_dist_proxy/standard.jsonl}"
 SUPPORT_SEARCH_METHOD="${SUPPORT_SEARCH_METHOD:-omp}"
 SUPPORT_TOP_M="${SUPPORT_TOP_M:-1}"
+SUPPORT_SWAP_SWEEPS="${SUPPORT_SWAP_SWEEPS:-0}"
+SUPPORT_SWAP_TOP_M="${SUPPORT_SWAP_TOP_M:-${SUPPORT_TOP_M}}"
 DICT_REFIT_REFRESH_SUPPORT="${DICT_REFIT_REFRESH_SUPPORT:-false}"
 DICT_REFIT_REFRESH_TOP_M="${DICT_REFIT_REFRESH_TOP_M:-${SUPPORT_TOP_M}}"
 RUN_SUFFIX="${RUN_SUFFIX:-}"
 mkdir -p "$OUT_DIR"
 
-python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_PROMPT_FILE" "$SUPPORT_SEARCH_METHOD" "$SUPPORT_TOP_M" "$DICT_REFIT_REFRESH_SUPPORT" "$DICT_REFIT_REFRESH_TOP_M" "$RUN_SUFFIX" <<'PY'
+python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_PROMPT_FILE" "$SUPPORT_SEARCH_METHOD" "$SUPPORT_TOP_M" "$SUPPORT_SWAP_SWEEPS" "$SUPPORT_SWAP_TOP_M" "$DICT_REFIT_REFRESH_SUPPORT" "$DICT_REFIT_REFRESH_TOP_M" "$RUN_SUFFIX" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,9 +24,11 @@ calib_text_file = sys.argv[2]
 fisher_prompt_file = sys.argv[3]
 support_search_method = sys.argv[4]
 support_top_m = int(sys.argv[5])
-dict_refit_refresh_support = sys.argv[6].strip().lower() in {"1", "true", "yes", "on"}
-dict_refit_refresh_top_m = int(sys.argv[7])
-run_suffix = sys.argv[8].strip()
+support_swap_sweeps = int(sys.argv[6])
+support_swap_top_m = int(sys.argv[7])
+dict_refit_refresh_support = sys.argv[8].strip().lower() in {"1", "true", "yes", "on"}
+dict_refit_refresh_top_m = int(sys.argv[9])
+run_suffix = sys.argv[10].strip()
 
 
 def schedule(base: int, values: dict[int, int]) -> list[int]:
@@ -93,6 +97,8 @@ ple_sparse_coding:
     shared_support_score: l2
     support_search_method: {support_search_method}
     support_candidate_top_m: {support_top_m}
+    support_swap_sweeps: {support_swap_sweeps}
+    support_swap_top_m: {support_swap_top_m}
     index_storage_bits: auto
     kmeans_iters: 30
     kmeans_chunk: 2048
