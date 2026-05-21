@@ -3,33 +3,10 @@ set -euo pipefail
 
 OUT_DIR="${1:-/tmp/ple_sparse_rowimportance_fisherdiag_calib_configs}"
 CALIB_TEXT_FILE="${CALIB_TEXT_FILE:-/workspace/logs/calibration-data/merged_dedup_atomic.jsonl}"
-FISHER_SOURCE_FILE="${FISHER_SOURCE_FILE:-/workspace/misc/gemma4_dist_proxy/standard.jsonl}"
-FISHER_FILE="${FISHER_FILE:-/workspace/logs/calibration-data/gemma4_e2b_ple_fisher_diag_ce_64x512.pt}"
+FISHER_PROMPT_FILE="${FISHER_PROMPT_FILE:-/workspace/misc/gemma4_dist_proxy/standard.jsonl}"
 mkdir -p "$OUT_DIR"
-mkdir -p "$(dirname "$FISHER_FILE")"
 
-if [[ ! -f "$FISHER_SOURCE_FILE" ]]; then
-  FISHER_SOURCE_FILE="$CALIB_TEXT_FILE"
-fi
-
-if [[ ! -f "$FISHER_FILE" ]]; then
-  python scripts/collect_gemma4_e2b_ple_fisher_diag.py \
-    --model-id google/gemma-4-E2B-it \
-    --text-file "$FISHER_SOURCE_FILE" \
-    --text-key text \
-    --input-ids-key input_ids \
-    --output "$FISHER_FILE" \
-    --max-records 512 \
-    --max-batches 64 \
-    --seq-len 512 \
-    --batch-size 1 \
-    --dtype bfloat16 \
-    --device cuda
-else
-  echo "Using existing PLE Fisher diag: $FISHER_FILE"
-fi
-
-python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_FILE" <<'PY'
+python - "$OUT_DIR" "$CALIB_TEXT_FILE" "$FISHER_PROMPT_FILE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -37,7 +14,7 @@ import sys
 
 out_dir = Path(sys.argv[1])
 calib_text_file = sys.argv[2]
-fisher_file = sys.argv[3]
+fisher_prompt_file = sys.argv[3]
 
 
 def schedule(base: int, values: dict[int, int]) -> list[int]:
@@ -121,8 +98,13 @@ ple_sparse_coding:
     row_weight_power: 0.5
     row_weight_clip: 30
     row_weight_smoothing: 1
-    objective_weighting: file
-    objective_weight_file: {fisher_file}
+    objective_weighting: empirical_fisher
+    objective_weight_prompt_file: {fisher_prompt_file}
+    objective_weight_profile: light
+    objective_weight_max_records: 512
+    objective_weight_max_batches: 32
+    objective_weight_seq_len: 512
+    objective_weight_batch_size: 1
     objective_weight_power: 0.5
     objective_weight_clip: 30
     prenorm: true

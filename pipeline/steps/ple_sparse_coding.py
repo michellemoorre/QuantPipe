@@ -85,6 +85,16 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     )
     objective_weighting = str(config.get("objective_weighting", "none"))
     objective_weight_file = config.get("objective_weight_file")
+    objective_weight_prompt_file = config.get("objective_weight_prompt_file")
+    objective_weight_text_file = config.get("objective_weight_text_file")
+    objective_weight_profile = str(config.get("objective_weight_profile", "light"))
+    objective_weight_text_key = str(config.get("objective_weight_text_key", "text"))
+    objective_weight_input_ids_key = str(config.get("objective_weight_input_ids_key", "input_ids"))
+    objective_weight_max_records = int(config.get("objective_weight_max_records", 512))
+    objective_weight_max_batches = int(config.get("objective_weight_max_batches", 32))
+    objective_weight_seq_len = int(config.get("objective_weight_seq_len", 512))
+    objective_weight_batch_size = int(config.get("objective_weight_batch_size", 1))
+    objective_weight_text_add_special_tokens = bool(config.get("objective_weight_text_add_special_tokens", False))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
     row_weighting = str(config.get("row_weighting", "none"))
@@ -139,6 +149,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"adaptive_sparse_min={adaptive_sparse_min} "
         f"adaptive_sparse_target_average={adaptive_sparse_target_average} "
         f"objective_weighting={objective_weighting} "
+        f"objective_weight_profile={objective_weight_profile} "
         f"row_weighting={row_weighting} "
         f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
@@ -152,6 +163,19 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         num_groups=num_groups,
         clip=objective_weight_clip,
         power=objective_weight_power,
+        tokenizer=context.state.get("tokenizer"),
+        processor=context.state.get("processor"),
+        device=device_name,
+        prompt_file=objective_weight_prompt_file,
+        text_file=objective_weight_text_file,
+        profile=objective_weight_profile,
+        text_key=objective_weight_text_key,
+        input_ids_key=objective_weight_input_ids_key,
+        max_records=objective_weight_max_records,
+        max_batches=objective_weight_max_batches,
+        seq_len=objective_weight_seq_len,
+        batch_size=objective_weight_batch_size,
+        text_add_special_tokens=objective_weight_text_add_special_tokens,
         torch=torch,
     )
     row_weights, row_weight_stats = _build_row_weights(
@@ -323,6 +347,15 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "adaptive_sparse_stats": getattr(compressed, "adaptive_sparse_stats", None),
         "objective_weighting": objective_weighting,
         "objective_weight_file": str(objective_weight_file) if objective_weight_file is not None else None,
+        "objective_weight_prompt_file": (
+            str(objective_weight_prompt_file) if objective_weight_prompt_file is not None else None
+        ),
+        "objective_weight_text_file": str(objective_weight_text_file) if objective_weight_text_file is not None else None,
+        "objective_weight_profile": objective_weight_profile,
+        "objective_weight_max_records": objective_weight_max_records,
+        "objective_weight_max_batches": objective_weight_max_batches,
+        "objective_weight_seq_len": objective_weight_seq_len,
+        "objective_weight_batch_size": objective_weight_batch_size,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
         "objective_weight_stats": objective_weight_stats,
@@ -417,6 +450,19 @@ def _build_objective_weights(
     num_groups: int,
     clip: float,
     power: float,
+    tokenizer: Any,
+    processor: Any,
+    device: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    text_add_special_tokens: bool,
     torch: Any,
 ) -> tuple[Any, dict[str, Any] | None]:
     resolved = (mode or "none").strip().lower()
@@ -451,9 +497,44 @@ def _build_objective_weights(
             "power": float(power),
         }
         return weights, stats
+    if resolved in {"empirical_fisher", "ce_fisher", "ple_fisher", "grad_empirical"}:
+        weights, fisher_stats = _collect_empirical_ple_fisher_diag(
+            model=model,
+            tokenizer=tokenizer,
+            processor=processor,
+            device=device,
+            prompt_file=prompt_file,
+            text_file=text_file,
+            profile=profile,
+            text_key=text_key,
+            input_ids_key=input_ids_key,
+            max_records=max_records,
+            max_batches=max_batches,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            text_add_special_tokens=text_add_special_tokens,
+            num_layers=num_layers,
+            ple_dim=ple_dim,
+            torch=torch,
+        )
+        weights = weights.view(num_layers, num_groups, subdim)
+        weights = _normalize_objective_weights(weights, clip=clip, power=power)
+        flat = weights.reshape(-1)
+        stats = {
+            **fisher_stats,
+            "mode": resolved,
+            "shape": [int(value) for value in weights.shape],
+            "min": float(flat.min().item()),
+            "max": float(flat.max().item()),
+            "mean": float(flat.mean().item()),
+            "std": float(flat.std(unbiased=False).item()),
+            "clip": float(clip),
+            "power": float(power),
+        }
+        return weights, stats
     if resolved not in {"consumer_diag", "per_layer_projection_colnorm", "projection_colnorm"}:
         raise ValueError(
-            f"Unknown objective_weighting={mode!r}; expected none, consumer_diag, or file"
+            f"Unknown objective_weighting={mode!r}; expected none, consumer_diag, empirical_fisher, or file"
         )
 
     modules = dict(model.named_modules())
@@ -491,6 +572,233 @@ def _build_objective_weights(
         "power": float(power),
     }
     return weights, stats
+
+
+def _collect_empirical_ple_fisher_diag(
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any,
+    device: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    text_add_special_tokens: bool,
+    num_layers: int,
+    ple_dim: int,
+    torch: Any,
+) -> tuple[Any, dict[str, Any]]:
+    if tokenizer is None and text_file is not None:
+        raise RuntimeError("objective_weighting=empirical_fisher requires tokenizer for raw text files")
+    import torch.nn.functional as F
+
+    token_ids, source_snapshot = _load_objective_token_ids(
+        tokenizer=tokenizer,
+        processor=processor,
+        prompt_file=prompt_file,
+        text_file=text_file,
+        profile=profile,
+        text_key=text_key,
+        input_ids_key=input_ids_key,
+        max_records=max_records,
+        text_add_special_tokens=text_add_special_tokens,
+        torch=torch,
+    )
+    batches = list(_iter_objective_token_batches(token_ids, seq_len=seq_len, batch_size=batch_size, torch=torch))
+    if max_batches > 0:
+        batches = batches[: int(max_batches)]
+    if not batches:
+        raise RuntimeError("objective_weighting=empirical_fisher built no calibration batches")
+
+    ple_module = _find_ple_module_for_fisher(model)
+    packed_dim = int(num_layers) * int(ple_dim)
+    captured: list[Any] = []
+
+    def hook(_module: Any, _inputs: Any, output: Any) -> Any:
+        if not torch.is_tensor(output):
+            raise TypeError(f"Expected tensor PLE output, got {type(output).__name__}")
+        tracked = output.detach().requires_grad_(True)
+        tracked.retain_grad()
+        captured.append(tracked)
+        return tracked
+
+    was_training = bool(getattr(model, "training", False))
+    old_use_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    model.eval()
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    diag = torch.zeros(num_layers, ple_dim, dtype=torch.float64)
+    token_count = 0
+    loss_sum = 0.0
+    handle = ple_module.register_forward_hook(hook)
+    try:
+        for batch_index, input_ids_cpu in enumerate(batches, 1):
+            input_ids = input_ids_cpu.to(device)
+            attention_mask = torch.ones_like(input_ids, device=device)
+            captured.clear()
+            model.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                logits = out.logits.float()
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = input_ids[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    reduction="mean",
+                )
+                loss.backward()
+            if not captured or captured[-1].grad is None:
+                raise RuntimeError("PLE output gradient was not captured for empirical Fisher objective")
+            grad = captured[-1].grad.detach().float()
+            if int(grad.shape[-1]) != packed_dim:
+                raise RuntimeError(f"Unexpected PLE grad width {int(grad.shape[-1])}, expected {packed_dim}")
+            grad = grad.reshape(-1, num_layers, ple_dim)
+            diag += grad.square().sum(dim=0).double().cpu()
+            token_count += int(grad.shape[0])
+            loss_value = float(loss.detach().cpu().item())
+            loss_sum += loss_value
+            log.info(
+                "PLE empirical Fisher: "
+                f"batch={batch_index}/{len(batches)} tokens={token_count} loss={loss_value:.6f}"
+            )
+            del input_ids, attention_mask, out, logits, shift_logits, shift_labels, loss, grad
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        handle.remove()
+        if hasattr(model, "config"):
+            model.config.use_cache = old_use_cache
+        if was_training:
+            model.train()
+
+    raw_diag = (diag / max(token_count, 1)).float().clamp_min(1.0e-30)
+    flat = raw_diag.reshape(-1)
+    stats = {
+        "source": source_snapshot.get("source"),
+        "prompt_file": source_snapshot.get("prompt_file"),
+        "text_file": source_snapshot.get("text_file"),
+        "profile": source_snapshot.get("profile"),
+        "records": int(source_snapshot.get("records", 0)),
+        "source_tokens": int(source_snapshot.get("tokens", 0)),
+        "batches": int(len(batches)),
+        "tokens": int(token_count),
+        "seq_len": int(seq_len),
+        "batch_size": int(batch_size),
+        "mean_loss": float(loss_sum / max(len(batches), 1)),
+        "raw_min": float(flat.min().item()),
+        "raw_max": float(flat.max().item()),
+        "raw_mean": float(flat.mean().item()),
+        "raw_std": float(flat.std(unbiased=False).item()),
+    }
+    return raw_diag.contiguous(), stats
+
+
+def _find_ple_module_for_fisher(model: Any) -> Any:
+    for module in model.modules():
+        if hasattr(module, "embed_tokens_per_layer"):
+            return module.embed_tokens_per_layer
+    raise RuntimeError("Could not find module attribute embed_tokens_per_layer for empirical Fisher objective.")
+
+
+def _load_objective_token_ids(
+    *,
+    tokenizer: Any,
+    processor: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    text_add_special_tokens: bool,
+    torch: Any,
+) -> tuple[list[int], dict[str, Any]]:
+    ids: list[int] = []
+    limit = int(max_records)
+    if text_file is not None:
+        path = Path(str(text_file)).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        n_records = 0
+        with path.open("r", encoding="utf-8") as handle:
+            for line_index, line in enumerate(handle):
+                if limit > 0 and line_index >= limit:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                payload = json.loads(line)
+                n_records += 1
+                input_ids = payload.get(input_ids_key)
+                if isinstance(input_ids, list) and input_ids and all(isinstance(item, int) for item in input_ids):
+                    ids.extend(int(value) for value in input_ids)
+                    continue
+                text = payload.get(text_key)
+                if not isinstance(text, str) or not text:
+                    continue
+                ids.extend(
+                    _tokenize_raw_text(
+                        tokenizer=tokenizer,
+                        text=text,
+                        add_special_tokens=text_add_special_tokens,
+                    )
+                )
+        return ids, {"source": "text_file", "text_file": str(path), "records": n_records, "tokens": len(ids)}
+
+    from pipeline.evaluation.distribution_proxy import (
+        load_distribution_prompt_records,
+        resolve_distribution_proxy_config,
+    )
+
+    if prompt_file is not None:
+        data_cfg = {"prompt_file": str(prompt_file)}
+        source = "prompt_file"
+        profile_name = None
+    else:
+        profile_name = str(profile or "light")
+        proxy_cfg = resolve_distribution_proxy_config({"profile": profile_name})
+        data_cfg = dict(proxy_cfg["data"])
+        source = f"dist_proxy:{profile_name}"
+    records, snapshot = load_distribution_prompt_records(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=0,
+    )
+    if limit > 0:
+        records = records[:limit]
+    for record in records:
+        ids.extend(int(value) for value in record["input_ids"])
+    return ids, {
+        "source": source,
+        "profile": profile_name,
+        "prompt_file": snapshot.get("prompt_file"),
+        "records": len(records),
+        "tokens": len(ids),
+    }
+
+
+def _iter_objective_token_batches(token_ids: list[int], *, seq_len: int, batch_size: int, torch: Any) -> Any:
+    seq_len = int(seq_len)
+    batch_size = int(batch_size)
+    if seq_len < 2:
+        raise ValueError("objective_weight_seq_len must be at least 2")
+    chunks = []
+    for start in range(0, max(0, len(token_ids) - seq_len + 1), seq_len):
+        chunks.append(torch.tensor(token_ids[start : start + seq_len], dtype=torch.long))
+        if len(chunks) == batch_size:
+            yield torch.stack(chunks, dim=0)
+            chunks = []
 
 
 def _load_objective_weight_file(
