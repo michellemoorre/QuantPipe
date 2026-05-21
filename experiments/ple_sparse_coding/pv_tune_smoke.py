@@ -35,12 +35,14 @@ def read_jsonl_records(
     tokenizer: Any,
     processor: Any,
     limit: int,
+    limit_per_file: int,
     offset: int,
     max_length: int,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     skipped = 0
     for path in paths:
+        file_count = 0
         with path.expanduser().open("r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
@@ -63,8 +65,11 @@ def read_jsonl_records(
                         "input_ids": input_ids,
                     }
                 )
+                file_count += 1
                 if limit > 0 and len(records) >= limit:
                     return records
+                if limit_per_file > 0 and file_count >= limit_per_file:
+                    break
     if not records:
         raise RuntimeError("No prompt records loaded")
     return records
@@ -497,6 +502,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-prompt-file", action="append", default=[])
     parser.add_argument("--val-prompt-file", action="append", default=[])
     parser.add_argument("--train-limit", type=int, default=32)
+    parser.add_argument("--train-limit-per-file", type=int, default=0)
     parser.add_argument("--val-limit", type=int, default=32)
     parser.add_argument("--train-offset", type=int, default=0)
     parser.add_argument("--val-offset", type=int, default=0)
@@ -539,6 +545,7 @@ def main() -> int:
         tokenizer=tokenizer,
         processor=processor,
         limit=args.train_limit,
+        limit_per_file=args.train_limit_per_file,
         offset=args.train_offset,
         max_length=args.max_length,
     )
@@ -547,6 +554,7 @@ def main() -> int:
         tokenizer=tokenizer,
         processor=processor,
         limit=args.val_limit,
+        limit_per_file=0,
         offset=args.val_offset,
         max_length=args.max_length,
     )
