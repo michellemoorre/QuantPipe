@@ -34,6 +34,18 @@ def _check_independent() -> None:
     if err8 > err1 + 1e-5:
         raise AssertionError(f"independent topM refit worsened MSE: top1={err1} top8={err8}")
 
+    weight = torch.linspace(0.5, 2.0, dictionary.shape[1])
+    idx_w, coef_w = batched_omp(
+        x,
+        dictionary,
+        num_sparse=5,
+        batch_size=17,
+        candidate_top_m=4,
+        objective_weight=weight,
+    )
+    if idx_w.shape != idx1.shape or coef_w.shape != coef1.shape:
+        raise AssertionError("weighted independent OMP returned unexpected shapes")
+
 
 def _check_shared() -> None:
     gen = torch.Generator(device="cpu").manual_seed(1)
@@ -69,6 +81,19 @@ def _check_shared() -> None:
         err8 += _mse(x, _reconstruct(x, dictionary, idx8, coef8[layer_idx]))
     if err8 > err1 + 1e-5:
         raise AssertionError(f"shared topM refit worsened MSE: top1={err1} top8={err8}")
+
+    weights = [torch.linspace(0.5, 2.0, dictionary.shape[1]) for dictionary in dictionaries]
+    idx_w, coef_w = batched_shared_support_omp(
+        xs,
+        dictionaries,
+        num_sparse=4,
+        batch_size=13,
+        score_mode="l2",
+        candidate_top_m=4,
+        objective_weights=weights,
+    )
+    if idx_w.shape != idx1.shape or coef_w.shape != coef1.shape:
+        raise AssertionError("weighted shared OMP returned unexpected shapes")
 
 
 def main() -> None:

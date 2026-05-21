@@ -60,6 +60,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     shared_dictionary_over_support_block = bool(config.get("shared_dictionary_over_support_block", False))
     shared_support_score = str(config.get("shared_support_score", "abs"))
     support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
+    objective_weighting = str(config.get("objective_weighting", "none"))
+    objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
+    objective_weight_power = float(config.get("objective_weight_power", 1.0))
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -87,7 +90,18 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
         f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
         f"support_top_m={support_candidate_top_m} "
+        f"objective_weighting={objective_weighting} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
+    )
+    objective_weights, objective_weight_stats = _build_objective_weights(
+        model=model,
+        mode=objective_weighting,
+        num_layers=num_layers,
+        ple_dim=ple_dim,
+        num_groups=num_groups,
+        clip=objective_weight_clip,
+        power=objective_weight_power,
+        torch=torch,
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -113,6 +127,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         shared_dictionary_over_support_block=shared_dictionary_over_support_block,
         shared_support_score=shared_support_score,
         support_candidate_top_m=support_candidate_top_m,
+        objective_weights=objective_weights,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -188,6 +203,10 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "shared_dictionary_over_support_block": shared_dictionary_over_support_block,
         "shared_support_score": shared_support_score,
         "support_candidate_top_m": support_candidate_top_m,
+        "objective_weighting": objective_weighting,
+        "objective_weight_clip": objective_weight_clip,
+        "objective_weight_power": objective_weight_power,
+        "objective_weight_stats": objective_weight_stats,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,
@@ -253,6 +272,68 @@ def _parse_index_storage_bits(value: Any, num_atoms: int) -> int | None:
             return max(1, int(math.ceil(math.log2(max(num_atoms, 2)))))
         return int(stripped)
     return int(value)
+
+
+def _build_objective_weights(
+    *,
+    model: Any,
+    mode: str,
+    num_layers: int,
+    ple_dim: int,
+    num_groups: int,
+    clip: float,
+    power: float,
+    torch: Any,
+) -> tuple[Any, dict[str, Any] | None]:
+    resolved = (mode or "none").strip().lower()
+    if resolved in {"", "none", "off", "false"}:
+        return None, None
+    if ple_dim % num_groups != 0:
+        raise ValueError(f"ple_dim={ple_dim} must be divisible by num_groups={num_groups}")
+    subdim = ple_dim // num_groups
+    if resolved not in {"consumer_diag", "per_layer_projection_colnorm", "projection_colnorm"}:
+        raise ValueError(
+            f"Unknown objective_weighting={mode!r}; expected none or consumer_diag"
+        )
+
+    modules = dict(model.named_modules())
+    weights = torch.empty(num_layers, num_groups, subdim, dtype=torch.float32)
+    for layer_idx in range(num_layers):
+        proj_name = f"model.language_model.layers.{layer_idx}.per_layer_projection"
+        norm_name = f"model.language_model.layers.{layer_idx}.post_per_layer_input_norm"
+        if proj_name not in modules:
+            raise ValueError(f"Missing PLE consumer projection module {proj_name!r}")
+        proj_weight = modules[proj_name].weight.detach().float().cpu()
+        if proj_weight.ndim != 2 or int(proj_weight.shape[1]) != ple_dim:
+            raise ValueError(
+                f"{proj_name}.weight shape {tuple(proj_weight.shape)} is incompatible with ple_dim={ple_dim}"
+            )
+        if norm_name in modules and hasattr(modules[norm_name], "weight"):
+            norm_weight = modules[norm_name].weight.detach().float().cpu()
+            if int(norm_weight.numel()) == int(proj_weight.shape[0]):
+                proj_weight = proj_weight * norm_weight.view(-1, 1)
+        coord_weight = proj_weight.square().sum(dim=0).clamp_min(1e-8)
+        coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
+        if power != 1.0:
+            coord_weight = coord_weight.pow(float(power))
+            coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
+        if clip > 0:
+            coord_weight = coord_weight.clamp(min=1.0 / float(clip), max=float(clip))
+            coord_weight = coord_weight / coord_weight.mean().clamp_min(1e-8)
+        weights[layer_idx] = coord_weight.view(num_groups, subdim)
+
+    flat = weights.reshape(-1)
+    stats = {
+        "mode": resolved,
+        "shape": [int(value) for value in weights.shape],
+        "min": float(flat.min().item()),
+        "max": float(flat.max().item()),
+        "mean": float(flat.mean().item()),
+        "std": float(flat.std(unbiased=False).item()),
+        "clip": float(clip),
+        "power": float(power),
+    }
+    return weights, stats
 
 
 def _storage_metrics(storage: dict[str, int], original_bytes: int) -> dict[str, Any]:

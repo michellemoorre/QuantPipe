@@ -385,35 +385,53 @@ def batched_omp(
     num_sparse: int,
     batch_size: int,
     candidate_top_m: int = 1,
+    objective_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Orthogonal Matching Pursuit for row vectors."""
     candidate_top_m = max(1, int(candidate_top_m))
+    if objective_weight is not None:
+        sqrt_weight = objective_weight.to(device=x.device, dtype=x.dtype).sqrt()
+        x_objective = x * sqrt_weight
+        dictionary_objective = dictionary * sqrt_weight
+    else:
+        x_objective = x
+        dictionary_objective = dictionary
+    dictionary_norm = dictionary_objective.square().sum(dim=1).clamp_min(1e-8)
     num_rows = x.shape[0]
     all_idx = torch.empty(num_rows, num_sparse, dtype=torch.long, device=x.device)
     all_coefs = torch.empty(num_rows, num_sparse, dtype=x.dtype, device=x.device)
 
     for start in range(0, num_rows, batch_size):
         stop = min(start + batch_size, num_rows)
-        xb = x[start:stop]
+        xb = x_objective[start:stop]
         batch = xb.shape[0]
         residual = xb.clone()
         supports = torch.empty(batch, num_sparse, dtype=torch.long, device=x.device)
         coefs_b = torch.zeros(batch, num_sparse, dtype=x.dtype, device=x.device)
 
         for step in range(num_sparse):
-            corr_abs = (residual @ dictionary.T).abs()
+            corr_abs = (residual @ dictionary_objective.T).abs() / dictionary_norm.sqrt().unsqueeze(0)
             if step:
                 corr_abs.scatter_(1, supports[:, :step], 0.0)
             if candidate_top_m <= 1:
                 best = corr_abs.argmax(dim=1)
             else:
-                top_m = min(candidate_top_m, dictionary.shape[0] - step)
+                top_m = min(candidate_top_m, dictionary_objective.shape[0] - step)
                 candidates = corr_abs.topk(top_m, dim=1).indices
-                objective = _candidate_refit_objective(xb, dictionary, supports[:, :step], candidates)
+                objective = _candidate_refit_objective(
+                    xb,
+                    dictionary_objective,
+                    supports[:, :step],
+                    candidates,
+                )
                 best = candidates.gather(1, objective.argmax(dim=1, keepdim=True)).squeeze(1)
             supports[:, step] = best
 
-            coefs, residual = _solve_support_coefficients(xb, dictionary, supports[:, : step + 1])
+            coefs, residual = _solve_support_coefficients(
+                xb,
+                dictionary_objective,
+                supports[:, : step + 1],
+            )
             coefs_b[:, : step + 1] = coefs
 
         all_idx[start:stop] = supports
@@ -430,6 +448,7 @@ def batched_shared_support_omp(
     batch_size: int,
     score_mode: str = "abs",
     candidate_top_m: int = 1,
+    objective_weights: Optional[list[Optional[torch.Tensor]]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """OMP with one shared support and per-layer coefficients."""
     if not xs or len(xs) != len(dictionaries):
@@ -438,6 +457,24 @@ def batched_shared_support_omp(
     score_mode = (score_mode or "abs").strip().lower()
     if score_mode not in {"abs", "l2", "square", "squared"}:
         raise ValueError(f"Unknown shared support score_mode={score_mode!r}")
+    if objective_weights is None:
+        objective_weights = [None for _ in xs]
+    if len(objective_weights) != len(xs):
+        raise ValueError("objective_weights must be absent or match xs length")
+    objective_xs: list[torch.Tensor] = []
+    objective_dictionaries: list[torch.Tensor] = []
+    dictionary_norms: list[torch.Tensor] = []
+    for x, dictionary, weight in zip(xs, dictionaries, objective_weights):
+        if weight is not None:
+            sqrt_weight = weight.to(device=x.device, dtype=x.dtype).sqrt()
+            objective_x = x * sqrt_weight
+            objective_dictionary = dictionary * sqrt_weight
+        else:
+            objective_x = x
+            objective_dictionary = dictionary
+        objective_xs.append(objective_x)
+        objective_dictionaries.append(objective_dictionary)
+        dictionary_norms.append(objective_dictionary.square().sum(dim=1).clamp_min(1e-8))
     num_layers = len(xs)
     num_rows = xs[0].shape[0]
     for x, dictionary in zip(xs, dictionaries):
@@ -451,7 +488,7 @@ def batched_shared_support_omp(
 
     for start in range(0, num_rows, batch_size):
         stop = min(start + batch_size, num_rows)
-        xb_list = [x[start:stop] for x in xs]
+        xb_list = [x[start:stop] for x in objective_xs]
         batch = xb_list[0].shape[0]
         residuals = [xb.clone() for xb in xb_list]
         supports = torch.empty(batch, num_sparse, dtype=torch.long, device=xs[0].device)
@@ -459,9 +496,16 @@ def batched_shared_support_omp(
 
         for step in range(num_sparse):
             score = None
-            for residual, dictionary in zip(residuals, dictionaries):
+            for residual, dictionary, dictionary_norm in zip(
+                residuals,
+                objective_dictionaries,
+                dictionary_norms,
+            ):
                 corr_abs = (residual @ dictionary.T).abs()
-                layer_score = corr_abs.square() if score_mode in {"l2", "square", "squared"} else corr_abs
+                if score_mode in {"l2", "square", "squared"}:
+                    layer_score = corr_abs.square() / dictionary_norm.unsqueeze(0)
+                else:
+                    layer_score = corr_abs / dictionary_norm.sqrt().unsqueeze(0)
                 score = layer_score if score is None else score + layer_score
             if step:
                 score.scatter_(1, supports[:, :step], 0.0)
@@ -471,7 +515,7 @@ def batched_shared_support_omp(
                 top_m = min(candidate_top_m, dictionaries[0].shape[0] - step)
                 candidates = score.topk(top_m, dim=1).indices
                 objective = None
-                for xb, dictionary in zip(xb_list, dictionaries):
+                for xb, dictionary in zip(xb_list, objective_dictionaries):
                     layer_objective = _candidate_refit_objective(
                         xb,
                         dictionary,
@@ -484,7 +528,7 @@ def batched_shared_support_omp(
                 best = candidates.gather(1, objective.argmax(dim=1, keepdim=True)).squeeze(1)
             supports[:, step] = best
 
-            for layer_idx, (xb, dictionary) in enumerate(zip(xb_list, dictionaries)):
+            for layer_idx, (xb, dictionary) in enumerate(zip(xb_list, objective_dictionaries)):
                 coefs, residuals[layer_idx] = _solve_support_coefficients(
                     xb,
                     dictionary,
@@ -517,6 +561,20 @@ def _normalize_num_sparse_schedule(
                 f"num_sparse_by_support_block[{idx}]={value} must be in [1, {max_num_sparse}]"
             )
     return out
+
+
+def _fit_space_objective_weight(
+    objective_weight: Optional[torch.Tensor],
+    *,
+    tail_basis: Optional[torch.Tensor],
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    if objective_weight is None:
+        return None
+    weight = objective_weight.to(device=device, dtype=torch.float32).clamp_min(1e-8)
+    if tail_basis is not None:
+        weight = tail_basis.float().square() @ weight
+    return (weight / weight.mean().clamp_min(1e-8)).clamp_min(1e-8)
 
 
 class SparseCodedPLEEmbedding(nn.Module):
@@ -1065,6 +1123,7 @@ def build_sparse_coded_ple_from_weight(
     shared_dictionary_over_support_block: bool = False,
     shared_support_score: str = "abs",
     support_candidate_top_m: int = 1,
+    objective_weights: Optional[torch.Tensor] = None,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -1102,6 +1161,13 @@ def build_sparse_coded_ple_from_weight(
     if support_block_layers <= 0:
         raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
     num_support_blocks = math.ceil(num_layers / support_block_layers)
+    if objective_weights is not None:
+        if tuple(objective_weights.shape) != (num_layers, num_groups, subdim):
+            raise ValueError(
+                f"objective_weights shape {tuple(objective_weights.shape)} must be "
+                f"{(num_layers, num_groups, subdim)}"
+            )
+        objective_weights = objective_weights.detach().cpu().float()
     sparse_schedule = _normalize_num_sparse_schedule(
         num_sparse_by_support_block,
         num_support_blocks=num_support_blocks,
@@ -1200,12 +1266,18 @@ def build_sparse_coded_ple_from_weight(
                         f"  group {group_idx + 1}/{num_groups}: "
                         f"omp s={active_num_sparse}/{num_sparse} top_m={support_candidate_top_m}"
                     )
+                fit_weight = _fit_space_objective_weight(
+                    objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
+                    tail_basis=tail_basis_tensor,
+                    device=device,
+                )
                 idx, coefs = batched_omp(
                     x_fit,
                     dictionary,
                     num_sparse=active_num_sparse,
                     batch_size=omp_batch,
                     candidate_top_m=support_candidate_top_m,
+                    objective_weight=fit_weight,
                 )
                 if fold_prenorm:
                     coefs = coefs * sigma
@@ -1358,6 +1430,14 @@ def build_sparse_coded_ple_from_weight(
                     batch_size=omp_batch,
                     score_mode=shared_support_score,
                     candidate_top_m=support_candidate_top_m,
+                    objective_weights=[
+                        _fit_space_objective_weight(
+                            objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
+                            tail_basis=tail_basis_tensor,
+                            device=device,
+                        )
+                        for layer_idx in block_layers
+                    ],
                 )
                 idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):
