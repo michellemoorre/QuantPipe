@@ -99,6 +99,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     objective_weight_text_add_special_tokens = bool(config.get("objective_weight_text_add_special_tokens", False))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
+    objective_metric_shrinkage = float(config.get("objective_metric_shrinkage", 0.0))
+    objective_metric_eig_floor = float(config.get("objective_metric_eig_floor", 0.0))
+    objective_metric_eig_ceil = float(config.get("objective_metric_eig_ceil", 0.0))
     row_weighting = str(config.get("row_weighting", "none"))
     row_weight_power = float(config.get("row_weight_power", 0.5))
     row_weight_clip = float(config.get("row_weight_clip", 30.0))
@@ -154,6 +157,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"adaptive_sparse_target_average={adaptive_sparse_target_average} "
         f"objective_weighting={objective_weighting} "
         f"objective_weight_profile={objective_weight_profile} "
+        f"objective_metric_shrinkage={objective_metric_shrinkage} "
         f"row_weighting={row_weighting} "
         f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
@@ -180,6 +184,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         seq_len=objective_weight_seq_len,
         batch_size=objective_weight_batch_size,
         text_add_special_tokens=objective_weight_text_add_special_tokens,
+        metric_shrinkage=objective_metric_shrinkage,
+        metric_eig_floor=objective_metric_eig_floor,
+        metric_eig_ceil=objective_metric_eig_ceil,
         torch=torch,
     )
     row_weights, row_weight_stats = _build_row_weights(
@@ -366,6 +373,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "objective_weight_batch_size": objective_weight_batch_size,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
+        "objective_metric_shrinkage": objective_metric_shrinkage,
+        "objective_metric_eig_floor": objective_metric_eig_floor,
+        "objective_metric_eig_ceil": objective_metric_eig_ceil,
         "objective_weight_stats": objective_weight_stats,
         "row_weighting": row_weighting,
         "row_weight_power": row_weight_power,
@@ -472,6 +482,9 @@ def _build_objective_weights(
     batch_size: int,
     text_add_special_tokens: bool,
     torch: Any,
+    metric_shrinkage: float = 0.0,
+    metric_eig_floor: float = 0.0,
+    metric_eig_ceil: float = 0.0,
 ) -> tuple[Any, dict[str, Any] | None]:
     resolved = (mode or "none").strip().lower()
     if resolved in {"", "none", "off", "false"}:
@@ -479,7 +492,17 @@ def _build_objective_weights(
     if ple_dim % num_groups != 0:
         raise ValueError(f"ple_dim={ple_dim} must be divisible by num_groups={num_groups}")
     subdim = ple_dim // num_groups
-    file_modes = {"file", "diag_file", "fisher_diag", "grad_diag", "sensitivity_diag"}
+    file_modes = {
+        "file",
+        "diag_file",
+        "fisher_diag",
+        "grad_diag",
+        "sensitivity_diag",
+        "metric_file",
+        "full_file",
+        "fisher_full",
+        "fisher_group",
+    }
     if resolved in file_modes:
         if file_path is None:
             raise ValueError(f"objective_weighting={mode!r} requires objective_weight_file")
@@ -491,19 +514,72 @@ def _build_objective_weights(
             subdim=subdim,
             torch=torch,
         )
-        weights = _normalize_objective_weights(weights, clip=clip, power=power)
-        flat = weights.reshape(-1)
-        stats = {
-            "mode": resolved,
-            "source": str(file_path),
-            "shape": [int(value) for value in weights.shape],
-            "min": float(flat.min().item()),
-            "max": float(flat.max().item()),
-            "mean": float(flat.mean().item()),
-            "std": float(flat.std(unbiased=False).item()),
-            "clip": float(clip),
-            "power": float(power),
-        }
+        weights = _normalize_objective_metric_or_weights(
+            weights,
+            clip=clip,
+            power=power,
+            metric_shrinkage=metric_shrinkage,
+            metric_eig_floor=metric_eig_floor,
+            metric_eig_ceil=metric_eig_ceil,
+            torch=torch,
+        )
+        stats = _objective_weight_stats(
+            weights,
+            torch=torch,
+            extra={
+                "mode": resolved,
+                "source": str(file_path),
+                "clip": float(clip),
+                "power": float(power),
+                "metric_shrinkage": float(metric_shrinkage),
+                "metric_eig_floor": float(metric_eig_floor),
+                "metric_eig_ceil": float(metric_eig_ceil),
+            },
+        )
+        return weights, stats
+    if resolved in {"empirical_fisher_group", "empirical_fisher_full", "empirical_fisher_8x8", "group_fisher", "full_fisher"}:
+        weights, fisher_stats = _collect_empirical_ple_fisher_group(
+            model=model,
+            tokenizer=tokenizer,
+            processor=processor,
+            device=device,
+            prompt_file=prompt_file,
+            text_file=text_file,
+            profile=profile,
+            text_key=text_key,
+            input_ids_key=input_ids_key,
+            max_records=max_records,
+            max_batches=max_batches,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            text_add_special_tokens=text_add_special_tokens,
+            num_layers=num_layers,
+            ple_dim=ple_dim,
+            num_groups=num_groups,
+            torch=torch,
+        )
+        weights = _normalize_objective_metric_or_weights(
+            weights,
+            clip=clip,
+            power=power,
+            metric_shrinkage=metric_shrinkage,
+            metric_eig_floor=metric_eig_floor,
+            metric_eig_ceil=metric_eig_ceil,
+            torch=torch,
+        )
+        stats = _objective_weight_stats(
+            weights,
+            torch=torch,
+            extra={
+                **fisher_stats,
+                "mode": resolved,
+                "clip": float(clip),
+                "power": float(power),
+                "metric_shrinkage": float(metric_shrinkage),
+                "metric_eig_floor": float(metric_eig_floor),
+                "metric_eig_ceil": float(metric_eig_ceil),
+            },
+        )
         return weights, stats
     if resolved in {"empirical_fisher", "ce_fisher", "ple_fisher", "grad_empirical"}:
         weights, fisher_stats = _collect_empirical_ple_fisher_diag(
@@ -542,7 +618,8 @@ def _build_objective_weights(
         return weights, stats
     if resolved not in {"consumer_diag", "per_layer_projection_colnorm", "projection_colnorm"}:
         raise ValueError(
-            f"Unknown objective_weighting={mode!r}; expected none, consumer_diag, empirical_fisher, or file"
+            f"Unknown objective_weighting={mode!r}; expected none, consumer_diag, empirical_fisher, "
+            "empirical_fisher_group, or file"
         )
 
     modules = dict(model.named_modules())
@@ -711,6 +788,144 @@ def _collect_empirical_ple_fisher_diag(
     return raw_diag.contiguous(), stats
 
 
+def _collect_empirical_ple_fisher_group(
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any,
+    device: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    text_add_special_tokens: bool,
+    num_layers: int,
+    ple_dim: int,
+    num_groups: int,
+    torch: Any,
+) -> tuple[Any, dict[str, Any]]:
+    if ple_dim % num_groups != 0:
+        raise ValueError(f"ple_dim={ple_dim} must be divisible by num_groups={num_groups}")
+    if tokenizer is None and text_file is not None:
+        raise RuntimeError("objective_weighting=empirical_fisher_group requires tokenizer for raw text files")
+    import torch.nn.functional as F
+
+    token_ids, source_snapshot = _load_objective_token_ids(
+        tokenizer=tokenizer,
+        processor=processor,
+        prompt_file=prompt_file,
+        text_file=text_file,
+        profile=profile,
+        text_key=text_key,
+        input_ids_key=input_ids_key,
+        max_records=max_records,
+        text_add_special_tokens=text_add_special_tokens,
+        torch=torch,
+    )
+    batches = list(_iter_objective_token_batches(token_ids, seq_len=seq_len, batch_size=batch_size, torch=torch))
+    if max_batches > 0:
+        batches = batches[: int(max_batches)]
+    if not batches:
+        raise RuntimeError("objective_weighting=empirical_fisher_group built no calibration batches")
+
+    ple_module = _find_ple_module_for_fisher(model)
+    packed_dim = int(num_layers) * int(ple_dim)
+    subdim = int(ple_dim // num_groups)
+    captured: list[Any] = []
+
+    def hook(_module: Any, _inputs: Any, output: Any) -> Any:
+        if not torch.is_tensor(output):
+            raise TypeError(f"Expected tensor PLE output, got {type(output).__name__}")
+        tracked = output.detach().requires_grad_(True)
+        tracked.retain_grad()
+        captured.append(tracked)
+        return tracked
+
+    was_training = bool(getattr(model, "training", False))
+    old_use_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    model.eval()
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    fisher = torch.zeros(num_layers, num_groups, subdim, subdim, dtype=torch.float64)
+    token_count = 0
+    loss_sum = 0.0
+    handle = ple_module.register_forward_hook(hook)
+    try:
+        for batch_index, input_ids_cpu in enumerate(batches, 1):
+            input_ids = input_ids_cpu.to(device)
+            attention_mask = torch.ones_like(input_ids, device=device)
+            captured.clear()
+            model.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                logits = out.logits.float()
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = input_ids[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    reduction="mean",
+                )
+                loss.backward()
+            if not captured or captured[-1].grad is None:
+                raise RuntimeError("PLE output gradient was not captured for empirical Fisher objective")
+            grad = captured[-1].grad.detach().float()
+            if int(grad.shape[-1]) != packed_dim:
+                raise RuntimeError(f"Unexpected PLE grad width {int(grad.shape[-1])}, expected {packed_dim}")
+            grad = grad.reshape(-1, num_layers, num_groups, subdim)
+            fisher += torch.einsum("tlgd,tlge->lgde", grad, grad).double().cpu()
+            token_count += int(grad.shape[0])
+            loss_value = float(loss.detach().cpu().item())
+            loss_sum += loss_value
+            log.info(
+                "PLE empirical group Fisher: "
+                f"batch={batch_index}/{len(batches)} tokens={token_count} loss={loss_value:.6f}"
+            )
+            del input_ids, attention_mask, out, logits, shift_logits, shift_labels, loss, grad
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        handle.remove()
+        if hasattr(model, "config"):
+            model.config.use_cache = old_use_cache
+        if was_training:
+            model.train()
+
+    raw = (fisher / max(token_count, 1)).float()
+    raw = 0.5 * (raw + raw.transpose(-1, -2))
+    diag = raw.diagonal(dim1=-2, dim2=-1)
+    eigvals = torch.linalg.eigvalsh(raw).reshape(-1, subdim)
+    stats = {
+        "source": source_snapshot.get("source"),
+        "prompt_file": source_snapshot.get("prompt_file"),
+        "text_file": source_snapshot.get("text_file"),
+        "profile": source_snapshot.get("profile"),
+        "records": int(source_snapshot.get("records", 0)),
+        "source_tokens": int(source_snapshot.get("tokens", 0)),
+        "batches": int(len(batches)),
+        "tokens": int(token_count),
+        "seq_len": int(seq_len),
+        "batch_size": int(batch_size),
+        "mean_loss": float(loss_sum / max(len(batches), 1)),
+        "raw_diag_min": float(diag.min().item()),
+        "raw_diag_max": float(diag.max().item()),
+        "raw_diag_mean": float(diag.mean().item()),
+        "raw_diag_std": float(diag.std(unbiased=False).item()),
+        "raw_eig_min": float(eigvals.min().item()),
+        "raw_eig_max": float(eigvals.max().item()),
+        "raw_eig_mean": float(eigvals.mean().item()),
+    }
+    return raw.contiguous(), stats
+
+
 def _find_ple_module_for_fisher(model: Any) -> Any:
     for module in model.modules():
         if hasattr(module, "embed_tokens_per_layer"):
@@ -827,6 +1042,13 @@ def _load_objective_weight_file(
             "weights",
             "objective_weights",
             "ple_objective_weights",
+            "metric",
+            "objective_metric",
+            "ple_objective_metric",
+            "fisher_full",
+            "ple_fisher_full",
+            "fisher_group",
+            "ple_fisher_group",
             "ple_fisher_diag",
             "fisher_diag",
             "grad_diag",
@@ -844,10 +1066,69 @@ def _load_objective_weight_file(
         return weights.view(num_layers, num_groups, subdim).contiguous()
     if tuple(weights.shape) == (num_layers, num_groups, subdim):
         return weights.contiguous()
+    if tuple(weights.shape) == (num_layers, num_groups, subdim, subdim):
+        return weights.contiguous()
     raise ValueError(
         f"objective_weight_file tensor shape {tuple(weights.shape)} is incompatible; "
-        f"expected {(num_layers, ple_dim)} or {(num_layers, num_groups, subdim)}"
+        f"expected {(num_layers, ple_dim)}, {(num_layers, num_groups, subdim)}, "
+        f"or {(num_layers, num_groups, subdim, subdim)}"
     )
+
+
+def _normalize_objective_metric_or_weights(
+    weights: Any,
+    *,
+    clip: float,
+    power: float,
+    metric_shrinkage: float,
+    metric_eig_floor: float,
+    metric_eig_ceil: float,
+    torch: Any,
+) -> Any:
+    if weights.ndim == 4 and int(weights.shape[-1]) == int(weights.shape[-2]):
+        return _normalize_objective_metric(
+            weights,
+            clip=clip,
+            power=power,
+            shrinkage=metric_shrinkage,
+            eig_floor=metric_eig_floor,
+            eig_ceil=metric_eig_ceil,
+            torch=torch,
+        )
+    return _normalize_objective_weights(weights, clip=clip, power=power)
+
+
+def _normalize_objective_metric(
+    metric: Any,
+    *,
+    clip: float,
+    power: float,
+    shrinkage: float,
+    eig_floor: float,
+    eig_ceil: float,
+    torch: Any,
+) -> Any:
+    metric = metric.float()
+    metric = 0.5 * (metric + metric.transpose(-1, -2))
+    rho = min(max(float(shrinkage), 0.0), 1.0)
+    if rho > 0:
+        diag = torch.diag_embed(metric.diagonal(dim1=-2, dim2=-1))
+        metric = (1.0 - rho) * metric + rho * diag
+    eigvals, eigvecs = torch.linalg.eigh(metric)
+    eigvals = eigvals.clamp_min(1.0e-12)
+    if power != 1.0:
+        eigvals = eigvals.pow(float(power))
+    dim = int(metric.shape[-1])
+    eigvals = eigvals * (float(dim) / eigvals.sum(dim=-1, keepdim=True).clamp_min(1.0e-12))
+    if clip > 0:
+        eigvals = eigvals.clamp(min=1.0 / float(clip), max=float(clip))
+        eigvals = eigvals * (float(dim) / eigvals.sum(dim=-1, keepdim=True).clamp_min(1.0e-12))
+    if eig_floor > 0 or eig_ceil > 0:
+        lower = float(eig_floor) if eig_floor > 0 else 0.0
+        upper = float(eig_ceil) if eig_ceil > 0 else float("inf")
+        eigvals = eigvals.clamp(min=max(lower, 1.0e-12), max=upper)
+        eigvals = eigvals * (float(dim) / eigvals.sum(dim=-1, keepdim=True).clamp_min(1.0e-12))
+    return ((eigvecs * eigvals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)).contiguous()
 
 
 def _normalize_objective_weights(weights: Any, *, clip: float, power: float) -> Any:
@@ -860,6 +1141,43 @@ def _normalize_objective_weights(weights: Any, *, clip: float, power: float) -> 
         weights = weights.clamp(min=1.0 / float(clip), max=float(clip))
         weights = weights / weights.mean(dim=-1, keepdim=True).clamp_min(1.0e-8)
     return weights
+
+
+def _objective_weight_stats(weights: Any, *, torch: Any, extra: dict[str, Any]) -> dict[str, Any]:
+    stats = {
+        **extra,
+        "shape": [int(value) for value in weights.shape],
+    }
+    if weights.ndim == 4 and int(weights.shape[-1]) == int(weights.shape[-2]):
+        diag = weights.diagonal(dim1=-2, dim2=-1)
+        eigvals = torch.linalg.eigvalsh(weights).reshape(-1, int(weights.shape[-1]))
+        offdiag = weights - torch.diag_embed(diag)
+        stats.update(
+            {
+                "kind": "full_group_metric",
+                "diag_min": float(diag.min().item()),
+                "diag_max": float(diag.max().item()),
+                "diag_mean": float(diag.mean().item()),
+                "diag_std": float(diag.std(unbiased=False).item()),
+                "eig_min": float(eigvals.min().item()),
+                "eig_max": float(eigvals.max().item()),
+                "eig_mean": float(eigvals.mean().item()),
+                "offdiag_abs_mean": float(offdiag.abs().mean().item()),
+                "trace_mean": float(diag.sum(dim=-1).mean().item()),
+            }
+        )
+        return stats
+    flat = weights.reshape(-1)
+    stats.update(
+        {
+            "kind": "diag",
+            "min": float(flat.min().item()),
+            "max": float(flat.max().item()),
+            "mean": float(flat.mean().item()),
+            "std": float(flat.std(unbiased=False).item()),
+        }
+    )
+    return stats
 
 
 def _build_row_weights(
