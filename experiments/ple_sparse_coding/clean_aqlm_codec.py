@@ -148,6 +148,41 @@ def reconstruction_mse(
     return float(row_error.mean().item())
 
 
+def _metric_factor(metric: torch.Tensor) -> torch.Tensor:
+    if metric.ndim == 1:
+        return metric.float().clamp_min(1.0e-8).sqrt()
+    if metric.ndim != 2 or int(metric.shape[0]) != int(metric.shape[1]):
+        raise ValueError(f"metric must be [D] or [D,D], got {tuple(metric.shape)}")
+    metric = 0.5 * (metric.float() + metric.float().T)
+    eye = torch.eye(metric.shape[0], dtype=metric.dtype, device=metric.device)
+    for jitter in (0.0, 1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4):
+        try:
+            return torch.linalg.cholesky(metric + eye * jitter)
+        except RuntimeError:
+            continue
+    eigvals, eigvecs = torch.linalg.eigh(metric)
+    eigvals = eigvals.clamp_min(1.0e-6)
+    repaired = (eigvecs * eigvals.unsqueeze(0)) @ eigvecs.T
+    return torch.linalg.cholesky(repaired + eye * 1.0e-6)
+
+
+def _to_metric_space(x: torch.Tensor, factor: torch.Tensor | None) -> torch.Tensor:
+    if factor is None:
+        return x
+    if factor.ndim == 1:
+        return x * factor
+    return x @ factor
+
+
+def _metric_centers_to_raw(centers: torch.Tensor, factor: torch.Tensor | None) -> torch.Tensor:
+    if factor is None:
+        return centers
+    if factor.ndim == 1:
+        return centers * factor.reciprocal()
+    # centers_metric = centers_raw @ factor, so solve factor.T @ centers_raw.T = centers_metric.T.
+    return torch.linalg.solve(factor.T, centers.T).T
+
+
 def assign_greedy(x: torch.Tensor, codebooks: Sequence[torch.Tensor], *, chunk: int) -> tuple[torch.Tensor, torch.Tensor]:
     residual = x
     recon = torch.zeros_like(x)
@@ -509,12 +544,16 @@ def build_clean_aqlm_ple_from_weight(
     num_groups = ple_dim // group_size
     objective_weights_cpu = None
     if objective_weights is not None:
-        if tuple(objective_weights.shape) != (num_layers, num_groups, group_size):
+        expected_diag = (num_layers, num_groups, group_size)
+        expected_full = (num_layers, num_groups, group_size, group_size)
+        if tuple(objective_weights.shape) not in {expected_diag, expected_full}:
             raise ValueError(
                 f"objective_weights shape {tuple(objective_weights.shape)} must be "
-                f"{(num_layers, num_groups, group_size)}"
+                f"{expected_diag} or {expected_full}"
             )
-        objective_weights_cpu = objective_weights.detach().to("cpu", dtype=torch.float32).clamp_min(1.0e-8)
+        objective_weights_cpu = objective_weights.detach().to("cpu", dtype=torch.float32)
+        if objective_weights_cpu.ndim == 3:
+            objective_weights_cpu = objective_weights_cpu.clamp_min(1.0e-8)
     train_source = str(train_token_source).strip().lower()
     if train_token_ids is not None:
         train_ids_cpu = train_token_ids.detach().to("cpu", dtype=torch.long).flatten().unique(sorted=True)
@@ -561,12 +600,11 @@ def build_clean_aqlm_ple_from_weight(
             col0 = start_col + group_idx * group_size
             col1 = col0 + group_size
             x_cpu = weight_2d[:, col0:col1].float().contiguous()
-            metric_scale = None
+            metric_factor = None
             if objective_weights_cpu is not None:
-                metric_scale = objective_weights_cpu[layer_idx, group_idx].sqrt().to(device=device)
+                metric_factor = _metric_factor(objective_weights_cpu[layer_idx, group_idx].to(device=device))
             x_train = x_cpu.index_select(0, train_ids_cpu).to(device=device)
-            if metric_scale is not None:
-                x_train = x_train * metric_scale
+            x_train = _to_metric_space(x_train, metric_factor)
             if verbose:
                 print(
                     f"clean AQLM layer={layer_idx:02d} group={group_idx:02d} "
@@ -595,11 +633,10 @@ def build_clean_aqlm_ple_from_weight(
                     sample_weight=train_sample_weight,
                     verbose=verbose,
                 )
-            if metric_scale is None:
+            if metric_factor is None:
                 raw_group_codebooks = group_codebooks
             else:
-                inv_metric_scale = metric_scale.reciprocal()
-                raw_group_codebooks = [centers * inv_metric_scale for centers in group_codebooks]
+                raw_group_codebooks = [_metric_centers_to_raw(centers, metric_factor) for centers in group_codebooks]
             codebooks[layer_idx, group_idx] = torch.stack(
                 [centers.detach().to("cpu", dtype=output_dtype) for centers in raw_group_codebooks],
                 dim=0,
@@ -608,8 +645,7 @@ def build_clean_aqlm_ple_from_weight(
             for start in range(0, vocab_size, int(assign_chunk)):
                 stop = min(start + int(assign_chunk), vocab_size)
                 xb = x_cpu[start:stop].to(device=device)
-                if metric_scale is not None:
-                    xb = xb * metric_scale
+                xb = _to_metric_space(xb, metric_factor)
                 if assignment_mode == "beam":
                     labels, _ = assign_beam(
                         xb,
@@ -662,16 +698,26 @@ def reconstruction_error_report(
     layer_rel = []
     layer_weighted_rel = []
     weights_flat = None
+    metric_blocks = None
     if objective_weights is not None:
         weights = objective_weights.detach().to("cpu", dtype=torch.float32)
-        if weights.ndim == 3 and int(weights.shape[0]) == num_layers and int(weights.numel()) == num_layers * ple_dim:
+        if weights.ndim == 4 and int(weights.shape[0]) == num_layers and int(weights.shape[2]) == int(weights.shape[3]):
+            metric_blocks = weights
+            if int(weights.shape[1]) * int(weights.shape[2]) != int(ple_dim):
+                raise ValueError(
+                    f"objective metric shape {tuple(objective_weights.shape)} is incompatible with "
+                    f"{(num_layers, ple_dim)}"
+                )
+        elif weights.ndim == 3 and int(weights.shape[0]) == num_layers and int(weights.numel()) == num_layers * ple_dim:
             weights = weights.reshape(num_layers, ple_dim)
-        elif tuple(weights.shape) != (num_layers, ple_dim):
+            weights_flat = weights.reshape(1, num_layers * ple_dim).clamp_min(1.0e-8)
+        elif tuple(weights.shape) == (num_layers, ple_dim):
+            weights_flat = weights.reshape(1, num_layers * ple_dim).clamp_min(1.0e-8)
+        else:
             raise ValueError(
                 f"objective_weights shape {tuple(objective_weights.shape)} is incompatible with "
-                f"{(num_layers, ple_dim)}"
+                f"{(num_layers, ple_dim)} or full group metrics"
             )
-        weights_flat = weights.reshape(1, num_layers * ple_dim).clamp_min(1.0e-8)
     for layer_idx in range(num_layers):
         col0 = layer_idx * ple_dim
         col1 = col0 + ple_dim
@@ -683,6 +729,15 @@ def reconstruction_error_report(
             layer_weighted_rel.append(
                 float(((e.square() * w).sum() / (t.square() * w).sum().clamp_min(1.0e-12)).item())
             )
+        elif metric_blocks is not None:
+            group_size = int(metric_blocks.shape[2])
+            num_groups = int(metric_blocks.shape[1])
+            e_blocks = e.reshape(sample, num_groups, group_size)
+            t_blocks = t.reshape(sample, num_groups, group_size)
+            g_blocks = metric_blocks[layer_idx]
+            err_metric = torch.einsum("ngd,gde,nge->", e_blocks, g_blocks, e_blocks)
+            tgt_metric = torch.einsum("ngd,gde,nge->", t_blocks, g_blocks, t_blocks)
+            layer_weighted_rel.append(float((err_metric / tgt_metric.clamp_min(1.0e-12)).item()))
     report = {
         "sample_tokens": int(sample),
         "rel_mse": float(rel_mse.item()),
@@ -697,6 +752,21 @@ def reconstruction_error_report(
         report.update(
             {
                 "objective_weighted_rel_mse": float(weighted_rel_mse.item()),
+                "objective_weighted_per_layer_rel_mse_mean": float(sum(layer_weighted_rel) / len(layer_weighted_rel)),
+                "objective_weighted_per_layer_rel_mse_max": float(max(layer_weighted_rel)),
+                "objective_weighted_per_layer_rel_mse": layer_weighted_rel,
+            }
+        )
+    elif metric_blocks is not None:
+        group_size = int(metric_blocks.shape[2])
+        num_groups = int(metric_blocks.shape[1])
+        err_blocks = err.reshape(sample, num_layers, num_groups, group_size)
+        orig_blocks = original.reshape(sample, num_layers, num_groups, group_size)
+        weighted_err = torch.einsum("nlgd,lgde,nlge->", err_blocks, metric_blocks, err_blocks)
+        weighted_orig = torch.einsum("nlgd,lgde,nlge->", orig_blocks, metric_blocks, orig_blocks)
+        report.update(
+            {
+                "objective_weighted_rel_mse": float((weighted_err / weighted_orig.clamp_min(1.0e-12)).item()),
                 "objective_weighted_per_layer_rel_mse_mean": float(sum(layer_weighted_rel) / len(layer_weighted_rel)),
                 "objective_weighted_per_layer_rel_mse_max": float(max(layer_weighted_rel)),
                 "objective_weighted_per_layer_rel_mse": layer_weighted_rel,
