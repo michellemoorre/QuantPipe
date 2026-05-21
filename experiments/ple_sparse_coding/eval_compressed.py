@@ -32,7 +32,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 from code_book_ple import find_module_with_attr
-from sparse_coding_embeddings import SparseCodedPLEEmbedding
+from codec import sparse_ple_from_payload
 
 
 def load_sparse_ple_into_model(model, payload_path: str, device: torch.device) -> None:
@@ -46,52 +46,7 @@ def load_sparse_ple_into_model(model, payload_path: str, device: torch.device) -
     original_module_type = type(owner.embed_tokens_per_layer).__name__
     original_module_id = id(owner.embed_tokens_per_layer)
 
-    common_kwargs = dict(
-        indices=payload["indices"],
-        num_layers=int(payload["num_layers"]),
-        num_groups=int(payload["num_groups"]),
-        ple_dim=int(payload["ple_dim"]),
-        subdim=int(payload["subdim"]),
-        num_atoms=int(payload["num_atoms"]),
-        num_sparse=int(payload["num_sparse"]),
-        vocab_size=int(payload["vocab_size"]),
-        embed_scale=float(payload["embed_scale"]),
-        compute_dtype=torch.bfloat16,
-    )
-
-    dict_kwargs = {}
-    if payload.get("dict_quantized", False):
-        dict_kwargs.update(
-            dict_q4=payload["dict_q4"],
-            dict_scales=payload["dict_scales"],
-            dict_offsets=payload["dict_offsets"],
-            dict_group_size=int(payload["dict_group_size"]),
-        )
-    else:
-        dict_kwargs.update(dict_fp=payload["dict_fp"])
-
-    coef_kwargs = {}
-    if payload.get("coef_quantized", False):
-        coef_kwargs.update(
-            coef_q4=payload["coef_q4"],
-            coef_scales=payload["coef_scales"],
-            coef_offsets=payload["coef_offsets"],
-            coef_group_size=int(payload["coef_group_size"]),
-        )
-    else:
-        coef_kwargs.update(coef_fp=payload["coef_fp"])
-
-    prenorm_kwargs = {}
-    if payload.get("use_prenorm", False):
-        prenorm_kwargs.update(
-            row_mu=payload["row_mu"],
-            row_sigma=payload["row_sigma"],
-        )
-
-    compressed = SparseCodedPLEEmbedding(
-        **common_kwargs, **dict_kwargs, **coef_kwargs, **prenorm_kwargs
-    )
-    compressed = compressed.to(device)
+    compressed = sparse_ple_from_payload(payload, compute_dtype=torch.bfloat16).to(device)
 
     owner.embed_tokens_per_layer = compressed
 

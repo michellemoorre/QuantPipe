@@ -105,6 +105,131 @@ def dequantize_int4_symmetric_groupwise(
     return deq.view(*rows, padded_width)[..., :width]
 
 
+def pack_indices_14bit(indices: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned atom indices into a little-endian 14-bit stream.
+
+    Four 14-bit values are packed into seven bytes. This is the exact format
+    needed for K=16384 dictionaries.
+    """
+    flat = indices.detach().to("cpu", dtype=torch.int64).reshape(-1).contiguous()
+    if flat.numel() == 0:
+        return torch.empty(0, dtype=torch.uint8)
+    min_value = int(flat.min().item())
+    max_value = int(flat.max().item())
+    if min_value < 0 or max_value >= (1 << 14):
+        raise ValueError(f"indices must be in [0, 16383], got min={min_value} max={max_value}")
+    pad = (-flat.numel()) % 4
+    if pad:
+        flat = torch.cat([flat, torch.zeros(pad, dtype=flat.dtype)], dim=0)
+    grouped = flat.view(-1, 4)
+    words = (
+        grouped[:, 0]
+        | (grouped[:, 1] << 14)
+        | (grouped[:, 2] << 28)
+        | (grouped[:, 3] << 42)
+    )
+    shifts = torch.arange(7, dtype=torch.int64).mul_(8)
+    return ((words.unsqueeze(1) >> shifts.unsqueeze(0)) & 0xFF).to(torch.uint8).reshape(-1).contiguous()
+
+
+def unpack_indices_14bit(packed: torch.Tensor, *, count: int) -> torch.Tensor:
+    """Unpack a little-endian 14-bit index stream produced by pack_indices_14bit."""
+    count = int(count)
+    if count < 0:
+        raise ValueError(f"count must be non-negative, got {count}")
+    if count == 0:
+        return torch.empty(0, dtype=torch.int64)
+    packed_cpu = packed.detach().to("cpu", dtype=torch.uint8).reshape(-1).contiguous()
+    groups = math.ceil(count / 4)
+    expected_bytes = groups * 7
+    if packed_cpu.numel() < expected_bytes:
+        raise ValueError(f"packed stream has {packed_cpu.numel()} bytes, expected at least {expected_bytes}")
+    packed_cpu = packed_cpu[:expected_bytes].view(groups, 7).to(torch.int64)
+    shifts = torch.arange(7, dtype=torch.int64).mul_(8)
+    words = (packed_cpu << shifts.unsqueeze(0)).sum(dim=1)
+    values = torch.stack(
+        [
+            words & 0x3FFF,
+            (words >> 14) & 0x3FFF,
+            (words >> 28) & 0x3FFF,
+            (words >> 42) & 0x3FFF,
+        ],
+        dim=1,
+    ).reshape(-1)
+    return values[:count].contiguous()
+
+
+def _indices_shape_tuple(shape: Any) -> tuple[int, int, int, int]:
+    if isinstance(shape, torch.Tensor):
+        values = shape.detach().cpu().tolist()
+    else:
+        values = list(shape)
+    if len(values) != 4:
+        raise ValueError(f"indices_shape must have 4 values, got {values}")
+    return tuple(int(value) for value in values)  # type: ignore[return-value]
+
+
+def flatten_active_indices(
+    indices: torch.Tensor,
+    num_sparse_by_support_block: Optional[Sequence[int] | torch.Tensor],
+) -> torch.Tensor:
+    """Flatten only deploy-active support entries, dropping padded schedule slots."""
+    indices_cpu = indices.detach().to("cpu")
+    if num_sparse_by_support_block is None:
+        return indices_cpu.reshape(-1).contiguous()
+    schedule = [int(value) for value in (
+        num_sparse_by_support_block.detach().cpu().tolist()
+        if isinstance(num_sparse_by_support_block, torch.Tensor)
+        else num_sparse_by_support_block
+    )]
+    if len(schedule) != indices_cpu.shape[0]:
+        raise ValueError(f"schedule length {len(schedule)} does not match support blocks {indices_cpu.shape[0]}")
+    parts = []
+    max_sparse = int(indices_cpu.shape[-1])
+    for block_idx, active_sparse in enumerate(schedule):
+        if active_sparse < 0 or active_sparse > max_sparse:
+            raise ValueError(f"bad active sparse count {active_sparse} for block {block_idx}")
+        parts.append(indices_cpu[block_idx, :, :, :active_sparse].reshape(-1))
+    if not parts:
+        return torch.empty(0, dtype=indices_cpu.dtype)
+    return torch.cat(parts, dim=0).contiguous()
+
+
+def restore_active_indices(
+    flat_indices: torch.Tensor,
+    *,
+    indices_shape: Sequence[int] | torch.Tensor,
+    num_sparse_by_support_block: Optional[Sequence[int] | torch.Tensor],
+) -> torch.Tensor:
+    """Restore the padded runtime indices tensor from deploy-active flattened ids."""
+    shape = _indices_shape_tuple(indices_shape)
+    out = torch.zeros(shape, dtype=torch.int64)
+    flat = flat_indices.detach().to("cpu", dtype=torch.int64).reshape(-1)
+    if num_sparse_by_support_block is None:
+        expected = int(math.prod(shape))
+        if flat.numel() != expected:
+            raise ValueError(f"flat index count {flat.numel()} does not match expected {expected}")
+        return flat.view(shape).contiguous()
+    schedule = [int(value) for value in (
+        num_sparse_by_support_block.detach().cpu().tolist()
+        if isinstance(num_sparse_by_support_block, torch.Tensor)
+        else num_sparse_by_support_block
+    )]
+    if len(schedule) != shape[0]:
+        raise ValueError(f"schedule length {len(schedule)} does not match support blocks {shape[0]}")
+    offset = 0
+    _, groups, vocab_size, max_sparse = shape
+    for block_idx, active_sparse in enumerate(schedule):
+        if active_sparse < 0 or active_sparse > max_sparse:
+            raise ValueError(f"bad active sparse count {active_sparse} for block {block_idx}")
+        count = groups * vocab_size * active_sparse
+        out[block_idx, :, :, :active_sparse] = flat[offset : offset + count].view(groups, vocab_size, active_sparse)
+        offset += count
+    if offset != flat.numel():
+        raise ValueError(f"unused packed index values: consumed {offset}, total {flat.numel()}")
+    return out.contiguous()
+
+
 def make_dct_basis(
     width: int,
     *,
@@ -1225,8 +1350,13 @@ def reconstruction_error_report(
 
 
 def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> None:
+    indices_cpu = compressed.indices.detach().cpu()
+    sparse_schedule = (
+        compressed.num_sparse_by_support_block.detach().cpu()
+        if compressed.num_sparse_by_support_block is not None
+        else None
+    )
     payload: dict[str, Any] = {
-        "indices": compressed.indices.detach().cpu(),
         "embed_scale": compressed.embed_scale,
         "num_layers": compressed.num_layers,
         "num_groups": compressed.num_groups,
@@ -1239,11 +1369,7 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "support_block_layers": compressed.support_block_layers,
         "num_support_blocks": compressed.num_support_blocks,
         "index_storage_bits": compressed.index_storage_bits,
-        "num_sparse_by_support_block": (
-            compressed.num_sparse_by_support_block.detach().cpu()
-            if compressed.num_sparse_by_support_block is not None
-            else None
-        ),
+        "num_sparse_by_support_block": sparse_schedule,
         "dict_quantized": compressed.dict_quantized,
         "coef_quantized": compressed.coef_quantized,
         "use_prenorm": compressed.use_prenorm,
@@ -1251,6 +1377,15 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "fixed_width": compressed.fixed_width,
         "use_tail_basis": compressed.use_tail_basis,
     }
+    if compressed.index_storage_bits == 14:
+        active_indices = flatten_active_indices(indices_cpu, sparse_schedule)
+        payload["indices_encoding"] = "packed_uint14_active"
+        payload["indices_shape"] = tuple(int(value) for value in indices_cpu.shape)
+        payload["indices_num_values"] = int(active_indices.numel())
+        payload["indices_packed"] = pack_indices_14bit(active_indices)
+    else:
+        payload["indices_encoding"] = "tensor"
+        payload["indices"] = indices_cpu
     if compressed.fixed_width:
         payload["fixed_basis"] = compressed.fixed_basis.detach().cpu()
     if compressed.use_tail_basis:
@@ -1288,3 +1423,92 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
             payload["fixed_coef_fp"] = compressed.fixed_coef_fp.detach().cpu()
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, path)
+
+
+def indices_from_sparse_ple_payload(payload: dict[str, Any]) -> torch.Tensor:
+    """Decode indices from either legacy tensor payloads or packed idx14 payloads."""
+    if "indices" in payload:
+        return payload["indices"]
+    encoding = str(payload.get("indices_encoding", ""))
+    if encoding != "packed_uint14_active":
+        raise ValueError(f"Unsupported sparse PLE indices encoding: {encoding!r}")
+    flat = unpack_indices_14bit(payload["indices_packed"], count=int(payload["indices_num_values"]))
+    return restore_active_indices(
+        flat,
+        indices_shape=payload["indices_shape"],
+        num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+    )
+
+
+def sparse_ple_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dtype) -> SparseCodedPLEEmbedding:
+    """Build a SparseCodedPLEEmbedding from a serialized payload."""
+    common_kwargs = dict(
+        indices=indices_from_sparse_ple_payload(payload),
+        num_layers=int(payload["num_layers"]),
+        num_groups=int(payload["num_groups"]),
+        ple_dim=int(payload["ple_dim"]),
+        subdim=int(payload["subdim"]),
+        atom_dim=int(payload.get("atom_dim", payload["subdim"])),
+        num_atoms=int(payload["num_atoms"]),
+        num_sparse=int(payload["num_sparse"]),
+        vocab_size=int(payload["vocab_size"]),
+        embed_scale=float(payload["embed_scale"]),
+        compute_dtype=compute_dtype,
+        support_block_layers=int(payload.get("support_block_layers", 1)),
+        num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
+        index_storage_bits=payload.get("index_storage_bits"),
+        fixed_basis=payload.get("fixed_basis"),
+        tail_basis=payload.get("tail_basis"),
+        quantization_mode=str(payload.get("quantization_mode", "affine")),
+    )
+
+    dict_kwargs: dict[str, Any]
+    if payload.get("dict_quantized", False):
+        dict_kwargs = dict(
+            dict_q4=payload["dict_q4"],
+            dict_scales=payload["dict_scales"],
+            dict_offsets=payload.get("dict_offsets"),
+            dict_group_size=int(payload["dict_group_size"]),
+        )
+    else:
+        dict_kwargs = dict(dict_fp=payload["dict_fp"])
+
+    coef_kwargs: dict[str, Any]
+    if payload.get("coef_quantized", False):
+        coef_kwargs = dict(
+            coef_q4=payload["coef_q4"],
+            coef_scales=payload["coef_scales"],
+            coef_offsets=payload.get("coef_offsets"),
+            coef_group_size=int(payload["coef_group_size"]),
+        )
+    else:
+        coef_kwargs = dict(coef_fp=payload["coef_fp"])
+
+    fixed_coef_kwargs: dict[str, Any] = {}
+    if int(payload.get("fixed_width", 0)):
+        if "fixed_coef_q4" in payload:
+            fixed_coef_kwargs = dict(
+                fixed_coef_q4=payload["fixed_coef_q4"],
+                fixed_coef_scales=payload["fixed_coef_scales"],
+                fixed_coef_offsets=payload.get("fixed_coef_offsets"),
+                fixed_coef_group_size=int(payload["fixed_coef_group_size"]),
+            )
+        else:
+            fixed_coef_kwargs = dict(fixed_coef_fp=payload["fixed_coef_fp"])
+
+    prenorm_kwargs: dict[str, Any] = {}
+    if payload.get("use_prenorm", False):
+        prenorm_kwargs = dict(row_mu=payload["row_mu"], row_sigma=payload["row_sigma"])
+
+    return SparseCodedPLEEmbedding(
+        **common_kwargs,
+        **dict_kwargs,
+        **coef_kwargs,
+        **fixed_coef_kwargs,
+        **prenorm_kwargs,
+    )
+
+
+def load_sparse_ple_payload(path: Path, *, compute_dtype: torch.dtype) -> SparseCodedPLEEmbedding:
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    return sparse_ple_from_payload(payload, compute_dtype=compute_dtype)
