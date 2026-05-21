@@ -8,7 +8,121 @@ from typing import Any, Sequence
 import torch
 from torch import nn
 
-from experiments.ple_sparse_coding.codec import gpu_kmeans
+from experiments.ple_sparse_coding.kmeans import gpu_kmeans
+
+
+def runtime_code_dtype(num_codes: int) -> torch.dtype:
+    if int(num_codes) <= 256:
+        return torch.uint8
+    if int(num_codes) <= 32768:
+        return torch.int16
+    return torch.int32
+
+
+def index_bit_width(num_codes: int) -> int:
+    return max(1, int(math.ceil(math.log2(max(int(num_codes), 2)))))
+
+
+def _packed_index_bytes(numel: int, bit_width: int) -> int:
+    return int(math.ceil(int(numel) * int(bit_width) / 8))
+
+
+def _normalize_index_shape(shape: Sequence[int] | torch.Tensor) -> tuple[int, ...]:
+    if isinstance(shape, torch.Tensor):
+        values = shape.detach().cpu().tolist()
+    else:
+        values = list(shape)
+    if not values:
+        raise ValueError("index shape cannot be empty")
+    return tuple(int(value) for value in values)
+
+
+def pack_uint_indices(indices: torch.Tensor, bit_width: int, *, chunk_values: int = 1_048_576) -> torch.Tensor:
+    """Pack unsigned integer indices into a little-endian bitstream on CPU."""
+    bit_width = int(bit_width)
+    if bit_width < 1 or bit_width > 32:
+        raise ValueError(f"bit_width must be in [1, 32], got {bit_width}")
+    flat = indices.detach().to("cpu").reshape(-1).contiguous()
+    count = int(flat.numel())
+    if count == 0:
+        return torch.empty(0, dtype=torch.uint8)
+    min_value = int(flat.min().item())
+    max_value = int(flat.max().item())
+    if min_value < 0 or max_value >= (1 << bit_width):
+        raise ValueError(f"indices exceed {bit_width}-bit range: min={min_value} max={max_value}")
+
+    if bit_width == 8:
+        return flat.to(torch.uint8).contiguous()
+
+    import numpy as np
+
+    flat_np = flat.numpy()
+    if bit_width == 16:
+        return torch.from_numpy(flat_np.astype("<u2", copy=False).view(np.uint8).copy())
+    if bit_width == 32:
+        return torch.from_numpy(flat_np.astype("<u4", copy=False).view(np.uint8).copy())
+
+    total_bytes = _packed_index_bytes(count, bit_width)
+    out = np.zeros(total_bytes, dtype=np.uint8)
+    lanes = np.arange(bit_width, dtype=np.uint64)
+    chunk_values = max(8, int(chunk_values))
+    chunk_values = max(8, (chunk_values // 8) * 8)
+    for start in range(0, count, chunk_values):
+        stop = min(start + chunk_values, count)
+        vals = flat_np[start:stop].astype(np.uint64, copy=False)
+        bits = ((vals[:, None] >> lanes[None, :]) & 1).astype(np.uint8, copy=False).reshape(-1)
+        packed = np.packbits(bits, bitorder="little")
+        byte_start = (start * bit_width) // 8
+        out[byte_start : byte_start + packed.size] = packed
+    return torch.from_numpy(out)
+
+
+def unpack_uint_indices(
+    packed: torch.Tensor,
+    shape: Sequence[int] | torch.Tensor,
+    bit_width: int,
+    *,
+    dtype: torch.dtype = torch.long,
+    chunk_values: int = 1_048_576,
+) -> torch.Tensor:
+    """Unpack a little-endian bitstream created by :func:`pack_uint_indices`."""
+    bit_width = int(bit_width)
+    if bit_width < 1 or bit_width > 32:
+        raise ValueError(f"bit_width must be in [1, 32], got {bit_width}")
+    shape_tuple = _normalize_index_shape(shape)
+    count = int(math.prod(shape_tuple))
+    packed_cpu = packed.detach().to("cpu", dtype=torch.uint8).reshape(-1).contiguous()
+    expected = _packed_index_bytes(count, bit_width)
+    if int(packed_cpu.numel()) < expected:
+        raise ValueError(f"packed stream has {packed_cpu.numel()} bytes, expected at least {expected}")
+    packed_cpu = packed_cpu[:expected]
+    if count == 0:
+        return torch.empty(shape_tuple, dtype=dtype)
+
+    if bit_width == 8:
+        return packed_cpu[:count].to(dtype=dtype).reshape(shape_tuple).contiguous()
+
+    import numpy as np
+
+    packed_np = packed_cpu.numpy()
+    if bit_width in {16, 32}:
+        np_dtype = np.dtype("<u2" if bit_width == 16 else "<u4")
+        values = np.frombuffer(packed_np.tobytes(), dtype=np_dtype, count=count).astype(np.int64, copy=False)
+        return torch.from_numpy(values.copy()).to(dtype=dtype).reshape(shape_tuple).contiguous()
+
+    out = torch.empty(count, dtype=torch.long)
+    lanes = np.arange(bit_width, dtype=np.uint64)
+    chunk_values = max(8, int(chunk_values))
+    chunk_values = max(8, (chunk_values // 8) * 8)
+    for start in range(0, count, chunk_values):
+        stop = min(start + chunk_values, count)
+        n_values = stop - start
+        byte_start = (start * bit_width) // 8
+        byte_stop = byte_start + _packed_index_bytes(n_values, bit_width)
+        bits = np.unpackbits(packed_np[byte_start:byte_stop], bitorder="little")[: n_values * bit_width]
+        values = (bits.reshape(n_values, bit_width).astype(np.uint64, copy=False) << lanes[None, :]).sum(axis=1)
+        out[start:stop] = torch.from_numpy(values.astype(np.int64, copy=False))
+    return out.to(dtype=dtype).reshape(shape_tuple).contiguous()
 
 
 def assign_nearest(x: torch.Tensor, centers: torch.Tensor, chunk: int) -> torch.Tensor:
@@ -133,10 +247,7 @@ class CleanAQLMPLEEmbedding(nn.Module):
             raise ValueError("codes and codebooks disagree on layer/group/stage axes")
         if int(ple_dim) != num_groups * group_size:
             raise ValueError("ple_dim must equal groups * group_size")
-        if num_codes > 256:
-            codes = codes.to(torch.int16)
-        else:
-            codes = codes.to(torch.uint8)
+        codes = codes.to(runtime_code_dtype(num_codes))
         self.num_layers = num_layers
         self.num_groups = num_groups
         self.vocab_size = vocab_size
@@ -148,7 +259,7 @@ class CleanAQLMPLEEmbedding(nn.Module):
         self.compute_dtype = compute_dtype
         self.index_storage_bits = int(index_storage_bits) if index_storage_bits is not None else None
         self.register_buffer("codes", codes.contiguous(), persistent=True)
-        self.codebooks = nn.Parameter(codebooks.to(compute_dtype).contiguous(), requires_grad=False)
+        self.register_buffer("codebooks", codebooks.to(compute_dtype).contiguous(), persistent=True)
         self.register_buffer("forward_calls", torch.zeros((), dtype=torch.long), persistent=False)
         self.register_buffer("forward_tokens", torch.zeros((), dtype=torch.long), persistent=False)
 
@@ -159,30 +270,41 @@ class CleanAQLMPLEEmbedding(nn.Module):
         self.forward_calls += 1
         self.forward_tokens += batch * seq
 
-        layer_outs = []
+        out = torch.empty(
+            num_tokens,
+            self.num_layers,
+            self.ple_dim,
+            dtype=self.compute_dtype,
+            device=flat_ids.device,
+        )
         for layer_idx in range(self.num_layers):
-            group_outs = []
             for group_idx in range(self.num_groups):
+                col0 = group_idx * self.group_size
+                col1 = col0 + self.group_size
                 labels = self.codes[layer_idx, group_idx].index_select(0, flat_ids).to(torch.long)
-                sub = torch.zeros(num_tokens, self.group_size, dtype=self.compute_dtype, device=flat_ids.device)
+                sub = out[:, layer_idx, col0:col1]
+                sub.zero_()
                 for stage_idx in range(self.stages):
                     centers = self.codebooks[layer_idx, group_idx, stage_idx]
                     sub = sub + centers.index_select(0, labels[:, stage_idx])
-                group_outs.append(sub)
-            layer_outs.append(torch.cat(group_outs, dim=-1).view(batch, seq, self.ple_dim))
-        out = torch.stack(layer_outs, dim=2)
+                out[:, layer_idx, col0:col1] = sub
         return (out * self.embed_scale).reshape(batch, seq, self.num_layers * self.ple_dim)
 
     def storage_bytes(self) -> dict[str, int]:
         if self.index_storage_bits is None:
             code_bytes = self.codes.numel() * self.codes.element_size()
         else:
-            code_bytes = int(math.ceil(self.codes.numel() * self.index_storage_bits / 8))
+            code_bytes = _packed_index_bytes(self.codes.numel(), self.index_storage_bits)
+        runtime_code_bytes = self.codes.numel() * self.codes.element_size()
+        codebook_bytes = self.codebooks.numel() * self.codebooks.element_size()
         out = {
             "codes": code_bytes,
-            "codebooks": self.codebooks.numel() * self.codebooks.element_size(),
+            "codes_packed": code_bytes,
+            "codes_runtime_unpacked": runtime_code_bytes,
+            "codebooks": codebook_bytes,
         }
-        out["total"] = sum(out.values())
+        out["total"] = code_bytes + codebook_bytes
+        out["runtime_unpacked_total"] = runtime_code_bytes + codebook_bytes
         return out
 
 
@@ -217,8 +339,8 @@ def build_clean_aqlm_ple_from_weight(
     else:
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
         train_ids_cpu = torch.randperm(vocab_size, generator=gen)[: int(train_tokens)]
-    index_storage_bits = max(1, int(math.ceil(math.log2(max(int(num_codes), 2)))))
-    code_dtype = torch.int16 if int(num_codes) > 256 else torch.uint8
+    index_storage_bits = index_bit_width(int(num_codes))
+    code_dtype = runtime_code_dtype(int(num_codes))
     codes = torch.empty(num_layers, num_groups, vocab_size, stages, dtype=code_dtype)
     codebooks = torch.empty(num_layers, num_groups, stages, num_codes, group_size, dtype=output_dtype)
     assignment_mode = str(assignment).strip().lower()
@@ -295,7 +417,7 @@ def reconstruction_error_report(
     sample = min(int(num_sample_tokens), vocab_size)
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 17)
     token_ids = torch.randperm(vocab_size, generator=gen)[:sample]
-    device = next(compressed.parameters()).device
+    device = compressed.codebooks.device
     original = original_weight_2d.index_select(0, token_ids).float()
     recon = compressed(token_ids.to(device=device).view(1, -1)).detach().cpu().float()
     recon = recon.reshape(sample, num_layers * ple_dim) / float(compressed.embed_scale)
@@ -318,8 +440,10 @@ def reconstruction_error_report(
 
 
 def save_clean_aqlm_payload(path: Path, module: CleanAQLMPLEEmbedding) -> None:
+    bit_width = module.index_storage_bits or index_bit_width(module.num_codes)
+    packed_codes = pack_uint_indices(module.codes, bit_width)
     payload = {
-        "format": "clean_aqlm_ple_v1",
+        "format": "clean_aqlm_ple_v2",
         "num_layers": module.num_layers,
         "num_groups": module.num_groups,
         "vocab_size": module.vocab_size,
@@ -328,18 +452,30 @@ def save_clean_aqlm_payload(path: Path, module: CleanAQLMPLEEmbedding) -> None:
         "group_size": module.group_size,
         "ple_dim": module.ple_dim,
         "embed_scale": module.embed_scale,
-        "index_storage_bits": module.index_storage_bits,
-        "codes": module.codes.detach().cpu(),
+        "index_storage_bits": bit_width,
+        "codes_shape": tuple(int(value) for value in module.codes.shape),
+        "codes_packed": packed_codes,
         "codebooks": module.codebooks.detach().cpu(),
+        "storage_bytes": module.storage_bytes(),
     }
     torch.save(payload, path)
 
 
 def clean_aqlm_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dtype) -> CleanAQLMPLEEmbedding:
-    if str(payload.get("format")) != "clean_aqlm_ple_v1":
+    payload_format = str(payload.get("format"))
+    if payload_format == "clean_aqlm_ple_v1":
+        codes = payload["codes"]
+    elif payload_format == "clean_aqlm_ple_v2":
+        codes = unpack_uint_indices(
+            payload["codes_packed"],
+            payload["codes_shape"],
+            int(payload["index_storage_bits"]),
+            dtype=runtime_code_dtype(int(payload["num_codes"])),
+        )
+    else:
         raise ValueError(f"Unsupported clean AQLM payload format: {payload.get('format')!r}")
     return CleanAQLMPLEEmbedding(
-        codes=payload["codes"],
+        codes=codes,
         codebooks=payload["codebooks"],
         ple_dim=int(payload["ple_dim"]),
         embed_scale=float(payload["embed_scale"]),

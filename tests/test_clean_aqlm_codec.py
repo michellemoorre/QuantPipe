@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from experiments.ple_sparse_coding.clean_aqlm_codec import (
+    CleanAQLMPLEEmbedding,
+    load_clean_aqlm_payload,
+    pack_uint_indices,
+    save_clean_aqlm_payload,
+    unpack_uint_indices,
+)
+from pipeline.steps.ple_aqlm_coding import _config_bool
+
+
+def test_uint_index_bitpack_roundtrip() -> None:
+    shape = (2, 3, 17, 2)
+    count = math.prod(shape)
+    for bit_width in (1, 2, 4, 5, 7, 8, 10, 16):
+        values = (torch.arange(count, dtype=torch.long) % (1 << bit_width)).reshape(shape)
+        packed = pack_uint_indices(values, bit_width, chunk_values=16)
+        assert packed.dtype == torch.uint8
+        assert packed.numel() == math.ceil(count * bit_width / 8)
+        restored = unpack_uint_indices(packed, shape, bit_width, dtype=torch.long, chunk_values=16)
+        assert torch.equal(restored, values)
+
+
+def test_clean_aqlm_forward_matches_manual_reconstruction() -> None:
+    codes = torch.tensor(
+        [
+            [
+                [[0, 1], [1, 2], [2, 3], [3, 0], [1, 1]],
+                [[1, 0], [2, 1], [3, 2], [0, 3], [2, 2]],
+            ],
+            [
+                [[2, 0], [3, 1], [0, 2], [1, 3], [3, 3]],
+                [[3, 2], [0, 3], [1, 0], [2, 1], [0, 0]],
+            ],
+        ],
+        dtype=torch.long,
+    )
+    codebooks = torch.arange(2 * 2 * 2 * 4 * 3, dtype=torch.float32).reshape(2, 2, 2, 4, 3) / 10.0
+    module = CleanAQLMPLEEmbedding(
+        codes=codes,
+        codebooks=codebooks,
+        ple_dim=6,
+        embed_scale=2.0,
+        compute_dtype=torch.float32,
+        index_storage_bits=2,
+    )
+    input_ids = torch.tensor([[0, 3, 4], [2, 1, 0]], dtype=torch.long)
+    actual = module(input_ids).reshape(2, 3, 2, 6) / 2.0
+
+    expected = torch.empty(2, 3, 2, 6)
+    for b in range(input_ids.shape[0]):
+        for s in range(input_ids.shape[1]):
+            token = int(input_ids[b, s])
+            for layer in range(2):
+                for group in range(2):
+                    col0 = group * 3
+                    expected[b, s, layer, col0 : col0 + 3] = (
+                        codebooks[layer, group, 0, codes[layer, group, token, 0]]
+                        + codebooks[layer, group, 1, codes[layer, group, token, 1]]
+                    )
+    assert torch.allclose(actual, expected)
+
+
+def test_clean_aqlm_payload_is_packed_and_roundtrips(tmp_path) -> None:
+    codes = (torch.arange(2 * 2 * 11 * 2, dtype=torch.long) % 32).reshape(2, 2, 11, 2)
+    codebooks = torch.randn(2, 2, 2, 32, 3)
+    module = CleanAQLMPLEEmbedding(
+        codes=codes,
+        codebooks=codebooks,
+        ple_dim=6,
+        embed_scale=1.5,
+        compute_dtype=torch.float32,
+        index_storage_bits=5,
+    )
+    path = tmp_path / "clean_aqlm_ple.pt"
+
+    save_clean_aqlm_payload(path, module)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    assert payload["format"] == "clean_aqlm_ple_v2"
+    assert "codes" not in payload
+    assert payload["codes_packed"].numel() == math.ceil(codes.numel() * 5 / 8)
+
+    loaded = load_clean_aqlm_payload(path, compute_dtype=torch.float32)
+    input_ids = torch.tensor([[0, 4, 10, 3]], dtype=torch.long)
+    assert torch.equal(loaded.codes, module.codes)
+    assert torch.allclose(loaded(input_ids), module(input_ids))
+    assert loaded.storage_bytes()["total"] == payload["storage_bytes"]["total"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("false", False),
+        ("0", False),
+        ("1", True),
+        ("off", False),
+        ("on", True),
+    ],
+)
+def test_config_bool_parses_strings(value: object, expected: bool) -> None:
+    assert _config_bool({"flag": value}, "flag", True) is expected
+
+
+def test_config_bool_rejects_ambiguous_string() -> None:
+    with pytest.raises(ValueError):
+        _config_bool({"flag": "definitely"}, "flag", True)

@@ -52,11 +52,11 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     assignment = str(config.get("assignment", "greedy"))
     beam_size = int(config.get("beam_size", 1))
     sample_tokens = int(config.get("reconstruction_sample_tokens", 2048))
-    save_payload = bool(config.get("save_payload", True))
-    verbose = bool(config.get("verbose", True))
+    save_payload = _config_bool(config, "save_payload", True)
+    verbose = _config_bool(config, "verbose", True)
 
     fit_device = torch.device(str(config.get("fit_device") or device_name))
-    compute_dtype = getattr(torch, str(config.get("compute_dtype", "bfloat16")))
+    compute_dtype = _resolve_torch_dtype(torch, config.get("compute_dtype", "bfloat16"), "compute_dtype")
     original_device = original_embedding.weight.device
     original_dtype = original_embedding.weight.dtype
     original_bytes = original_embedding.weight.numel() * original_embedding.weight.element_size()
@@ -107,9 +107,11 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         torch.cuda.empty_cache()
 
     payload_path = None
+    payload_file_bytes = None
     if save_payload:
         payload_path = artifacts.step_dir / "clean_aqlm_ple.pt"
         save_clean_aqlm_payload(payload_path, compressed)
+        payload_file_bytes = int(payload_path.stat().st_size)
 
     final_storage = compressed.storage_bytes()
     metrics = {
@@ -131,6 +133,8 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "original_bytes": int(original_bytes),
         "original_mib": original_bytes / 1024**2,
         "final_storage": _storage_metrics(final_storage, original_bytes),
+        "payload_file_bytes": payload_file_bytes,
+        "payload_file_mib": payload_file_bytes / 1024**2 if payload_file_bytes is not None else None,
         "final_reconstruction": final_reconstruction,
         "payload_path": str(payload_path) if payload_path is not None else None,
     }
@@ -142,6 +146,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         {
             "target": target,
             "payload_path": str(payload_path) if payload_path is not None else None,
+            "payload_file_bytes": payload_file_bytes,
             "final_storage": final_storage,
             "final_reconstruction": final_reconstruction,
         },
@@ -160,6 +165,33 @@ def _resolve_module_attr(root: Any, qualified_name: str) -> tuple[Any, str]:
             raise ValueError(f"Could not find module path {module_path!r} for target {qualified_name!r}")
         return modules[module_path], attr
     return root, attr
+
+
+def _config_bool(config: dict[str, Any], key: str, default: bool) -> bool:
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return bool(default)
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "n", "off", ""}:
+            return False
+    raise ValueError(f"{key} must be a boolean value, got {value!r}")
+
+
+def _resolve_torch_dtype(torch_module: Any, value: Any, key: str) -> Any:
+    if isinstance(value, torch_module.dtype):
+        return value
+    dtype_name = str(value).removeprefix("torch.")
+    dtype = getattr(torch_module, dtype_name, None)
+    if not isinstance(dtype, torch_module.dtype):
+        raise ValueError(f"{key} must name a torch dtype, got {value!r}")
+    return dtype
 
 
 def _storage_metrics(storage: dict[str, int], original_bytes: int) -> dict[str, Any]:
