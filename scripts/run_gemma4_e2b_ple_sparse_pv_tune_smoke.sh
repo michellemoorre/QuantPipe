@@ -66,6 +66,7 @@ fi
   "${train_args[@]}" \
   "${val_args[@]}" \
   --train-limit "${TRAIN_LIMIT:-32}" \
+  --train-limit-per-file "${TRAIN_LIMIT_PER_FILE:-0}" \
   --val-limit "${VAL_LIMIT:-32}" \
   --train-offset "${TRAIN_OFFSET:-0}" \
   --max-length "${MAX_LENGTH:-512}" \
