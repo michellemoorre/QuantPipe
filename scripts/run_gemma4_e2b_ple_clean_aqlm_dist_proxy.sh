@@ -25,6 +25,12 @@ OBJECTIVE_WEIGHT_POWER_VALUE="${OBJECTIVE_WEIGHT_POWER:-1.0}"
 OBJECTIVE_METRIC_SHRINKAGE_VALUE="${OBJECTIVE_METRIC_SHRINKAGE:-0.0}"
 OBJECTIVE_METRIC_EIG_FLOOR_VALUE="${OBJECTIVE_METRIC_EIG_FLOOR:-0.0}"
 OBJECTIVE_METRIC_EIG_CEIL_VALUE="${OBJECTIVE_METRIC_EIG_CEIL:-0.0}"
+OBJECTIVE_METRIC_IDENTITY_MIX_VALUE="${OBJECTIVE_METRIC_IDENTITY_MIX:-0.0}"
+OBJECTIVE_WEIGHT_SHARDS_VALUE="${OBJECTIVE_WEIGHT_SHARDS:-1}"
+OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE="${OBJECTIVE_WEIGHT_TRIM_FRACTION:-0.0}"
+OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE="${OBJECTIVE_WEIGHT_TRACE_NORMALIZE:-false}"
+OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE="${OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR:-0.0}"
+OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE="${OBJECTIVE_WEIGHT_SHARD_EIG_CEIL:-0.0}"
 OBJECTIVE_WEIGHT_PROFILE_VALUE="${OBJECTIVE_WEIGHT_PROFILE:-light}"
 OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE="${OBJECTIVE_WEIGHT_MAX_RECORDS:-256}"
 OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE="${OBJECTIVE_WEIGHT_MAX_BATCHES:-8}"
@@ -37,7 +43,7 @@ MATERIALIZE_FOR_EVAL_VALUE="${MATERIALIZE_FOR_EVAL:-true}"
 MATERIALIZE_TOKEN_CHUNK_VALUE="${MATERIALIZE_TOKEN_CHUNK:-4096}"
 CANDIDATES_VALUE="${CANDIDATES:-g8_k128_m1_greedy}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_METRIC_IDENTITY_MIX_VALUE" "$OBJECTIVE_WEIGHT_SHARDS_VALUE" "$OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE" "$OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -66,16 +72,22 @@ objective_weight_power = float(sys.argv[20])
 objective_metric_shrinkage = float(sys.argv[21])
 objective_metric_eig_floor = float(sys.argv[22])
 objective_metric_eig_ceil = float(sys.argv[23])
-objective_weight_profile = sys.argv[24]
-objective_weight_max_records = int(sys.argv[25])
-objective_weight_max_batches = int(sys.argv[26])
-objective_weight_seq_len = int(sys.argv[27])
-objective_weight_batch_size = int(sys.argv[28])
-objective_weight_samples = int(sys.argv[29])
-objective_weight_temperature = float(sys.argv[30])
-objective_weight_seed = int(sys.argv[31])
-materialize_for_eval = sys.argv[32].strip().lower() in {"1", "true", "yes", "y"}
-materialize_token_chunk = int(sys.argv[33])
+objective_metric_identity_mix = float(sys.argv[24])
+objective_weight_shards = int(sys.argv[25])
+objective_weight_trim_fraction = float(sys.argv[26])
+objective_weight_trace_normalize = sys.argv[27].strip().lower() in {"1", "true", "yes", "y"}
+objective_weight_shard_eig_floor = float(sys.argv[28])
+objective_weight_shard_eig_ceil = float(sys.argv[29])
+objective_weight_profile = sys.argv[30]
+objective_weight_max_records = int(sys.argv[31])
+objective_weight_max_batches = int(sys.argv[32])
+objective_weight_seq_len = int(sys.argv[33])
+objective_weight_batch_size = int(sys.argv[34])
+objective_weight_samples = int(sys.argv[35])
+objective_weight_temperature = float(sys.argv[36])
+objective_weight_seed = int(sys.argv[37])
+materialize_for_eval = sys.argv[38].strip().lower() in {"1", "true", "yes", "y"}
+materialize_token_chunk = int(sys.argv[39])
 
 candidates = [
     ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
@@ -103,12 +115,16 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
     objective_shrinkage_tag = str(objective_metric_shrinkage).replace(".", "p").replace("-", "m")
     objective_floor_tag = str(objective_metric_eig_floor).replace(".", "p").replace("-", "m")
     objective_ceil_tag = str(objective_metric_eig_ceil).replace(".", "p").replace("-", "m")
+    objective_identity_tag = str(objective_metric_identity_mix).replace(".", "p").replace("-", "m")
+    objective_trim_tag = str(objective_weight_trim_fraction).replace(".", "p").replace("-", "m")
+    objective_trace_tag = "tn1" if objective_weight_trace_normalize else "tn0"
     objective_samples_tag = str(objective_weight_samples).replace(".", "p").replace("-", "m")
     objective_temperature_tag = str(objective_weight_temperature).replace(".", "p").replace("-", "m")
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
         f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
         f"_oms{objective_shrinkage_tag}_of{objective_floor_tag}_oe{objective_ceil_tag}"
+        f"_omi{objective_identity_tag}_osh{objective_weight_shards}_otr{objective_trim_tag}_{objective_trace_tag}"
         f"_ob{objective_weight_max_batches}"
         f"_os{objective_samples_tag}_ot{objective_temperature_tag}"
         f"_refit{aqlm_refit_iters}_dist_proxy_{profile}"
@@ -166,6 +182,12 @@ ple_aqlm_coding:
     objective_metric_shrinkage: {objective_metric_shrinkage}
     objective_metric_eig_floor: {objective_metric_eig_floor}
     objective_metric_eig_ceil: {objective_metric_eig_ceil}
+    objective_metric_identity_mix: {objective_metric_identity_mix}
+    objective_weight_shards: {objective_weight_shards}
+    objective_weight_trim_fraction: {objective_weight_trim_fraction}
+    objective_weight_trace_normalize: {str(objective_weight_trace_normalize).lower()}
+    objective_weight_shard_eig_floor: {objective_weight_shard_eig_floor}
+    objective_weight_shard_eig_ceil: {objective_weight_shard_eig_ceil}
     objective_weight_profile: {objective_weight_profile}
     objective_weight_max_records: {objective_weight_max_records}
     objective_weight_max_batches: {objective_weight_max_batches}

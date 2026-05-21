@@ -102,6 +102,12 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     objective_metric_shrinkage = float(config.get("objective_metric_shrinkage", 0.0))
     objective_metric_eig_floor = float(config.get("objective_metric_eig_floor", 0.0))
     objective_metric_eig_ceil = float(config.get("objective_metric_eig_ceil", 0.0))
+    objective_metric_identity_mix = float(config.get("objective_metric_identity_mix", 0.0))
+    objective_weight_shards = int(config.get("objective_weight_shards", 1))
+    objective_weight_trim_fraction = float(config.get("objective_weight_trim_fraction", 0.0))
+    objective_weight_trace_normalize = bool(config.get("objective_weight_trace_normalize", False))
+    objective_weight_shard_eig_floor = float(config.get("objective_weight_shard_eig_floor", 0.0))
+    objective_weight_shard_eig_ceil = float(config.get("objective_weight_shard_eig_ceil", 0.0))
     objective_weight_samples = int(config.get("objective_weight_samples", 1))
     objective_weight_temperature = float(config.get("objective_weight_temperature", 1.0))
     objective_weight_seed = int(config.get("objective_weight_seed", context.seed))
@@ -161,6 +167,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"objective_weighting={objective_weighting} "
         f"objective_weight_profile={objective_weight_profile} "
         f"objective_metric_shrinkage={objective_metric_shrinkage} "
+        f"objective_metric_identity_mix={objective_metric_identity_mix} "
+        f"objective_shards={objective_weight_shards} "
         f"objective_samples={objective_weight_samples} objective_temperature={objective_weight_temperature} "
         f"row_weighting={row_weighting} "
         f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
@@ -191,6 +199,12 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         metric_shrinkage=objective_metric_shrinkage,
         metric_eig_floor=objective_metric_eig_floor,
         metric_eig_ceil=objective_metric_eig_ceil,
+        metric_identity_mix=objective_metric_identity_mix,
+        fisher_shards=objective_weight_shards,
+        fisher_trim_fraction=objective_weight_trim_fraction,
+        fisher_trace_normalize=objective_weight_trace_normalize,
+        fisher_shard_eig_floor=objective_weight_shard_eig_floor,
+        fisher_shard_eig_ceil=objective_weight_shard_eig_ceil,
         fisher_samples=objective_weight_samples,
         fisher_temperature=objective_weight_temperature,
         fisher_seed=objective_weight_seed,
@@ -383,6 +397,12 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "objective_metric_shrinkage": objective_metric_shrinkage,
         "objective_metric_eig_floor": objective_metric_eig_floor,
         "objective_metric_eig_ceil": objective_metric_eig_ceil,
+        "objective_metric_identity_mix": objective_metric_identity_mix,
+        "objective_weight_shards": objective_weight_shards,
+        "objective_weight_trim_fraction": objective_weight_trim_fraction,
+        "objective_weight_trace_normalize": objective_weight_trace_normalize,
+        "objective_weight_shard_eig_floor": objective_weight_shard_eig_floor,
+        "objective_weight_shard_eig_ceil": objective_weight_shard_eig_ceil,
         "objective_weight_samples": objective_weight_samples,
         "objective_weight_temperature": objective_weight_temperature,
         "objective_weight_seed": objective_weight_seed,
@@ -495,6 +515,12 @@ def _build_objective_weights(
     metric_shrinkage: float = 0.0,
     metric_eig_floor: float = 0.0,
     metric_eig_ceil: float = 0.0,
+    metric_identity_mix: float = 0.0,
+    fisher_shards: int = 1,
+    fisher_trim_fraction: float = 0.0,
+    fisher_trace_normalize: bool = False,
+    fisher_shard_eig_floor: float = 0.0,
+    fisher_shard_eig_ceil: float = 0.0,
     fisher_samples: int = 1,
     fisher_temperature: float = 1.0,
     fisher_seed: int = 0,
@@ -534,6 +560,7 @@ def _build_objective_weights(
             metric_shrinkage=metric_shrinkage,
             metric_eig_floor=metric_eig_floor,
             metric_eig_ceil=metric_eig_ceil,
+            metric_identity_mix=metric_identity_mix,
             torch=torch,
         )
         stats = _objective_weight_stats(
@@ -547,6 +574,65 @@ def _build_objective_weights(
                 "metric_shrinkage": float(metric_shrinkage),
                 "metric_eig_floor": float(metric_eig_floor),
                 "metric_eig_ceil": float(metric_eig_ceil),
+                "metric_identity_mix": float(metric_identity_mix),
+            },
+        )
+        return weights, stats
+    if resolved in {
+        "robust_empirical_fisher_group",
+        "robust_empirical_fisher_full",
+        "robust_empirical_fisher_8x8",
+        "empirical_fisher_group_robust",
+        "empirical_fisher_8x8_robust",
+        "robust_group_fisher",
+    }:
+        weights, fisher_stats = _collect_robust_empirical_ple_fisher_group(
+            model=model,
+            tokenizer=tokenizer,
+            processor=processor,
+            device=device,
+            prompt_file=prompt_file,
+            text_file=text_file,
+            profile=profile,
+            text_key=text_key,
+            input_ids_key=input_ids_key,
+            max_records=max_records,
+            max_batches=max_batches,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            text_add_special_tokens=text_add_special_tokens,
+            num_layers=num_layers,
+            ple_dim=ple_dim,
+            num_groups=num_groups,
+            shards=fisher_shards,
+            trim_fraction=fisher_trim_fraction,
+            trace_normalize=fisher_trace_normalize,
+            shard_eig_floor=fisher_shard_eig_floor,
+            shard_eig_ceil=fisher_shard_eig_ceil,
+            torch=torch,
+        )
+        weights = _normalize_objective_metric_or_weights(
+            weights,
+            clip=clip,
+            power=power,
+            metric_shrinkage=metric_shrinkage,
+            metric_eig_floor=metric_eig_floor,
+            metric_eig_ceil=metric_eig_ceil,
+            metric_identity_mix=metric_identity_mix,
+            torch=torch,
+        )
+        stats = _objective_weight_stats(
+            weights,
+            torch=torch,
+            extra={
+                **fisher_stats,
+                "mode": resolved,
+                "clip": float(clip),
+                "power": float(power),
+                "metric_shrinkage": float(metric_shrinkage),
+                "metric_eig_floor": float(metric_eig_floor),
+                "metric_eig_ceil": float(metric_eig_ceil),
+                "metric_identity_mix": float(metric_identity_mix),
             },
         )
         return weights, stats
@@ -578,6 +664,7 @@ def _build_objective_weights(
             metric_shrinkage=metric_shrinkage,
             metric_eig_floor=metric_eig_floor,
             metric_eig_ceil=metric_eig_ceil,
+            metric_identity_mix=metric_identity_mix,
             torch=torch,
         )
         stats = _objective_weight_stats(
@@ -591,6 +678,7 @@ def _build_objective_weights(
                 "metric_shrinkage": float(metric_shrinkage),
                 "metric_eig_floor": float(metric_eig_floor),
                 "metric_eig_ceil": float(metric_eig_ceil),
+                "metric_identity_mix": float(metric_identity_mix),
             },
         )
         return weights, stats
@@ -632,6 +720,7 @@ def _build_objective_weights(
             metric_shrinkage=metric_shrinkage,
             metric_eig_floor=metric_eig_floor,
             metric_eig_ceil=metric_eig_ceil,
+            metric_identity_mix=metric_identity_mix,
             torch=torch,
         )
         stats = _objective_weight_stats(
@@ -645,6 +734,7 @@ def _build_objective_weights(
                 "metric_shrinkage": float(metric_shrinkage),
                 "metric_eig_floor": float(metric_eig_floor),
                 "metric_eig_ceil": float(metric_eig_ceil),
+                "metric_identity_mix": float(metric_identity_mix),
             },
         )
         return weights, stats
@@ -1020,6 +1110,211 @@ def _collect_empirical_ple_fisher_group(
         "seq_len": int(seq_len),
         "batch_size": int(batch_size),
         "mean_loss": float(loss_sum / max(len(batches), 1)),
+        "raw_diag_min": float(diag.min().item()),
+        "raw_diag_max": float(diag.max().item()),
+        "raw_diag_mean": float(diag.mean().item()),
+        "raw_diag_std": float(diag.std(unbiased=False).item()),
+        "raw_eig_min": float(eigvals.min().item()),
+        "raw_eig_max": float(eigvals.max().item()),
+        "raw_eig_mean": float(eigvals.mean().item()),
+    }
+    return raw.contiguous(), stats
+
+
+def _collect_robust_empirical_ple_fisher_group(
+    *,
+    model: Any,
+    tokenizer: Any,
+    processor: Any,
+    device: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    text_add_special_tokens: bool,
+    num_layers: int,
+    ple_dim: int,
+    num_groups: int,
+    shards: int,
+    trim_fraction: float,
+    trace_normalize: bool,
+    shard_eig_floor: float,
+    shard_eig_ceil: float,
+    torch: Any,
+) -> tuple[Any, dict[str, Any]]:
+    if ple_dim % num_groups != 0:
+        raise ValueError(f"ple_dim={ple_dim} must be divisible by num_groups={num_groups}")
+    if tokenizer is None and text_file is not None:
+        raise RuntimeError("objective_weighting=robust_empirical_fisher_group requires tokenizer for raw text files")
+    import torch.nn.functional as F
+
+    token_ids, source_snapshot = _load_objective_token_ids(
+        tokenizer=tokenizer,
+        processor=processor,
+        prompt_file=prompt_file,
+        text_file=text_file,
+        profile=profile,
+        text_key=text_key,
+        input_ids_key=input_ids_key,
+        max_records=max_records,
+        text_add_special_tokens=text_add_special_tokens,
+        torch=torch,
+    )
+    batches = list(_iter_objective_token_batches(token_ids, seq_len=seq_len, batch_size=batch_size, torch=torch))
+    if max_batches > 0:
+        batches = batches[: int(max_batches)]
+    if not batches:
+        raise RuntimeError("objective_weighting=robust_empirical_fisher_group built no calibration batches")
+
+    requested_shards = max(1, int(shards))
+    active_shards = min(requested_shards, len(batches))
+    ple_module = _find_ple_module_for_fisher(model)
+    packed_dim = int(num_layers) * int(ple_dim)
+    subdim = int(ple_dim // num_groups)
+    captured: list[Any] = []
+    dtype_events: list[dict[str, str]] = []
+
+    def hook(_module: Any, _inputs: Any, output: Any) -> Any:
+        if not torch.is_tensor(output):
+            raise TypeError(f"Expected tensor PLE output, got {type(output).__name__}")
+        tracked = output.detach().float().requires_grad_(True)
+        returned = tracked.to(dtype=output.dtype)
+        tracked.retain_grad()
+        captured.append(tracked)
+        if len(dtype_events) < 3:
+            dtype_events.append(
+                {
+                    "output": str(output.dtype),
+                    "tracked": str(tracked.dtype),
+                    "returned": str(returned.dtype),
+                }
+            )
+        return returned
+
+    was_training = bool(getattr(model, "training", False))
+    old_use_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    model.eval()
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    fisher = torch.zeros(active_shards, num_layers, num_groups, subdim, subdim, dtype=torch.float64)
+    shard_token_counts = torch.zeros(active_shards, dtype=torch.long)
+    token_count = 0
+    loss_sum = 0.0
+    grad_dtypes: list[str] = []
+    handle = ple_module.register_forward_hook(hook)
+    try:
+        for batch_index, input_ids_cpu in enumerate(batches, 1):
+            input_ids = input_ids_cpu.to(device)
+            attention_mask = torch.ones_like(input_ids, device=device)
+            captured.clear()
+            model.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                logits = out.logits.float()
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = input_ids[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    reduction="mean",
+                )
+                loss.backward()
+            if not captured or captured[-1].grad is None:
+                raise RuntimeError("PLE output gradient was not captured for robust empirical Fisher objective")
+            grad_raw = captured[-1].grad.detach()
+            if len(grad_dtypes) < 3:
+                grad_dtypes.append(str(grad_raw.dtype))
+            grad = grad_raw.float()
+            if int(grad.shape[-1]) != packed_dim:
+                raise RuntimeError(f"Unexpected PLE grad width {int(grad.shape[-1])}, expected {packed_dim}")
+            grad = grad.reshape(-1, num_layers, num_groups, subdim)
+            shard_index = min(((batch_index - 1) * active_shards) // len(batches), active_shards - 1)
+            fisher[shard_index] += torch.einsum("tlgd,tlge->lgde", grad, grad).double().cpu()
+            shard_token_counts[shard_index] += int(grad.shape[0])
+            token_count += int(grad.shape[0])
+            loss_value = float(loss.detach().cpu().item())
+            loss_sum += loss_value
+            log.info(
+                "PLE robust empirical group Fisher: "
+                f"batch={batch_index}/{len(batches)} shard={shard_index + 1}/{active_shards} "
+                f"tokens={token_count} loss={loss_value:.6f}"
+            )
+            del input_ids, attention_mask, out, logits, shift_logits, shift_labels, loss, grad_raw, grad
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        handle.remove()
+        if hasattr(model, "config"):
+            model.config.use_cache = old_use_cache
+        if was_training:
+            model.train()
+
+    shard_metrics = fisher / shard_token_counts.clamp_min(1).view(active_shards, 1, 1, 1, 1).double()
+    shard_metrics = shard_metrics.float()
+    shard_metrics = _symmetrize_group_metric(shard_metrics)
+    if trace_normalize:
+        shard_metrics = _trace_normalize_group_metric(shard_metrics, torch=torch)
+    if shard_eig_floor > 0 or shard_eig_ceil > 0 or trace_normalize:
+        shard_metrics = _project_group_metric(
+            shard_metrics,
+            eig_floor=shard_eig_floor,
+            eig_ceil=shard_eig_ceil,
+            trace_normalize=trace_normalize,
+            torch=torch,
+        )
+
+    raw_mean = shard_metrics.mean(dim=0)
+    rel_to_mean = (
+        (shard_metrics - raw_mean.unsqueeze(0)).flatten(start_dim=-2).norm(dim=-1)
+        / raw_mean.flatten(start_dim=-2).norm(dim=-1).clamp_min(1.0e-30).unsqueeze(0)
+    )
+    raw = _trimmed_mean(shard_metrics, trim_fraction=trim_fraction, dim=0, torch=torch)
+    raw = _symmetrize_group_metric(raw)
+    raw = _project_group_metric(
+        raw,
+        eig_floor=shard_eig_floor,
+        eig_ceil=shard_eig_ceil,
+        trace_normalize=trace_normalize,
+        torch=torch,
+    )
+    diag = raw.diagonal(dim1=-2, dim2=-1)
+    eigvals = torch.linalg.eigvalsh(raw).reshape(-1, subdim)
+    nonempty_shards = int((shard_token_counts > 0).sum().item())
+    stats = {
+        "source": source_snapshot.get("source"),
+        "prompt_file": source_snapshot.get("prompt_file"),
+        "text_file": source_snapshot.get("text_file"),
+        "profile": source_snapshot.get("profile"),
+        "records": int(source_snapshot.get("records", 0)),
+        "source_tokens": int(source_snapshot.get("tokens", 0)),
+        "batches": int(len(batches)),
+        "tokens": int(token_count),
+        "seq_len": int(seq_len),
+        "batch_size": int(batch_size),
+        "mean_loss": float(loss_sum / max(len(batches), 1)),
+        "requested_shards": int(requested_shards),
+        "shards": int(active_shards),
+        "nonempty_shards": int(nonempty_shards),
+        "shard_tokens_min": int(shard_token_counts.min().item()),
+        "shard_tokens_max": int(shard_token_counts.max().item()),
+        "shard_tokens": [int(value) for value in shard_token_counts.tolist()],
+        "trim_fraction": float(trim_fraction),
+        "trace_normalize_before_aggregate": bool(trace_normalize),
+        "shard_eig_floor": float(shard_eig_floor),
+        "shard_eig_ceil": float(shard_eig_ceil),
+        "hook_dtype_events": dtype_events,
+        "grad_dtypes": grad_dtypes,
+        "shard_rel_fro_to_mean_mean": float(rel_to_mean.mean().item()),
+        "shard_rel_fro_to_mean_p95": float(torch.quantile(rel_to_mean.reshape(-1), 0.95).item()),
+        "shard_rel_fro_to_mean_max": float(rel_to_mean.max().item()),
         "raw_diag_min": float(diag.min().item()),
         "raw_diag_max": float(diag.max().item()),
         "raw_diag_mean": float(diag.mean().item()),
@@ -1489,6 +1784,44 @@ def _load_objective_weight_file(
     )
 
 
+def _symmetrize_group_metric(metric: Any) -> Any:
+    return 0.5 * (metric + metric.transpose(-1, -2))
+
+
+def _trace_normalize_group_metric(metric: Any, *, torch: Any) -> Any:
+    dim = int(metric.shape[-1])
+    trace = metric.diagonal(dim1=-2, dim2=-1).sum(dim=-1, keepdim=True).unsqueeze(-1)
+    return metric * (float(dim) / trace.clamp_min(1.0e-30))
+
+
+def _project_group_metric(
+    metric: Any,
+    *,
+    eig_floor: float,
+    eig_ceil: float,
+    trace_normalize: bool,
+    torch: Any,
+) -> Any:
+    metric = _symmetrize_group_metric(metric.float())
+    eigvals, eigvecs = torch.linalg.eigh(metric)
+    lower = max(float(eig_floor), 1.0e-12)
+    upper = float(eig_ceil) if float(eig_ceil) > 0 else float("inf")
+    eigvals = eigvals.clamp(min=lower, max=upper)
+    projected = (eigvecs * eigvals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)
+    if trace_normalize:
+        projected = _trace_normalize_group_metric(projected, torch=torch)
+    return _symmetrize_group_metric(projected).contiguous()
+
+
+def _trimmed_mean(values: Any, *, trim_fraction: float, dim: int, torch: Any) -> Any:
+    count = int(values.shape[dim])
+    trim = int(math.floor(float(trim_fraction) * count))
+    if trim <= 0 or count - 2 * trim <= 0:
+        return values.mean(dim=dim)
+    sorted_values, _indices = torch.sort(values, dim=dim)
+    return sorted_values.narrow(dim, trim, count - 2 * trim).mean(dim=dim)
+
+
 def _normalize_objective_metric_or_weights(
     weights: Any,
     *,
@@ -1498,6 +1831,7 @@ def _normalize_objective_metric_or_weights(
     metric_eig_floor: float,
     metric_eig_ceil: float,
     torch: Any,
+    metric_identity_mix: float = 0.0,
 ) -> Any:
     if weights.ndim == 4 and int(weights.shape[-1]) == int(weights.shape[-2]):
         return _normalize_objective_metric(
@@ -1507,6 +1841,7 @@ def _normalize_objective_metric_or_weights(
             shrinkage=metric_shrinkage,
             eig_floor=metric_eig_floor,
             eig_ceil=metric_eig_ceil,
+            identity_mix=metric_identity_mix,
             torch=torch,
         )
     return _normalize_objective_weights(weights, clip=clip, power=power)
@@ -1520,6 +1855,7 @@ def _normalize_objective_metric(
     shrinkage: float,
     eig_floor: float,
     eig_ceil: float,
+    identity_mix: float,
     torch: Any,
 ) -> Any:
     metric = metric.float()
@@ -1542,7 +1878,19 @@ def _normalize_objective_metric(
         upper = float(eig_ceil) if eig_ceil > 0 else float("inf")
         eigvals = eigvals.clamp(min=max(lower, 1.0e-12), max=upper)
         eigvals = eigvals * (float(dim) / eigvals.sum(dim=-1, keepdim=True).clamp_min(1.0e-12))
-    return ((eigvecs * eigvals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)).contiguous()
+    metric = (eigvecs * eigvals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)
+    identity_rho = min(max(float(identity_mix), 0.0), 1.0)
+    if identity_rho > 0:
+        eye = torch.eye(dim, dtype=metric.dtype, device=metric.device)
+        metric = (1.0 - identity_rho) * metric + identity_rho * eye.view(
+            *((1,) * (metric.ndim - 2)), dim, dim
+        )
+        metric = 0.5 * (metric + metric.transpose(-1, -2))
+        eigvals, eigvecs = torch.linalg.eigh(metric)
+        eigvals = eigvals.clamp_min(1.0e-12)
+        eigvals = eigvals * (float(dim) / eigvals.sum(dim=-1, keepdim=True).clamp_min(1.0e-12))
+        metric = (eigvecs * eigvals.unsqueeze(-2)) @ eigvecs.transpose(-1, -2)
+    return metric.contiguous()
 
 
 def _normalize_objective_weights(weights: Any, *, clip: float, power: float) -> Any:

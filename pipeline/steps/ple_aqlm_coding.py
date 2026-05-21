@@ -94,6 +94,12 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     objective_metric_shrinkage = float(config.get("objective_metric_shrinkage", 0.0))
     objective_metric_eig_floor = float(config.get("objective_metric_eig_floor", 0.0))
     objective_metric_eig_ceil = float(config.get("objective_metric_eig_ceil", 0.0))
+    objective_metric_identity_mix = float(config.get("objective_metric_identity_mix", 0.0))
+    objective_weight_shards = int(config.get("objective_weight_shards", 1))
+    objective_weight_trim_fraction = float(config.get("objective_weight_trim_fraction", 0.0))
+    objective_weight_trace_normalize = _config_bool(config, "objective_weight_trace_normalize", False)
+    objective_weight_shard_eig_floor = float(config.get("objective_weight_shard_eig_floor", 0.0))
+    objective_weight_shard_eig_ceil = float(config.get("objective_weight_shard_eig_ceil", 0.0))
     objective_weight_samples = int(config.get("objective_weight_samples", 1))
     objective_weight_temperature = float(config.get("objective_weight_temperature", 1.0))
     objective_weight_seed = int(config.get("objective_weight_seed", context.seed))
@@ -132,6 +138,12 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         metric_shrinkage=objective_metric_shrinkage,
         metric_eig_floor=objective_metric_eig_floor,
         metric_eig_ceil=objective_metric_eig_ceil,
+        metric_identity_mix=objective_metric_identity_mix,
+        fisher_shards=objective_weight_shards,
+        fisher_trim_fraction=objective_weight_trim_fraction,
+        fisher_trace_normalize=objective_weight_trace_normalize,
+        fisher_shard_eig_floor=objective_weight_shard_eig_floor,
+        fisher_shard_eig_ceil=objective_weight_shard_eig_ceil,
         fisher_samples=objective_weight_samples,
         fisher_temperature=objective_weight_temperature,
         fisher_seed=objective_weight_seed,
@@ -162,6 +174,8 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         f"train_source={train_token_source} refit_iters={aqlm_refit_iters} "
         f"row_weighting={row_weighting} objective_weighting={objective_weighting} "
         f"objective_metric_shrinkage={objective_metric_shrinkage} "
+        f"objective_metric_identity_mix={objective_metric_identity_mix} "
+        f"objective_shards={objective_weight_shards} "
         f"objective_samples={objective_weight_samples} objective_temperature={objective_weight_temperature} "
         f"materialize={materialize_for_eval}"
     )
@@ -268,6 +282,12 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "objective_metric_shrinkage": objective_metric_shrinkage,
         "objective_metric_eig_floor": objective_metric_eig_floor,
         "objective_metric_eig_ceil": objective_metric_eig_ceil,
+        "objective_metric_identity_mix": objective_metric_identity_mix,
+        "objective_weight_shards": objective_weight_shards,
+        "objective_weight_trim_fraction": objective_weight_trim_fraction,
+        "objective_weight_trace_normalize": objective_weight_trace_normalize,
+        "objective_weight_shard_eig_floor": objective_weight_shard_eig_floor,
+        "objective_weight_shard_eig_ceil": objective_weight_shard_eig_ceil,
         "objective_weight_samples": objective_weight_samples,
         "objective_weight_temperature": objective_weight_temperature,
         "objective_weight_seed": objective_weight_seed,
