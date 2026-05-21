@@ -11,8 +11,9 @@ INCLUDE_PLE_ONLY_VALUE="${INCLUDE_PLE_ONLY:-true}"
 INCLUDE_UNSLOTH_TINY_VALUE="${INCLUDE_UNSLOTH_TINY:-true}"
 UNSLOTH_VARIANTS_VALUE="${UNSLOTH_VARIANTS:-ud_iq2_m,ud_iq3_xxs}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
+W_BITS_VALUE="${W_BITS:-3}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -25,6 +26,10 @@ include_ple_only = sys.argv[3].strip().lower() in {"1", "true", "yes", "y"}
 include_unsloth_tiny = sys.argv[4].strip().lower() in {"1", "true", "yes", "y"}
 unsloth_variants = [item.strip() for item in sys.argv[5].split(",") if item.strip()]
 save_payload = sys.argv[6].strip().lower() in {"1", "true", "yes", "y"}
+w_bits = int(sys.argv[7])
+if w_bits < 2 or w_bits > 8:
+    raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
+w_tag = f"w{w_bits}gs64"
 
 variant_configs = {
     "gptq": {
@@ -188,8 +193,8 @@ manifest: list[dict[str, str | None]] = []
 for variant in variants:
     item = variant_configs[variant]
     tag = item["tag"]
-    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_{tag}_q4gs64_checkpoint_full_eval"
-    quant_step = f"{tag}_q4gs64"
+    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_{tag}_{w_tag}_checkpoint_full_eval"
+    quant_step = f"{tag}_{w_tag}"
     checkpoint_path = f"${{TORSIONQUANT_RUNS_ROOT:-/workspace/logs}}/{run_name}/steps/save_checkpoint/model_state_dict.pt"
     path = out_dir / f"{run_name}.yaml"
     write_config(
@@ -256,7 +261,7 @@ quantize:
     require_protected_module_match: true
     weights:
       type: int
-      n_bit: 4
+      n_bit: {w_bits}
       symmetric: false
       granularity:
         type: block
