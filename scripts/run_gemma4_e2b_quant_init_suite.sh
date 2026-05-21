@@ -8,6 +8,7 @@ VARIANTS_VALUE="${VARIANTS:-gptq,gptq_qep_a04,gptq_qep_a05,gptaq,gptaq_rescomp}"
 PROFILE_VALUE="${PROFILE:-light}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 FORCE_VALUE="${FORCE:-true}"
+RUN_SUITE_VALUE="${RUN_SUITE:-false}"
 
 python - "$OUT_DIR" "$VARIANTS_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" <<'PY'
 from __future__ import annotations
@@ -215,6 +216,11 @@ print(f"Generated {len(paths)} configs in {out_dir}")
 for path in paths:
     print(path)
 PY
+
+if [ "${RUN_SUITE_VALUE}" != "true" ]; then
+  echo "Config generation only. Set RUN_SUITE=true to execute the generated configs."
+  exit 0
+fi
 
 while IFS= read -r config; do
   if [ "${FORCE_VALUE}" = "true" ]; then
