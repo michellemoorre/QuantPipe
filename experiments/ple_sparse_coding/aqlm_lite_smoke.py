@@ -241,7 +241,7 @@ def run_layer(
             stop = min(start + assign_chunk, val_ids.numel())
             out = payload_module(val_ids[start:stop].view(1, -1))
             sparse_parts.append(out.reshape(stop - start, num_layers, ple_dim)[:, layer].float())
-        sparse_val = torch.cat(sparse_parts, dim=0)
+        sparse_val = torch.cat(sparse_parts, dim=0) / float(payload_module.embed_scale)
         seconds = time.perf_counter() - t0
         sparse_tail = sparse_val @ tail_basis.T
         results.append(
