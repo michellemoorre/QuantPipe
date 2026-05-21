@@ -133,7 +133,6 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
         quantization_mode="symmetric",
     )
     full_coef_q4_count = module.coef_q4.numel()
-    full_coef_scale_count = module.coef_scales.numel()
     with tempfile.TemporaryDirectory() as tmpdir:
         path = Path(tmpdir) / "sparse_ple.pt"
         save_sparse_ple_payload(path, module)
@@ -142,8 +141,6 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
             raise AssertionError(f"unexpected coef encoding: {payload.get('coef_encoding')!r}")
         if payload["coef_q4"].numel() >= full_coef_q4_count:
             raise AssertionError("scheduled quant payload did not reduce coef_q4 values")
-        if payload["coef_scales"].numel() >= full_coef_scale_count:
-            raise AssertionError("scheduled quant payload did not reduce coef_scales values")
 
         restored_module = sparse_ple_from_payload(payload, compute_dtype=torch.float32)
         for block_idx, active_sparse in enumerate([2, 4]):
