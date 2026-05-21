@@ -136,6 +136,18 @@ def assign_nearest(x: torch.Tensor, centers: torch.Tensor, chunk: int) -> torch.
     return labels
 
 
+def reconstruction_mse(
+    x: torch.Tensor,
+    recon: torch.Tensor,
+    sample_weight: torch.Tensor | None = None,
+) -> float:
+    row_error = (x - recon).float().square().sum(dim=1)
+    if sample_weight is not None:
+        weights = sample_weight.to(device=row_error.device, dtype=row_error.dtype).flatten()
+        return float((row_error * weights).sum().div(weights.sum().clamp_min(1.0e-12)).item())
+    return float(row_error.mean().item())
+
+
 def assign_greedy(x: torch.Tensor, codebooks: Sequence[torch.Tensor], *, chunk: int) -> tuple[torch.Tensor, torch.Tensor]:
     residual = x
     recon = torch.zeros_like(x)
@@ -198,6 +210,22 @@ def assign_beam(
     return torch.cat(labels_pieces, dim=0), torch.cat(recon_pieces, dim=0)
 
 
+def assign_aqlm(
+    x: torch.Tensor,
+    codebooks: Sequence[torch.Tensor],
+    *,
+    assignment: str,
+    beam_size: int,
+    chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assignment_mode = str(assignment).strip().lower()
+    if assignment_mode == "beam":
+        return assign_beam(x, codebooks, beam_size=int(beam_size), chunk=int(chunk))
+    if assignment_mode == "greedy":
+        return assign_greedy(x, codebooks, chunk=int(chunk))
+    raise ValueError(f"Unknown assignment={assignment!r}; expected greedy or beam")
+
+
 def train_residual_codebooks(
     x: torch.Tensor,
     *,
@@ -207,6 +235,7 @@ def train_residual_codebooks(
     kmeans_chunk: int,
     assign_chunk: int,
     seed: int,
+    sample_weight: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     residual = x
     codebooks: list[torch.Tensor] = []
@@ -217,10 +246,120 @@ def train_residual_codebooks(
             n_iter=int(kmeans_iters),
             chunk=int(kmeans_chunk),
             seed=int(seed) + 1009 * stage_idx,
+            sample_weight=sample_weight,
         )
         codebooks.append(centers.contiguous())
         residual = residual - centers[labels]
     return codebooks
+
+
+def refit_codebooks_fixed_codes(
+    x: torch.Tensor,
+    codebooks: Sequence[torch.Tensor],
+    labels: torch.Tensor,
+    recon: torch.Tensor,
+    *,
+    sample_weight: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], torch.Tensor, dict[str, Any]]:
+    updated = [centers.clone() for centers in codebooks]
+    current_recon = recon.clone()
+    stage_dead: list[int] = []
+    for stage_idx, centers in enumerate(updated):
+        stage_labels = labels[:, stage_idx].to(torch.long)
+        old_contribution = centers.index_select(0, stage_labels)
+        target = x - current_recon + old_contribution
+
+        new_centers = torch.zeros_like(centers)
+        counts = torch.zeros(centers.shape[0], dtype=x.dtype, device=x.device)
+        if sample_weight is None:
+            new_centers.index_add_(0, stage_labels, target)
+            counts.index_add_(0, stage_labels, torch.ones(x.shape[0], dtype=x.dtype, device=x.device))
+        else:
+            weights = sample_weight.to(device=x.device, dtype=x.dtype).flatten()
+            new_centers.index_add_(0, stage_labels, target * weights.unsqueeze(1))
+            counts.index_add_(0, stage_labels, weights)
+
+        nonempty = counts > 0
+        new_centers[nonempty] = new_centers[nonempty] / counts[nonempty].unsqueeze(1)
+        dead = int((~nonempty).sum().item())
+        stage_dead.append(dead)
+        if dead:
+            new_centers[~nonempty] = centers[~nonempty]
+        new_contribution = new_centers.index_select(0, stage_labels)
+        current_recon = current_recon - old_contribution + new_contribution
+        updated[stage_idx] = new_centers.contiguous()
+    return updated, current_recon, {
+        "dead_codes_by_stage": stage_dead,
+        "dead_codes_total": int(sum(stage_dead)),
+    }
+
+
+def optimize_aqlm_codebooks(
+    x: torch.Tensor,
+    codebooks: Sequence[torch.Tensor],
+    *,
+    iters: int,
+    assignment: str,
+    beam_size: int,
+    assign_chunk: int,
+    sample_weight: torch.Tensor | None = None,
+    verbose: bool = True,
+) -> tuple[list[torch.Tensor], list[dict[str, Any]]]:
+    optimized = [centers.contiguous() for centers in codebooks]
+    stats: list[dict[str, Any]] = []
+    for iter_idx in range(int(iters)):
+        labels, recon = assign_aqlm(
+            x,
+            optimized,
+            assignment=assignment,
+            beam_size=beam_size,
+            chunk=int(assign_chunk),
+        )
+        before = reconstruction_mse(x, recon, sample_weight)
+        optimized, recon, refit_stats = refit_codebooks_fixed_codes(
+            x,
+            optimized,
+            labels,
+            recon,
+            sample_weight=sample_weight,
+        )
+        labels, recon = assign_aqlm(
+            x,
+            optimized,
+            assignment=assignment,
+            beam_size=beam_size,
+            chunk=int(assign_chunk),
+        )
+        after = reconstruction_mse(x, recon, sample_weight)
+        row = {
+            "iter": int(iter_idx + 1),
+            "train_mse_before": before,
+            "train_mse_after": after,
+            **refit_stats,
+        }
+        stats.append(row)
+        if verbose:
+            print(
+                "  aqlm-refit "
+                f"iter={iter_idx + 1:02d}/{int(iters)} "
+                f"mse_before={before:.6e} mse_after={after:.6e} "
+                f"dead={refit_stats['dead_codes_total']}",
+                flush=True,
+            )
+    return optimized, stats
+
+
+class DensePLEEmbedding(nn.Module):
+    """Dense PLE embedding with the same output scaling as Gemma's PLE table."""
+
+    def __init__(self, *, weight: torch.Tensor, embed_scale: float, compute_dtype: torch.dtype) -> None:
+        super().__init__()
+        self.embed_scale = float(embed_scale)
+        self.compute_dtype = compute_dtype
+        self.weight = nn.Parameter(weight.to(compute_dtype).contiguous(), requires_grad=False)
+
+    def forward(self, input_ids: torch.LongTensor) -> torch.Tensor:
+        return torch.nn.functional.embedding(input_ids, self.weight) * self.embed_scale
 
 
 class CleanAQLMPLEEmbedding(nn.Module):
@@ -307,6 +446,33 @@ class CleanAQLMPLEEmbedding(nn.Module):
         out["runtime_unpacked_total"] = runtime_code_bytes + codebook_bytes
         return out
 
+    @torch.no_grad()
+    def materialize_weight(
+        self,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+        token_chunk: int = 4096,
+    ) -> torch.Tensor:
+        chunks = []
+        for start in range(0, self.vocab_size, int(token_chunk)):
+            stop = min(start + int(token_chunk), self.vocab_size)
+            token_ids = torch.arange(start, stop, dtype=torch.long, device=device).view(1, -1)
+            out = self(token_ids).reshape(stop - start, self.num_layers * self.ple_dim)
+            chunks.append((out / self.embed_scale).to("cpu", dtype=dtype))
+        return torch.cat(chunks, dim=0).contiguous()
+
+    @torch.no_grad()
+    def to_dense_embedding(
+        self,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+        token_chunk: int = 4096,
+    ) -> DensePLEEmbedding:
+        weight = self.materialize_weight(dtype=dtype, device=device, token_chunk=token_chunk)
+        return DensePLEEmbedding(weight=weight, embed_scale=self.embed_scale, compute_dtype=dtype).to(device)
+
 
 @torch.no_grad()
 def build_clean_aqlm_ple_from_weight(
@@ -327,6 +493,10 @@ def build_clean_aqlm_ple_from_weight(
     output_dtype: torch.dtype,
     seed: int,
     verbose: bool = True,
+    train_token_ids: torch.Tensor | None = None,
+    row_weights: torch.Tensor | None = None,
+    train_token_source: str = "random",
+    aqlm_refit_iters: int = 0,
 ) -> CleanAQLMPLEEmbedding:
     if ple_dim % group_size != 0:
         raise ValueError(f"group_size={group_size} must divide ple_dim={ple_dim}")
@@ -334,7 +504,30 @@ def build_clean_aqlm_ple_from_weight(
     if packed_dim != num_layers * ple_dim:
         raise ValueError(f"bad packed dim: {packed_dim}, expected {num_layers * ple_dim}")
     num_groups = ple_dim // group_size
-    if train_tokens is None or int(train_tokens) <= 0 or int(train_tokens) >= vocab_size:
+    train_source = str(train_token_source).strip().lower()
+    if train_token_ids is not None:
+        train_ids_cpu = train_token_ids.detach().to("cpu", dtype=torch.long).flatten().unique(sorted=True)
+        if int(train_ids_cpu.numel()) <= 0:
+            raise ValueError("train_token_ids is empty")
+        if int(train_ids_cpu.min().item()) < 0 or int(train_ids_cpu.max().item()) >= int(vocab_size):
+            raise ValueError("train_token_ids contains ids outside the vocabulary")
+        if train_tokens is not None and int(train_tokens) > 0 and int(train_ids_cpu.numel()) > int(train_tokens):
+            if row_weights is not None:
+                weights_cpu = row_weights.detach().to("cpu", dtype=torch.float32).flatten()
+                ranked = weights_cpu.index_select(0, train_ids_cpu).argsort(descending=True)[: int(train_tokens)]
+                train_ids_cpu = train_ids_cpu.index_select(0, ranked).sort().values
+            else:
+                train_ids_cpu = train_ids_cpu[: int(train_tokens)]
+    elif row_weights is not None and train_source in {"positive_weight", "nonzero_weight", "weighted"}:
+        weights_cpu = row_weights.detach().to("cpu", dtype=torch.float32).flatten()
+        baseline = float(weights_cpu.min().item())
+        train_ids_cpu = torch.nonzero(weights_cpu > baseline + 1.0e-12, as_tuple=False).flatten().to(torch.long)
+        if int(train_ids_cpu.numel()) <= 0:
+            train_ids_cpu = torch.arange(vocab_size, dtype=torch.long)
+        if train_tokens is not None and int(train_tokens) > 0 and int(train_ids_cpu.numel()) > int(train_tokens):
+            ranked = weights_cpu.index_select(0, train_ids_cpu).argsort(descending=True)[: int(train_tokens)]
+            train_ids_cpu = train_ids_cpu.index_select(0, ranked).sort().values
+    elif train_tokens is None or int(train_tokens) <= 0 or int(train_tokens) >= vocab_size:
         train_ids_cpu = torch.arange(vocab_size, dtype=torch.long)
     else:
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
@@ -344,6 +537,12 @@ def build_clean_aqlm_ple_from_weight(
     codes = torch.empty(num_layers, num_groups, vocab_size, stages, dtype=code_dtype)
     codebooks = torch.empty(num_layers, num_groups, stages, num_codes, group_size, dtype=output_dtype)
     assignment_mode = str(assignment).strip().lower()
+    train_sample_weight = None
+    if row_weights is not None:
+        weights_cpu = row_weights.detach().to("cpu", dtype=torch.float32).flatten()
+        if int(weights_cpu.numel()) != int(vocab_size):
+            raise ValueError(f"row_weights has {weights_cpu.numel()} entries, expected vocab_size={vocab_size}")
+        train_sample_weight = weights_cpu.index_select(0, train_ids_cpu).to(device=device)
 
     for layer_idx in range(num_layers):
         start_col = layer_idx * ple_dim
@@ -366,7 +565,19 @@ def build_clean_aqlm_ple_from_weight(
                 kmeans_chunk=kmeans_chunk,
                 assign_chunk=assign_chunk,
                 seed=seed + 100_003 * layer_idx + 7001 * group_idx,
+                sample_weight=train_sample_weight,
             )
+            if int(aqlm_refit_iters) > 0:
+                group_codebooks, _refit_stats = optimize_aqlm_codebooks(
+                    x_train,
+                    group_codebooks,
+                    iters=int(aqlm_refit_iters),
+                    assignment=assignment_mode,
+                    beam_size=int(beam_size),
+                    assign_chunk=int(assign_chunk),
+                    sample_weight=train_sample_weight,
+                    verbose=verbose,
+                )
             codebooks[layer_idx, group_idx] = torch.stack(
                 [centers.detach().to("cpu", dtype=output_dtype) for centers in group_codebooks],
                 dim=0,

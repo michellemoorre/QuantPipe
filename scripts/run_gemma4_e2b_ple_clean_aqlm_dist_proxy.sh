@@ -4,16 +4,26 @@ set -euo pipefail
 OUT_DIR="${1:-/tmp/ple_clean_aqlm_configs}"
 mkdir -p "$OUT_DIR"
 
-TRAIN_TOKENS_VALUE="${TRAIN_TOKENS:-65536}"
+TRAIN_TOKENS_VALUE="${TRAIN_TOKENS:-0}"
 KMEANS_ITERS_VALUE="${KMEANS_ITERS:-4}"
 ASSIGN_CHUNK_VALUE="${ASSIGN_CHUNK:-4096}"
 KMEANS_CHUNK_VALUE="${KMEANS_CHUNK:-4096}"
 PROFILE_VALUE="${PROFILE:-light}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 VERBOSE_VALUE="${VERBOSE:-false}"
-CANDIDATES_VALUE="${CANDIDATES:-all}"
+AQLM_REFIT_ITERS_VALUE="${AQLM_REFIT_ITERS:-1}"
+TRAIN_TOKEN_SOURCE_VALUE="${TRAIN_TOKEN_SOURCE:-positive_weight}"
+ROW_WEIGHTING_VALUE="${ROW_WEIGHTING:-calibration_view}"
+ROW_WEIGHT_VIEW_FILE_VALUE="${ROW_WEIGHT_VIEW_FILE:-/workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl}"
+ROW_WEIGHT_MAX_RECORDS_VALUE="${ROW_WEIGHT_MAX_RECORDS:-256}"
+ROW_WEIGHT_POWER_VALUE="${ROW_WEIGHT_POWER:-1.0}"
+ROW_WEIGHT_CLIP_VALUE="${ROW_WEIGHT_CLIP:-30}"
+ROW_WEIGHT_SMOOTHING_VALUE="${ROW_WEIGHT_SMOOTHING:-0.0}"
+MATERIALIZE_FOR_EVAL_VALUE="${MATERIALIZE_FOR_EVAL:-true}"
+MATERIALIZE_TOKEN_CHUNK_VALUE="${MATERIALIZE_TOKEN_CHUNK:-4096}"
+CANDIDATES_VALUE="${CANDIDATES:-g8_k128_m1_greedy}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -28,12 +38,23 @@ profile = sys.argv[6]
 save_payload = sys.argv[7].strip().lower() in {"1", "true", "yes", "y"}
 verbose = sys.argv[8].strip().lower() in {"1", "true", "yes", "y"}
 candidate_filter = sys.argv[9].strip()
+aqlm_refit_iters = int(sys.argv[10])
+train_token_source = sys.argv[11]
+row_weighting = sys.argv[12]
+row_weight_view_file = sys.argv[13]
+row_weight_max_records = int(sys.argv[14])
+row_weight_power = float(sys.argv[15])
+row_weight_clip = float(sys.argv[16])
+row_weight_smoothing = float(sys.argv[17])
+materialize_for_eval = sys.argv[18].strip().lower() in {"1", "true", "yes", "y"}
+materialize_token_chunk = int(sys.argv[19])
 
 candidates = [
-    ("g8_k128_m1_greedy", 128, 1, "greedy", 1),
-    ("g8_k256_m1_greedy", 256, 1, "greedy", 1),
-    ("g8_k16_m2_beam4", 16, 2, "beam", 4),
-    ("g8_k32_m2_beam4", 32, 2, "beam", 4),
+    ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
+    ("g16_k2048_m1_greedy", 16, 2048, 1, "greedy", 1),
+    ("g32_k4096_m1_greedy", 32, 4096, 1, "greedy", 1),
+    ("ref_g8_k256_m1_greedy", 8, 256, 1, "greedy", 1),
+    ("ref_g8_k32_m2_beam4", 8, 32, 2, "beam", 4),
 ]
 if candidate_filter and candidate_filter.lower() != "all":
     wanted = {item.strip() for item in candidate_filter.split(",") if item.strip()}
@@ -43,9 +64,12 @@ if candidate_filter and candidate_filter.lower() != "all":
         raise SystemExit(f"Unknown CANDIDATES entries: {sorted(missing)}")
 
 run_list = []
-for name, num_codes, stages, assignment, beam in candidates:
-    run_name = f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}_train{train_tokens}_dist_proxy_{profile}"
-    step_name = f"ple_clean_aqlm_{name}_train{train_tokens}"
+for name, group_size, num_codes, stages, assignment, beam in candidates:
+    run_name = (
+        f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
+        f"_calibUrandom256x5120_refit{aqlm_refit_iters}_dist_proxy_{profile}"
+    )
+    step_name = f"ple_clean_aqlm_{name}_refit{aqlm_refit_iters}"
     path = out_dir / f"{run_name}.yaml"
     run_list.append(path)
     path.write_text(
@@ -75,15 +99,25 @@ load:
 ple_aqlm_coding:
   {step_name}:
     target: model.language_model.embed_tokens_per_layer
-    group_size: 8
+    group_size: {group_size}
     num_codes: {num_codes}
     stages: {stages}
     assignment: {assignment}
     beam_size: {beam}
     train_tokens: {train_tokens}
+    train_token_source: {train_token_source}
+    aqlm_refit_iters: {aqlm_refit_iters}
     kmeans_iters: {kmeans_iters}
     kmeans_chunk: {kmeans_chunk}
     assign_chunk: {assign_chunk}
+    row_weighting: {row_weighting}
+    row_weight_view_file: {row_weight_view_file}
+    row_weight_max_records: {row_weight_max_records}
+    row_weight_power: {row_weight_power}
+    row_weight_clip: {row_weight_clip}
+    row_weight_smoothing: {row_weight_smoothing}
+    materialize_for_eval: {str(materialize_for_eval).lower()}
+    materialize_token_chunk: {materialize_token_chunk}
     reconstruction_sample_tokens: 2048
     save_payload: {str(save_payload).lower()}
     verbose: {str(verbose).lower()}

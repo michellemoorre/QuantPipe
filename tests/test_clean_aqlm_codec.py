@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import unittest
@@ -9,12 +10,15 @@ import torch
 
 from experiments.ple_sparse_coding.clean_aqlm_codec import (
     CleanAQLMPLEEmbedding,
+    assign_aqlm,
     load_clean_aqlm_payload,
+    optimize_aqlm_codebooks,
     pack_uint_indices,
+    reconstruction_mse,
     save_clean_aqlm_payload,
     unpack_uint_indices,
 )
-from pipeline.steps.ple_aqlm_coding import _config_bool
+from pipeline.steps.ple_aqlm_coding import _build_row_weights, _config_bool
 
 
 class CleanAQLMCodecTest(unittest.TestCase):
@@ -69,6 +73,21 @@ class CleanAQLMCodecTest(unittest.TestCase):
                         )
         self.assertTrue(torch.allclose(actual, expected))
 
+    def test_dense_materialization_matches_clean_aqlm_forward(self) -> None:
+        codes = (torch.arange(2 * 2 * 7 * 1, dtype=torch.long) % 4).reshape(2, 2, 7, 1)
+        codebooks = torch.randn(2, 2, 1, 4, 3)
+        module = CleanAQLMPLEEmbedding(
+            codes=codes,
+            codebooks=codebooks,
+            ple_dim=6,
+            embed_scale=2.0,
+            compute_dtype=torch.float32,
+            index_storage_bits=2,
+        )
+        dense = module.to_dense_embedding(dtype=torch.float32, device=torch.device("cpu"), token_chunk=3)
+        input_ids = torch.tensor([[0, 6, 2], [4, 1, 3]], dtype=torch.long)
+        self.assertTrue(torch.allclose(dense(input_ids), module(input_ids)))
+
     def test_clean_aqlm_payload_is_packed_and_roundtrips(self) -> None:
         codes = (torch.arange(2 * 2 * 11 * 2, dtype=torch.long) % 32).reshape(2, 2, 11, 2)
         codebooks = torch.randn(2, 2, 2, 32, 3)
@@ -94,6 +113,67 @@ class CleanAQLMCodecTest(unittest.TestCase):
         self.assertTrue(torch.equal(loaded.codes, module.codes))
         self.assertTrue(torch.allclose(loaded(input_ids), module(input_ids)))
         self.assertEqual(loaded.storage_bytes()["total"], payload["storage_bytes"]["total"])
+
+    def test_aqlm_refit_does_not_increase_weighted_training_mse(self) -> None:
+        torch.manual_seed(0)
+        x = torch.randn(24, 3)
+        codebooks = [x[torch.tensor([0, 5, 10, 15])].clone()]
+        weights = torch.linspace(0.5, 2.0, x.shape[0])
+        _, recon_before = assign_aqlm(x, codebooks, assignment="greedy", beam_size=1, chunk=8)
+        before = reconstruction_mse(x, recon_before, weights)
+
+        optimized, stats = optimize_aqlm_codebooks(
+            x,
+            codebooks,
+            iters=2,
+            assignment="greedy",
+            beam_size=1,
+            assign_chunk=8,
+            sample_weight=weights,
+            verbose=False,
+        )
+        _, recon_after = assign_aqlm(x, optimized, assignment="greedy", beam_size=1, chunk=8)
+        after = reconstruction_mse(x, recon_after, weights)
+
+        self.assertLessEqual(after, before + 1.0e-6)
+        self.assertEqual(len(stats), 2)
+        self.assertLessEqual(stats[-1]["train_mse_after"], stats[0]["train_mse_before"] + 1.0e-6)
+
+    def test_row_weights_from_jsonl_input_ids(self) -> None:
+        class FakeTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [ord(ch) % 10 for ch in text]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "view.jsonl"
+            rows = [
+                {"input_ids": [1, 2, 2, 99]},
+                {"text": "ab"},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+
+            weights, stats, train_token_ids = _build_row_weights(
+                mode="calibration_view",
+                vocab_size=10,
+                tokenizer=FakeTokenizer(),
+                processor=None,
+                view_file=path,
+                text_file=None,
+                text_key="text",
+                input_ids_key="input_ids",
+                max_records=2,
+                text_add_special_tokens=False,
+                smoothing=0.0,
+                power=1.0,
+                clip=10.0,
+                torch=torch,
+            )
+
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["records"], 2)
+        self.assertEqual(stats["in_vocab_tokens"], 5)
+        self.assertEqual(sorted(train_token_ids.tolist()), [1, 2, 7, 8])
+        self.assertAlmostEqual(float(weights.mean().item()), 1.0, places=5)
 
     def test_config_bool_parses_strings(self) -> None:
         cases = [
