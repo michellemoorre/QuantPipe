@@ -79,6 +79,12 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     objective_weighting = str(config.get("objective_weighting", "none"))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
+    row_weighting = str(config.get("row_weighting", "none"))
+    row_weight_power = float(config.get("row_weight_power", 0.5))
+    row_weight_clip = float(config.get("row_weight_clip", 30.0))
+    row_weight_smoothing = float(config.get("row_weight_smoothing", 1.0))
+    row_weight_prompt_file = config.get("row_weight_prompt_file")
+    row_weight_meta_file = config.get("row_weight_meta_file")
     quant_4bit = bool(config.get("quant_4bit", True))
     quantization_mode = str(config.get("quantization_mode", "affine"))
     dict_group_size = int(config.get("dict_group_size", 64))
@@ -117,6 +123,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"dict_refit_refresh={dictionary_refit_refresh_support} "
         f"dict_refit_refresh_top_m={dictionary_refit_refresh_top_m} "
         f"objective_weighting={objective_weighting} "
+        f"row_weighting={row_weighting} "
         f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
     )
@@ -128,6 +135,18 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         num_groups=num_groups,
         clip=objective_weight_clip,
         power=objective_weight_power,
+        torch=torch,
+    )
+    row_weights, row_weight_stats = _build_row_weights(
+        mode=row_weighting,
+        vocab_size=vocab_size,
+        tokenizer=context.state.get("tokenizer"),
+        processor=context.state.get("processor"),
+        prompt_file=row_weight_prompt_file,
+        meta_file=row_weight_meta_file,
+        smoothing=row_weight_smoothing,
+        power=row_weight_power,
+        clip=row_weight_clip,
         torch=torch,
     )
     compressed = build_sparse_coded_ple_from_weight(
@@ -168,6 +187,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         dictionary_refit_refresh_support=dictionary_refit_refresh_support,
         dictionary_refit_refresh_top_m=dictionary_refit_refresh_top_m,
         objective_weights=objective_weights,
+        row_weights=row_weights,
         verbose=verbose,
     )
     compressed = compressed.to(original_device)
@@ -277,6 +297,13 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
         "objective_weight_stats": objective_weight_stats,
+        "row_weighting": row_weighting,
+        "row_weight_power": row_weight_power,
+        "row_weight_clip": row_weight_clip,
+        "row_weight_smoothing": row_weight_smoothing,
+        "row_weight_prompt_file": row_weight_prompt_file,
+        "row_weight_meta_file": row_weight_meta_file,
+        "row_weight_stats": row_weight_stats,
         "quant_4bit": quant_4bit,
         "quantization_mode": quantization_mode if quant_4bit else None,
         "dict_group_size": dict_group_size if quant_4bit else None,
@@ -407,6 +434,104 @@ def _build_objective_weights(
         "power": float(power),
     }
     return weights, stats
+
+
+def _build_row_weights(
+    *,
+    mode: str,
+    vocab_size: int,
+    tokenizer: Any,
+    processor: Any,
+    prompt_file: Any,
+    meta_file: Any,
+    smoothing: float,
+    power: float,
+    clip: float,
+    torch: Any,
+) -> tuple[Any, dict[str, Any] | None]:
+    resolved = (mode or "none").strip().lower()
+    if resolved in {"", "none", "off", "false"}:
+        return None, None
+    if tokenizer is None:
+        raise RuntimeError("row_weighting requires tokenizer in runtime state")
+
+    from pipeline.evaluation.distribution_proxy import (
+        load_distribution_prompt_records,
+        resolve_distribution_proxy_config,
+    )
+
+    profile_aliases = {
+        "dist_proxy_prompt_freq": "light",
+        "dist_proxy_freq": "light",
+        "dist_proxy_light": "light",
+        "dist_proxy_standard": "standard",
+        "dist_proxy_fast": "fast",
+        "dist_proxy_ultrafast": "ultrafast",
+    }
+    if prompt_file is not None:
+        data_cfg = {"prompt_file": str(prompt_file)}
+        if meta_file is not None:
+            data_cfg["meta_file"] = str(meta_file)
+        source = "prompt_file"
+        profile_name = None
+    elif resolved in profile_aliases:
+        profile_name = profile_aliases[resolved]
+        proxy_cfg = resolve_distribution_proxy_config({"profile": profile_name})
+        data_cfg = dict(proxy_cfg["data"])
+        source = f"dist_proxy:{profile_name}"
+    else:
+        expected = ", ".join(sorted(["none", *profile_aliases, "prompt_file"]))
+        raise ValueError(f"Unknown row_weighting={mode!r}; expected {expected}")
+
+    records, snapshot = load_distribution_prompt_records(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=0,
+    )
+    smoothing = max(0.0, float(smoothing))
+    counts = torch.full((int(vocab_size),), smoothing, dtype=torch.float32)
+    prompt_tokens = 0
+    in_vocab_tokens = 0
+    for record in records:
+        for token_id in record["input_ids"]:
+            prompt_tokens += 1
+            token_id = int(token_id)
+            if 0 <= token_id < int(vocab_size):
+                counts[token_id] += 1.0
+                in_vocab_tokens += 1
+
+    weights = counts.clamp_min(1.0e-8)
+    if power != 1.0:
+        weights = weights.pow(float(power))
+    weights = weights / weights.mean().clamp_min(1.0e-8)
+    if clip > 0:
+        weights = weights.clamp(min=1.0 / float(clip), max=float(clip))
+        weights = weights / weights.mean().clamp_min(1.0e-8)
+
+    touched = counts > smoothing
+    stats = {
+        "mode": resolved,
+        "source": source,
+        "profile": profile_name,
+        "prompt_file": snapshot.get("prompt_file"),
+        "n_prompts": int(snapshot.get("n_prompts", len(records))),
+        "prompt_tokens": int(prompt_tokens),
+        "in_vocab_tokens": int(in_vocab_tokens),
+        "touched_vocab": int(touched.sum().item()),
+        "touched_vocab_fraction": float(touched.float().mean().item()),
+        "smoothing": float(smoothing),
+        "power": float(power),
+        "clip": float(clip),
+        "min": float(weights.min().item()),
+        "max": float(weights.max().item()),
+        "mean": float(weights.mean().item()),
+        "std": float(weights.std(unbiased=False).item()),
+        "p50": float(weights.quantile(0.50).item()),
+        "p90": float(weights.quantile(0.90).item()),
+        "p99": float(weights.quantile(0.99).item()),
+    }
+    return weights.contiguous(), stats
 
 
 def _storage_metrics(storage: dict[str, int], original_bytes: int) -> dict[str, Any]:

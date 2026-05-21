@@ -401,12 +401,20 @@ def gpu_kmeans(
     n_iter: int,
     chunk: int,
     seed: int,
+    sample_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Plain Lloyd k-means on rows of x. Returns centers and labels."""
     if x.shape[0] < num_codes:
         raise ValueError(f"Need at least {num_codes} rows for k-means, got {x.shape[0]}")
     generator = torch.Generator(device=x.device).manual_seed(seed)
-    init_idx = torch.randperm(x.shape[0], generator=generator, device=x.device)[:num_codes]
+    if sample_weight is not None:
+        sample_weight = sample_weight.to(device=x.device, dtype=x.dtype).flatten()
+        if sample_weight.numel() != x.shape[0]:
+            raise ValueError(f"sample_weight has {sample_weight.numel()} rows, expected {x.shape[0]}")
+        sample_weight = sample_weight.clamp_min(1.0e-8)
+        init_idx = torch.multinomial(sample_weight, num_codes, replacement=False, generator=generator)
+    else:
+        init_idx = torch.randperm(x.shape[0], generator=generator, device=x.device)[:num_codes]
     centers = x[init_idx].clone()
     prev_labels = None
 
@@ -414,14 +422,21 @@ def gpu_kmeans(
         labels = _assign_labels_gpu(x, centers, chunk)
         new_centers = torch.zeros_like(centers)
         counts = torch.zeros(num_codes, dtype=x.dtype, device=x.device)
-        new_centers.index_add_(0, labels, x)
-        counts.index_add_(0, labels, torch.ones(x.shape[0], dtype=x.dtype, device=x.device))
+        if sample_weight is None:
+            row_weight = torch.ones(x.shape[0], dtype=x.dtype, device=x.device)
+        else:
+            row_weight = sample_weight
+        new_centers.index_add_(0, labels, x * row_weight.unsqueeze(1))
+        counts.index_add_(0, labels, row_weight)
 
         nonempty = counts > 0
         new_centers[nonempty] = new_centers[nonempty] / counts[nonempty].unsqueeze(1)
         n_empty = int((~nonempty).sum().item())
         if n_empty:
-            repl = torch.randperm(x.shape[0], generator=generator, device=x.device)[:n_empty]
+            if sample_weight is None:
+                repl = torch.randperm(x.shape[0], generator=generator, device=x.device)[:n_empty]
+            else:
+                repl = torch.multinomial(sample_weight, n_empty, replacement=False, generator=generator)
             new_centers[~nonempty] = x[repl]
 
         if prev_labels is not None:
@@ -467,6 +482,7 @@ def _refit_dictionary_fixed_support(
     *,
     num_iters: int,
     batch_size: int,
+    sample_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Atomwise fixed-support dictionary refit.
 
@@ -486,6 +502,12 @@ def _refit_dictionary_fixed_support(
     dictionary_fit = dictionary.float()
     coefs_fit = coefs.float()
     supports_fit = supports.to(torch.long)
+    weights_fit = None
+    if sample_weight is not None:
+        weights_fit = sample_weight.to(device=x_fit.device, dtype=torch.float32).flatten()
+        if weights_fit.numel() != x_fit.shape[0]:
+            raise ValueError(f"sample_weight has {weights_fit.numel()} rows, expected {x_fit.shape[0]}")
+        weights_fit = weights_fit.clamp_min(1.0e-8)
     num_rows = x_fit.shape[0]
     num_atoms, atom_dim = dictionary_fit.shape
 
@@ -501,11 +523,19 @@ def _refit_dictionary_fixed_support(
             recon = (c.unsqueeze(-1) * atoms).sum(dim=1)
             residual = x_fit[start:stop] - recon
             target_without_atom = residual.unsqueeze(1) + c.unsqueeze(-1) * atoms
-            updates = c.unsqueeze(-1) * target_without_atom
+            if weights_fit is None:
+                row_weight = 1.0
+            else:
+                row_weight = weights_fit[start:stop].view(-1, 1, 1)
+            updates = row_weight * c.unsqueeze(-1) * target_without_atom
 
             flat_idx = idx.reshape(-1)
             numerator.index_add_(0, flat_idx, updates.reshape(-1, atom_dim))
-            denominator.index_add_(0, flat_idx, c.square().reshape(-1, 1))
+            if weights_fit is None:
+                denom_updates = c.square().reshape(-1, 1)
+            else:
+                denom_updates = (weights_fit[start:stop].view(-1, 1) * c.square()).reshape(-1, 1)
+            denominator.index_add_(0, flat_idx, denom_updates)
 
         updated = numerator / denominator.clamp_min(1.0e-8)
         used = denominator.squeeze(-1) > 1.0e-8
@@ -541,6 +571,7 @@ def _refresh_dictionary_from_residuals(
     kmeans_chunk: Optional[int] = None,
     diversity_strength: float = 0.5,
     seed: int = 0,
+    sample_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Replace least-used atoms with high-error residual directions."""
     replace_fraction = float(replace_fraction)
@@ -557,6 +588,12 @@ def _refresh_dictionary_from_residuals(
     dictionary_fit = dictionary.float()
     supports_fit = supports.to(torch.long)
     coefs_fit = coefs.float()
+    weights_fit = None
+    if sample_weight is not None:
+        weights_fit = sample_weight.to(device=x_fit.device, dtype=torch.float32).flatten()
+        if weights_fit.numel() != x_fit.shape[0]:
+            raise ValueError(f"sample_weight has {weights_fit.numel()} rows, expected {x_fit.shape[0]}")
+        weights_fit = weights_fit.clamp_min(1.0e-8)
     num_rows = int(x_fit.shape[0])
     num_atoms = int(dictionary_fit.shape[0])
     atom_dim = int(dictionary_fit.shape[1])
@@ -564,6 +601,7 @@ def _refresh_dictionary_from_residuals(
 
     usage = torch.zeros(num_atoms, dtype=torch.float32, device=x_fit.device)
     residual_norm = torch.empty(num_rows, dtype=torch.float32, device=x_fit.device)
+    residual_score = torch.empty(num_rows, dtype=torch.float32, device=x_fit.device)
     for start in range(0, num_rows, batch_size):
         stop = min(start + batch_size, num_rows)
         idx = supports_fit[start:stop]
@@ -571,14 +609,20 @@ def _refresh_dictionary_from_residuals(
         atoms = dictionary_fit[idx]
         recon = (c.unsqueeze(-1) * atoms).sum(dim=1)
         residual = x_fit[start:stop] - recon
-        residual_norm[start:stop] = residual.square().sum(dim=1)
-        usage.index_add_(0, idx.reshape(-1), torch.ones(idx.numel(), dtype=torch.float32, device=x_fit.device))
+        block_residual_norm = residual.square().sum(dim=1)
+        residual_norm[start:stop] = block_residual_norm
+        if weights_fit is None:
+            block_weight = torch.ones(stop - start, dtype=torch.float32, device=x_fit.device)
+        else:
+            block_weight = weights_fit[start:stop]
+        residual_score[start:stop] = block_residual_norm * block_weight
+        usage.index_add_(0, idx.reshape(-1), block_weight[:, None].expand_as(idx).reshape(-1))
 
     replace_atoms = usage.argsort()[:n_replace]
     pool_size = n_replace
     if method in {"residual_kmeans", "kmeans_residual", "diverse_top_residual"}:
         pool_size = min(num_rows, max(n_replace, n_replace * oversample))
-    source_rows = residual_norm.topk(pool_size).indices
+    source_rows = residual_score.topk(pool_size).indices
     source_idx = supports_fit[source_rows]
     source_coef = coefs_fit[source_rows]
     source_atoms = dictionary_fit[source_idx]
@@ -588,7 +632,8 @@ def _refresh_dictionary_from_residuals(
     source_residual = source_residual / source_residual.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
     if method == "diverse_top_residual" and pool_size > n_replace:
         diversity_strength = max(0.0, float(diversity_strength))
-        norm_score = (source_residual_norm / source_residual_norm.max().clamp_min(1.0e-6)).float()
+        source_score = residual_score[source_rows]
+        norm_score = (source_score / source_score.max().clamp_min(1.0e-6)).float()
         active = torch.ones(pool_size, dtype=torch.bool, device=x_fit.device)
         max_abs_cos = torch.zeros(pool_size, dtype=torch.float32, device=x_fit.device)
         selected: list[torch.Tensor] = []
@@ -631,6 +676,8 @@ def _refresh_dictionary_from_residuals(
         "mean_replaced_usage": float(usage[replace_atoms].mean().item()),
         "mean_source_residual_norm": float(residual_norm[source_rows].mean().item()),
         "max_source_residual_norm": float(residual_norm[source_rows].max().item()),
+        "mean_source_residual_score": float(residual_score[source_rows].mean().item()),
+        "max_source_residual_score": float(residual_score[source_rows].max().item()),
         "mean_source_vector_norm": float(source_residual_norm.mean().item()),
         "max_source_vector_norm": float(source_residual_norm.max().item()),
     }
@@ -652,6 +699,7 @@ def _refit_dictionary_then_refresh_support(
     objective_weight: Optional[torch.Tensor] = None,
     support_search_method: str = "omp",
     ols_candidate_chunk: int = 1024,
+    sample_weight: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Alternate atomwise dictionary refit with a fresh OMP pass.
 
@@ -673,6 +721,7 @@ def _refit_dictionary_then_refresh_support(
             refreshed_coefs,
             num_iters=1,
             batch_size=refit_batch_size,
+            sample_weight=sample_weight,
         )
         refreshed_supports, refreshed_coefs = batched_omp(
             x,
@@ -1736,6 +1785,7 @@ def build_sparse_coded_ple_from_weight(
     dictionary_refit_refresh_support: bool = False,
     dictionary_refit_refresh_top_m: Optional[int] = None,
     objective_weights: Optional[torch.Tensor] = None,
+    row_weights: Optional[torch.Tensor] = None,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
     """Fit sparse-code dictionaries/coefs for a Gemma4 PLE weight matrix."""
@@ -1780,6 +1830,12 @@ def build_sparse_coded_ple_from_weight(
                 f"{(num_layers, num_groups, subdim)}"
             )
         objective_weights = objective_weights.detach().cpu().float()
+    row_weights_device = None
+    if row_weights is not None:
+        if tuple(row_weights.shape) != (vocab_size,):
+            raise ValueError(f"row_weights shape {tuple(row_weights.shape)} must be {(vocab_size,)}")
+        row_weights_device = row_weights.detach().to(device=device, dtype=torch.float32).clamp_min(1.0e-8)
+        row_weights_device = row_weights_device / row_weights_device.mean().clamp_min(1.0e-8)
     sparse_schedule = _normalize_num_sparse_schedule(
         num_sparse_by_support_block,
         num_support_blocks=num_support_blocks,
@@ -1907,6 +1963,7 @@ def build_sparse_coded_ple_from_weight(
                     n_iter=kmeans_iters,
                     chunk=kmeans_chunk,
                     seed=seed + 1000 * layer_idx + group_idx,
+                    sample_weight=row_weights_device,
                 )
                 dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
 
@@ -1952,6 +2009,7 @@ def build_sparse_coded_ple_from_weight(
                             kmeans_chunk=kmeans_chunk,
                             diversity_strength=dictionary_residual_refresh_diversity_strength,
                             seed=seed + 2000 * layer_idx + 97 * refresh_iter + group_idx,
+                            sample_weight=row_weights_device,
                         )
                         if verbose:
                             print(
@@ -1991,6 +2049,7 @@ def build_sparse_coded_ple_from_weight(
                             objective_weight=fit_weight,
                             support_search_method=support_search_method,
                             ols_candidate_chunk=ols_candidate_chunk,
+                            sample_weight=row_weights_device,
                         )
                     else:
                         dictionary, coefs = _refit_dictionary_fixed_support(
@@ -2000,6 +2059,7 @@ def build_sparse_coded_ple_from_weight(
                             coefs,
                             num_iters=dictionary_refit_iters,
                             batch_size=dictionary_refit_batch,
+                            sample_weight=row_weights_device,
                         )
                 if fold_prenorm:
                     coefs = coefs * sigma
@@ -2114,6 +2174,7 @@ def build_sparse_coded_ple_from_weight(
                             n_iter=kmeans_iters,
                             chunk=kmeans_chunk,
                             seed=seed + 1000 * layer_idx + group_idx,
+                            sample_weight=row_weights_device,
                         )
                         dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
                         dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
@@ -2133,6 +2194,11 @@ def build_sparse_coded_ple_from_weight(
                         n_iter=kmeans_iters,
                         chunk=kmeans_chunk,
                         seed=seed + 100000 + 1000 * block_idx + group_idx,
+                        sample_weight=(
+                            row_weights_device.repeat(len(block_layers))
+                            if row_weights_device is not None
+                            else None
+                        ),
                     )
                     shared_dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
                     dictionaries = [shared_dictionary for _ in block_layers]
@@ -2188,6 +2254,7 @@ def build_sparse_coded_ple_from_weight(
                                 kmeans_chunk=kmeans_chunk,
                                 diversity_strength=dictionary_residual_refresh_diversity_strength,
                                 seed=seed + 2000 * (block_layers[local_idx] + 1) + 97 * refresh_iter + group_idx,
+                                sample_weight=row_weights_device,
                             )
                             refreshed_dictionaries.append(refreshed_dictionary)
                             if verbose:
@@ -2234,6 +2301,7 @@ def build_sparse_coded_ple_from_weight(
                                 coefs_by_layer[local_idx],
                                 num_iters=1,
                                 batch_size=dictionary_refit_batch,
+                                sample_weight=row_weights_device,
                             )
                             refit_dictionaries.append(refit_dictionary)
                             refit_coefs.append(refit_coef)
