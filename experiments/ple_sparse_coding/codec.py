@@ -350,6 +350,74 @@ def _solve_support_coefficients(
 
 
 @torch.no_grad()
+def _refit_dictionary_fixed_support(
+    x: torch.Tensor,
+    dictionary: torch.Tensor,
+    supports: torch.Tensor,
+    coefs: torch.Tensor,
+    *,
+    num_iters: int,
+    batch_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Atomwise fixed-support dictionary refit.
+
+    This is a memory-safe MOD/K-SVD-lite update. It avoids the impossible
+    KxK normal equation for K=16k and instead applies the closed-form atom
+    update with current coefficients, then resolves coefficients on the same
+    support.
+    """
+    num_iters = int(num_iters)
+    if num_iters <= 0:
+        return dictionary, coefs
+    batch_size = max(1, int(batch_size))
+    if supports.ndim != 2 or coefs.shape != supports.shape:
+        raise ValueError("supports and coefs must be [N, s] tensors with matching shape")
+
+    x_fit = x.float()
+    dictionary_fit = dictionary.float()
+    coefs_fit = coefs.float()
+    supports_fit = supports.to(torch.long)
+    num_rows = x_fit.shape[0]
+    num_atoms, atom_dim = dictionary_fit.shape
+
+    for _ in range(num_iters):
+        numerator = torch.zeros(num_atoms, atom_dim, dtype=torch.float32, device=x_fit.device)
+        denominator = torch.zeros(num_atoms, 1, dtype=torch.float32, device=x_fit.device)
+
+        for start in range(0, num_rows, batch_size):
+            stop = min(start + batch_size, num_rows)
+            idx = supports_fit[start:stop]
+            c = coefs_fit[start:stop]
+            atoms = dictionary_fit[idx]
+            recon = (c.unsqueeze(-1) * atoms).sum(dim=1)
+            residual = x_fit[start:stop] - recon
+            target_without_atom = residual.unsqueeze(1) + c.unsqueeze(-1) * atoms
+            updates = c.unsqueeze(-1) * target_without_atom
+
+            flat_idx = idx.reshape(-1)
+            numerator.index_add_(0, flat_idx, updates.reshape(-1, atom_dim))
+            denominator.index_add_(0, flat_idx, c.square().reshape(-1, 1))
+
+        updated = numerator / denominator.clamp_min(1.0e-8)
+        used = denominator.squeeze(-1) > 1.0e-8
+        dictionary_fit = torch.where(used[:, None], updated, dictionary_fit)
+        dictionary_fit = dictionary_fit / dictionary_fit.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
+
+        next_coefs = torch.empty_like(coefs_fit)
+        for start in range(0, num_rows, batch_size):
+            stop = min(start + batch_size, num_rows)
+            solved, _ = _solve_support_coefficients(
+                x_fit[start:stop],
+                dictionary_fit,
+                supports_fit[start:stop],
+            )
+            next_coefs[start:stop] = solved
+        coefs_fit = next_coefs
+
+    return dictionary_fit.to(dictionary.dtype), coefs_fit.to(coefs.dtype)
+
+
+@torch.no_grad()
 def _candidate_refit_objective(
     xb: torch.Tensor,
     dictionary: torch.Tensor,
@@ -1123,6 +1191,8 @@ def build_sparse_coded_ple_from_weight(
     shared_dictionary_over_support_block: bool = False,
     shared_support_score: str = "abs",
     support_candidate_top_m: int = 1,
+    dictionary_refit_iters: int = 0,
+    dictionary_refit_batch: Optional[int] = None,
     objective_weights: Optional[torch.Tensor] = None,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
@@ -1179,6 +1249,12 @@ def build_sparse_coded_ple_from_weight(
     if shared_support_score not in {"abs", "l2", "square", "squared"}:
         raise ValueError(f"Unknown shared_support_score={shared_support_score!r}")
     support_candidate_top_m = max(1, int(support_candidate_top_m))
+    dictionary_refit_iters = max(0, int(dictionary_refit_iters))
+    dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
+    if dictionary_refit_iters and shared_dictionary_over_support_block:
+        raise ValueError("dictionary_refit_iters is not supported with shared_dictionary_over_support_block=true")
+    if dictionary_refit_iters and objective_weights is not None:
+        raise ValueError("dictionary_refit_iters is not supported with objective_weights yet")
 
     fixed_basis_tensor = (
         make_dct_basis(subdim, start=0, stop=dct_lowband_r, device=device, dtype=torch.float32)
@@ -1279,6 +1355,20 @@ def build_sparse_coded_ple_from_weight(
                     candidate_top_m=support_candidate_top_m,
                     objective_weight=fit_weight,
                 )
+                if dictionary_refit_iters:
+                    if verbose:
+                        print(
+                            f"  group {group_idx + 1}/{num_groups}: "
+                            f"fixed-support dictionary refit iters={dictionary_refit_iters}"
+                        )
+                    dictionary, coefs = _refit_dictionary_fixed_support(
+                        x_fit,
+                        dictionary,
+                        idx,
+                        coefs,
+                        num_iters=dictionary_refit_iters,
+                        batch_size=dictionary_refit_batch,
+                    )
                 if fold_prenorm:
                     coefs = coefs * sigma
                 dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
@@ -1439,6 +1529,26 @@ def build_sparse_coded_ple_from_weight(
                         for layer_idx in block_layers
                     ],
                 )
+                if dictionary_refit_iters:
+                    if verbose:
+                        print(
+                            f"    fixed-support dictionary refit iters={dictionary_refit_iters}"
+                        )
+                    refit_dictionaries: list[torch.Tensor] = []
+                    refit_coefs: list[torch.Tensor] = []
+                    for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
+                        refit_dictionary, refit_coef = _refit_dictionary_fixed_support(
+                            x_fit,
+                            dictionary,
+                            idx,
+                            coefs_by_layer[local_idx],
+                            num_iters=dictionary_refit_iters,
+                            batch_size=dictionary_refit_batch,
+                        )
+                        refit_dictionaries.append(refit_dictionary)
+                        refit_coefs.append(refit_coef)
+                    dictionaries = refit_dictionaries
+                    coefs_by_layer = torch.stack(refit_coefs, dim=0)
                 idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):
                     coefs = coefs_by_layer[local_idx]
@@ -1447,6 +1557,7 @@ def build_sparse_coded_ple_from_weight(
                         if sigma is None:
                             raise AssertionError("missing fold sigma")
                         coefs = coefs * sigma
+                    dict_full[layer_idx, group_idx] = dictionaries[local_idx].to(output_dtype).cpu()
                     coef_full[layer_idx, group_idx, :, :active_num_sparse] = coefs.to(output_dtype).cpu()
 
                 del idx, coefs_by_layer, x_fits, dictionaries, fold_sigmas

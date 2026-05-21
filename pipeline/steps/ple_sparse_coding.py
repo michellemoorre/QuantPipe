@@ -60,6 +60,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     shared_dictionary_over_support_block = bool(config.get("shared_dictionary_over_support_block", False))
     shared_support_score = str(config.get("shared_support_score", "abs"))
     support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
+    dictionary_refit_iters = int(config.get("dictionary_refit_iters", 0))
+    dictionary_refit_batch = int(config.get("dictionary_refit_batch", omp_batch))
     objective_weighting = str(config.get("objective_weighting", "none"))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
@@ -90,6 +92,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
         f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
         f"support_top_m={support_candidate_top_m} "
+        f"dict_refit_iters={dictionary_refit_iters} "
         f"objective_weighting={objective_weighting} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
     )
@@ -127,6 +130,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         shared_dictionary_over_support_block=shared_dictionary_over_support_block,
         shared_support_score=shared_support_score,
         support_candidate_top_m=support_candidate_top_m,
+        dictionary_refit_iters=dictionary_refit_iters,
+        dictionary_refit_batch=dictionary_refit_batch,
         objective_weights=objective_weights,
         verbose=verbose,
     )
@@ -203,6 +208,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "shared_dictionary_over_support_block": shared_dictionary_over_support_block,
         "shared_support_score": shared_support_score,
         "support_candidate_top_m": support_candidate_top_m,
+        "dictionary_refit_iters": dictionary_refit_iters,
+        "dictionary_refit_batch": dictionary_refit_batch,
         "objective_weighting": objective_weighting,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
