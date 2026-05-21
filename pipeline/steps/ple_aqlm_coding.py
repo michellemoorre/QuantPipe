@@ -94,6 +94,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     objective_metric_shrinkage = float(config.get("objective_metric_shrinkage", 0.0))
     objective_metric_eig_floor = float(config.get("objective_metric_eig_floor", 0.0))
     objective_metric_eig_ceil = float(config.get("objective_metric_eig_ceil", 0.0))
+    objective_weight_samples = int(config.get("objective_weight_samples", 1))
+    objective_weight_temperature = float(config.get("objective_weight_temperature", 1.0))
+    objective_weight_seed = int(config.get("objective_weight_seed", context.seed))
 
     fit_device = torch.device(str(config.get("fit_device") or device_name))
     compute_dtype = _resolve_torch_dtype(torch, config.get("compute_dtype", "bfloat16"), "compute_dtype")
@@ -129,6 +132,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         metric_shrinkage=objective_metric_shrinkage,
         metric_eig_floor=objective_metric_eig_floor,
         metric_eig_ceil=objective_metric_eig_ceil,
+        fisher_samples=objective_weight_samples,
+        fisher_temperature=objective_weight_temperature,
+        fisher_seed=objective_weight_seed,
         torch=torch,
     )
     row_weights, row_weight_stats, train_token_ids = _build_row_weights(
@@ -156,6 +162,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         f"train_source={train_token_source} refit_iters={aqlm_refit_iters} "
         f"row_weighting={row_weighting} objective_weighting={objective_weighting} "
         f"objective_metric_shrinkage={objective_metric_shrinkage} "
+        f"objective_samples={objective_weight_samples} objective_temperature={objective_weight_temperature} "
         f"materialize={materialize_for_eval}"
     )
 
@@ -261,6 +268,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "objective_metric_shrinkage": objective_metric_shrinkage,
         "objective_metric_eig_floor": objective_metric_eig_floor,
         "objective_metric_eig_ceil": objective_metric_eig_ceil,
+        "objective_weight_samples": objective_weight_samples,
+        "objective_weight_temperature": objective_weight_temperature,
+        "objective_weight_seed": objective_weight_seed,
         "objective_weight_stats": objective_weight_stats,
         "materialize_for_eval": materialize_for_eval,
         "original_dtype": str(original_dtype),

@@ -30,11 +30,14 @@ OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE="${OBJECTIVE_WEIGHT_MAX_RECORDS:-256}"
 OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE="${OBJECTIVE_WEIGHT_MAX_BATCHES:-8}"
 OBJECTIVE_WEIGHT_SEQ_LEN_VALUE="${OBJECTIVE_WEIGHT_SEQ_LEN:-512}"
 OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE="${OBJECTIVE_WEIGHT_BATCH_SIZE:-1}"
+OBJECTIVE_WEIGHT_SAMPLES_VALUE="${OBJECTIVE_WEIGHT_SAMPLES:-1}"
+OBJECTIVE_WEIGHT_TEMPERATURE_VALUE="${OBJECTIVE_WEIGHT_TEMPERATURE:-1.0}"
+OBJECTIVE_WEIGHT_SEED_VALUE="${OBJECTIVE_WEIGHT_SEED:-123}"
 MATERIALIZE_FOR_EVAL_VALUE="${MATERIALIZE_FOR_EVAL:-true}"
 MATERIALIZE_TOKEN_CHUNK_VALUE="${MATERIALIZE_TOKEN_CHUNK:-4096}"
 CANDIDATES_VALUE="${CANDIDATES:-g8_k128_m1_greedy}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -68,8 +71,11 @@ objective_weight_max_records = int(sys.argv[25])
 objective_weight_max_batches = int(sys.argv[26])
 objective_weight_seq_len = int(sys.argv[27])
 objective_weight_batch_size = int(sys.argv[28])
-materialize_for_eval = sys.argv[29].strip().lower() in {"1", "true", "yes", "y"}
-materialize_token_chunk = int(sys.argv[30])
+objective_weight_samples = int(sys.argv[29])
+objective_weight_temperature = float(sys.argv[30])
+objective_weight_seed = int(sys.argv[31])
+materialize_for_eval = sys.argv[32].strip().lower() in {"1", "true", "yes", "y"}
+materialize_token_chunk = int(sys.argv[33])
 
 candidates = [
     ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
@@ -93,11 +99,14 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
     objective_shrinkage_tag = str(objective_metric_shrinkage).replace(".", "p").replace("-", "m")
     objective_floor_tag = str(objective_metric_eig_floor).replace(".", "p").replace("-", "m")
     objective_ceil_tag = str(objective_metric_eig_ceil).replace(".", "p").replace("-", "m")
+    objective_samples_tag = str(objective_weight_samples).replace(".", "p").replace("-", "m")
+    objective_temperature_tag = str(objective_weight_temperature).replace(".", "p").replace("-", "m")
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
         f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
         f"_oms{objective_shrinkage_tag}_of{objective_floor_tag}_oe{objective_ceil_tag}"
         f"_ob{objective_weight_max_batches}"
+        f"_os{objective_samples_tag}_ot{objective_temperature_tag}"
         f"_refit{aqlm_refit_iters}_dist_proxy_{profile}"
     )
     step_name = f"ple_clean_aqlm_{name}_refit{aqlm_refit_iters}"
@@ -158,6 +167,9 @@ ple_aqlm_coding:
     objective_weight_max_batches: {objective_weight_max_batches}
     objective_weight_seq_len: {objective_weight_seq_len}
     objective_weight_batch_size: {objective_weight_batch_size}
+    objective_weight_samples: {objective_weight_samples}
+    objective_weight_temperature: {objective_weight_temperature}
+    objective_weight_seed: {objective_weight_seed}
     materialize_for_eval: {str(materialize_for_eval).lower()}
     materialize_token_chunk: {materialize_token_chunk}
     reconstruction_sample_tokens: 2048
