@@ -27,6 +27,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         reconstruction_error_report,
         save_clean_aqlm_payload,
     )
+    from pipeline.steps.ple_sparse_coding import _build_objective_weights
 
     target = str(config.get("target", "model.language_model.embed_tokens_per_layer"))
     owner, attr = _resolve_module_attr(model, target)
@@ -74,12 +75,56 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     row_weight_power = float(config.get("row_weight_power", 1.0))
     row_weight_clip = float(config.get("row_weight_clip", 30.0))
 
+    objective_weighting = str(config.get("objective_weighting", "none"))
+    objective_weight_file = config.get("objective_weight_file")
+    objective_weight_prompt_file = config.get("objective_weight_prompt_file")
+    objective_weight_text_file = config.get("objective_weight_text_file")
+    objective_weight_profile = str(config.get("objective_weight_profile", "light"))
+    objective_weight_text_key = str(config.get("objective_weight_text_key", "text"))
+    objective_weight_input_ids_key = str(config.get("objective_weight_input_ids_key", "input_ids"))
+    objective_weight_max_records = int(config.get("objective_weight_max_records", 512))
+    objective_weight_max_batches = int(config.get("objective_weight_max_batches", 32))
+    objective_weight_seq_len = int(config.get("objective_weight_seq_len", 512))
+    objective_weight_batch_size = int(config.get("objective_weight_batch_size", 1))
+    objective_weight_text_add_special_tokens = _config_bool(
+        config, "objective_weight_text_add_special_tokens", False
+    )
+    objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
+    objective_weight_power = float(config.get("objective_weight_power", 1.0))
+
     fit_device = torch.device(str(config.get("fit_device") or device_name))
     compute_dtype = _resolve_torch_dtype(torch, config.get("compute_dtype", "bfloat16"), "compute_dtype")
     original_device = original_embedding.weight.device
     original_dtype = original_embedding.weight.dtype
     original_bytes = original_embedding.weight.numel() * original_embedding.weight.element_size()
     original_weight_cpu = original_embedding.weight.detach().to("cpu")
+    if ple_dim % group_size != 0:
+        raise ValueError(f"group_size={group_size} must divide ple_dim={ple_dim}")
+    num_groups = int(ple_dim // group_size)
+    objective_weights, objective_weight_stats = _build_objective_weights(
+        model=model,
+        mode=objective_weighting,
+        file_path=objective_weight_file,
+        num_layers=num_layers,
+        ple_dim=ple_dim,
+        num_groups=num_groups,
+        clip=objective_weight_clip,
+        power=objective_weight_power,
+        tokenizer=context.state.get("tokenizer"),
+        processor=context.state.get("processor"),
+        device=device_name,
+        prompt_file=objective_weight_prompt_file,
+        text_file=objective_weight_text_file,
+        profile=objective_weight_profile,
+        text_key=objective_weight_text_key,
+        input_ids_key=objective_weight_input_ids_key,
+        max_records=objective_weight_max_records,
+        max_batches=objective_weight_max_batches,
+        seq_len=objective_weight_seq_len,
+        batch_size=objective_weight_batch_size,
+        text_add_special_tokens=objective_weight_text_add_special_tokens,
+        torch=torch,
+    )
     row_weights, row_weight_stats, train_token_ids = _build_row_weights(
         mode=row_weighting,
         vocab_size=vocab_size,
@@ -103,7 +148,8 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         f"group={group_size} K={num_codes} stages={stages} "
         f"assignment={assignment} beam={beam_size} train_tokens={train_tokens or 'all'} "
         f"train_source={train_token_source} refit_iters={aqlm_refit_iters} "
-        f"row_weighting={row_weighting} materialize={materialize_for_eval}"
+        f"row_weighting={row_weighting} objective_weighting={objective_weighting} "
+        f"materialize={materialize_for_eval}"
     )
 
     compressed = build_clean_aqlm_ple_from_weight(
@@ -127,6 +173,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         row_weights=row_weights,
         train_token_source=train_token_source,
         aqlm_refit_iters=aqlm_refit_iters,
+        objective_weights=objective_weights,
     )
     compressed = compressed.to(original_device)
     if not isinstance(compressed, CleanAQLMPLEEmbedding):
@@ -139,6 +186,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         ple_dim=ple_dim,
         num_sample_tokens=sample_tokens,
         seed=context.seed,
+        objective_weights=objective_weights,
     )
     del original_weight_cpu
 
@@ -190,6 +238,20 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "assign_chunk": assign_chunk,
         "row_weighting": row_weighting,
         "row_weight_stats": row_weight_stats,
+        "objective_weighting": objective_weighting,
+        "objective_weight_file": str(objective_weight_file) if objective_weight_file is not None else None,
+        "objective_weight_prompt_file": (
+            str(objective_weight_prompt_file) if objective_weight_prompt_file is not None else None
+        ),
+        "objective_weight_text_file": str(objective_weight_text_file) if objective_weight_text_file is not None else None,
+        "objective_weight_profile": objective_weight_profile,
+        "objective_weight_max_records": objective_weight_max_records,
+        "objective_weight_max_batches": objective_weight_max_batches,
+        "objective_weight_seq_len": objective_weight_seq_len,
+        "objective_weight_batch_size": objective_weight_batch_size,
+        "objective_weight_clip": objective_weight_clip,
+        "objective_weight_power": objective_weight_power,
+        "objective_weight_stats": objective_weight_stats,
         "materialize_for_eval": materialize_for_eval,
         "original_dtype": str(original_dtype),
         "original_bytes": int(original_bytes),

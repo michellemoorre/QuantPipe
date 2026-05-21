@@ -11,9 +11,11 @@ import torch
 from experiments.ple_sparse_coding.clean_aqlm_codec import (
     CleanAQLMPLEEmbedding,
     assign_aqlm,
+    build_clean_aqlm_ple_from_weight,
     load_clean_aqlm_payload,
     optimize_aqlm_codebooks,
     pack_uint_indices,
+    reconstruction_error_report,
     reconstruction_mse,
     save_clean_aqlm_payload,
     unpack_uint_indices,
@@ -138,6 +140,52 @@ class CleanAQLMCodecTest(unittest.TestCase):
         self.assertLessEqual(after, before + 1.0e-6)
         self.assertEqual(len(stats), 2)
         self.assertLessEqual(stats[-1]["train_mse_after"], stats[0]["train_mse_before"] + 1.0e-6)
+
+    def test_objective_weighted_build_reports_weighted_reconstruction(self) -> None:
+        torch.manual_seed(1)
+        weight = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 1.0],
+                [0.9, 0.1, 0.1, 0.9],
+                [-1.0, 0.0, 0.0, -1.0],
+                [-0.9, -0.1, -0.1, -0.9],
+                [0.0, 1.0, 1.0, 0.0],
+                [0.1, 0.9, 0.9, 0.1],
+            ],
+            dtype=torch.float32,
+        )
+        objective_weights = torch.tensor([[[4.0, 1.0], [1.0, 4.0]]], dtype=torch.float32)
+        module = build_clean_aqlm_ple_from_weight(
+            weight,
+            num_layers=1,
+            ple_dim=4,
+            group_size=2,
+            num_codes=2,
+            stages=1,
+            kmeans_iters=2,
+            kmeans_chunk=4,
+            assign_chunk=4,
+            assignment="greedy",
+            beam_size=1,
+            train_tokens=None,
+            device=torch.device("cpu"),
+            output_dtype=torch.float32,
+            seed=7,
+            verbose=False,
+            objective_weights=objective_weights,
+        )
+        report = reconstruction_error_report(
+            original_weight_2d=weight,
+            compressed=module,
+            num_layers=1,
+            ple_dim=4,
+            num_sample_tokens=6,
+            seed=11,
+            objective_weights=objective_weights,
+        )
+        self.assertIn("objective_weighted_rel_mse", report)
+        self.assertTrue(torch.isfinite(module.codebooks).all())
+        self.assertGreaterEqual(report["objective_weighted_rel_mse"], 0.0)
 
     def test_row_weights_from_jsonl_input_ids(self) -> None:
         class FakeTokenizer:

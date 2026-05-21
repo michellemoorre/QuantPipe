@@ -499,6 +499,7 @@ def build_clean_aqlm_ple_from_weight(
     row_weights: torch.Tensor | None = None,
     train_token_source: str = "random",
     aqlm_refit_iters: int = 0,
+    objective_weights: torch.Tensor | None = None,
 ) -> CleanAQLMPLEEmbedding:
     if ple_dim % group_size != 0:
         raise ValueError(f"group_size={group_size} must divide ple_dim={ple_dim}")
@@ -506,6 +507,14 @@ def build_clean_aqlm_ple_from_weight(
     if packed_dim != num_layers * ple_dim:
         raise ValueError(f"bad packed dim: {packed_dim}, expected {num_layers * ple_dim}")
     num_groups = ple_dim // group_size
+    objective_weights_cpu = None
+    if objective_weights is not None:
+        if tuple(objective_weights.shape) != (num_layers, num_groups, group_size):
+            raise ValueError(
+                f"objective_weights shape {tuple(objective_weights.shape)} must be "
+                f"{(num_layers, num_groups, group_size)}"
+            )
+        objective_weights_cpu = objective_weights.detach().to("cpu", dtype=torch.float32).clamp_min(1.0e-8)
     train_source = str(train_token_source).strip().lower()
     if train_token_ids is not None:
         train_ids_cpu = train_token_ids.detach().to("cpu", dtype=torch.long).flatten().unique(sorted=True)
@@ -552,7 +561,12 @@ def build_clean_aqlm_ple_from_weight(
             col0 = start_col + group_idx * group_size
             col1 = col0 + group_size
             x_cpu = weight_2d[:, col0:col1].float().contiguous()
+            metric_scale = None
+            if objective_weights_cpu is not None:
+                metric_scale = objective_weights_cpu[layer_idx, group_idx].sqrt().to(device=device)
             x_train = x_cpu.index_select(0, train_ids_cpu).to(device=device)
+            if metric_scale is not None:
+                x_train = x_train * metric_scale
             if verbose:
                 print(
                     f"clean AQLM layer={layer_idx:02d} group={group_idx:02d} "
@@ -581,14 +595,21 @@ def build_clean_aqlm_ple_from_weight(
                     sample_weight=train_sample_weight,
                     verbose=verbose,
                 )
+            if metric_scale is None:
+                raw_group_codebooks = group_codebooks
+            else:
+                inv_metric_scale = metric_scale.reciprocal()
+                raw_group_codebooks = [centers * inv_metric_scale for centers in group_codebooks]
             codebooks[layer_idx, group_idx] = torch.stack(
-                [centers.detach().to("cpu", dtype=output_dtype) for centers in group_codebooks],
+                [centers.detach().to("cpu", dtype=output_dtype) for centers in raw_group_codebooks],
                 dim=0,
             )
             labels_parts = []
             for start in range(0, vocab_size, int(assign_chunk)):
                 stop = min(start + int(assign_chunk), vocab_size)
                 xb = x_cpu[start:stop].to(device=device)
+                if metric_scale is not None:
+                    xb = xb * metric_scale
                 if assignment_mode == "beam":
                     labels, _ = assign_beam(
                         xb,
@@ -602,7 +623,7 @@ def build_clean_aqlm_ple_from_weight(
                     raise ValueError(f"Unknown assignment={assignment!r}; expected greedy or beam")
                 labels_parts.append(labels.detach().to("cpu", dtype=code_dtype))
             codes[layer_idx, group_idx] = torch.cat(labels_parts, dim=0)
-            del x_cpu, x_train, group_codebooks, labels_parts
+            del x_cpu, x_train, group_codebooks, raw_group_codebooks, labels_parts
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -626,6 +647,7 @@ def reconstruction_error_report(
     ple_dim: int,
     num_sample_tokens: int,
     seed: int,
+    objective_weights: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     vocab_size = original_weight_2d.shape[0]
     sample = min(int(num_sample_tokens), vocab_size)
@@ -638,19 +660,49 @@ def reconstruction_error_report(
     err = original - recon
     rel_mse = err.square().sum() / original.square().sum().clamp_min(1.0e-12)
     layer_rel = []
+    layer_weighted_rel = []
+    weights_flat = None
+    if objective_weights is not None:
+        weights = objective_weights.detach().to("cpu", dtype=torch.float32)
+        if weights.ndim == 3 and int(weights.shape[0]) == num_layers and int(weights.numel()) == num_layers * ple_dim:
+            weights = weights.reshape(num_layers, ple_dim)
+        elif tuple(weights.shape) != (num_layers, ple_dim):
+            raise ValueError(
+                f"objective_weights shape {tuple(objective_weights.shape)} is incompatible with "
+                f"{(num_layers, ple_dim)}"
+            )
+        weights_flat = weights.reshape(1, num_layers * ple_dim).clamp_min(1.0e-8)
     for layer_idx in range(num_layers):
         col0 = layer_idx * ple_dim
         col1 = col0 + ple_dim
         e = err[:, col0:col1]
         t = original[:, col0:col1]
         layer_rel.append(float((e.square().sum() / t.square().sum().clamp_min(1.0e-12)).item()))
-    return {
+        if weights_flat is not None:
+            w = weights_flat[:, col0:col1]
+            layer_weighted_rel.append(
+                float(((e.square() * w).sum() / (t.square() * w).sum().clamp_min(1.0e-12)).item())
+            )
+    report = {
         "sample_tokens": int(sample),
         "rel_mse": float(rel_mse.item()),
         "per_layer_rel_mse_mean": float(sum(layer_rel) / len(layer_rel)),
         "per_layer_rel_mse_max": float(max(layer_rel)),
         "per_layer_rel_mse": layer_rel,
     }
+    if weights_flat is not None:
+        weighted_rel_mse = (err.square() * weights_flat).sum() / (original.square() * weights_flat).sum().clamp_min(
+            1.0e-12
+        )
+        report.update(
+            {
+                "objective_weighted_rel_mse": float(weighted_rel_mse.item()),
+                "objective_weighted_per_layer_rel_mse_mean": float(sum(layer_weighted_rel) / len(layer_weighted_rel)),
+                "objective_weighted_per_layer_rel_mse_max": float(max(layer_weighted_rel)),
+                "objective_weighted_per_layer_rel_mse": layer_weighted_rel,
+            }
+        )
+    return report
 
 
 def save_clean_aqlm_payload(path: Path, module: CleanAQLMPLEEmbedding) -> None:
