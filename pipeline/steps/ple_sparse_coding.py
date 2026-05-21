@@ -46,6 +46,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     num_atoms = int(config.get("num_atoms", 32768))
     num_sparse = int(config.get("num_sparse", 4))
     support_block_layers = int(config.get("support_block_layers", 1))
+    num_sparse_by_support_block = _parse_int_list(config.get("num_sparse_by_support_block"))
     kmeans_iters = int(config.get("kmeans_iters", 10))
     kmeans_chunk = int(config.get("kmeans_chunk", 2048))
     omp_batch = int(config.get("omp_batch", 512))
@@ -81,7 +82,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"support_L={support_block_layers} fold_prenorm={fold_prenorm} "
         f"fixed_basis={fixed_basis} transform_domain={transform_domain} "
         f"dct_lowband_r={dct_lowband_r} shared_dict={shared_dictionary_over_support_block} "
-        f"shared_score={shared_support_score} qmode={quantization_mode}"
+        f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
+        f"qmode={quantization_mode}"
     )
     compressed = build_sparse_coded_ple_from_weight(
         original_weight_cpu,
@@ -102,6 +104,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         transform_domain=transform_domain,
         dct_lowband_r=dct_lowband_r,
         support_block_layers=support_block_layers,
+        num_sparse_by_support_block=num_sparse_by_support_block,
         shared_dictionary_over_support_block=shared_dictionary_over_support_block,
         shared_support_score=shared_support_score,
         verbose=verbose,
@@ -169,6 +172,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "num_atoms": num_atoms,
         "num_sparse": num_sparse,
         "support_block_layers": support_block_layers,
+        "num_sparse_by_support_block": num_sparse_by_support_block,
         "prenorm": prenorm,
         "fold_prenorm": fold_prenorm,
         "fixed_basis": fixed_basis,
@@ -217,6 +221,17 @@ def _resolve_module_attr(root: Any, qualified_name: str) -> tuple[Any, str]:
             raise ValueError(f"Could not find module path {module_path!r} for target {qualified_name!r}")
         return modules[module_path], attr
     return root, attr
+
+
+def _parse_int_list(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return [int(part.strip()) for part in stripped.split(",") if part.strip()]
+    return [int(item) for item in value]
 
 
 def _storage_metrics(storage: dict[str, int], original_bytes: int) -> dict[str, Any]:

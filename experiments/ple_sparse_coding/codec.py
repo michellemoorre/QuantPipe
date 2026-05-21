@@ -3,7 +3,7 @@ from __future__ import annotations
 import gc
 import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -304,6 +304,27 @@ def batched_shared_support_omp(
     return all_idx, all_coefs
 
 
+def _normalize_num_sparse_schedule(
+    schedule: Optional[Sequence[int]],
+    *,
+    num_support_blocks: int,
+    max_num_sparse: int,
+) -> Optional[list[int]]:
+    if schedule is None:
+        return None
+    out = [int(value) for value in schedule]
+    if len(out) != num_support_blocks:
+        raise ValueError(
+            f"num_sparse_by_support_block must have {num_support_blocks} entries, got {len(out)}"
+        )
+    for idx, value in enumerate(out):
+        if value <= 0 or value > max_num_sparse:
+            raise ValueError(
+                f"num_sparse_by_support_block[{idx}]={value} must be in [1, {max_num_sparse}]"
+            )
+    return out
+
+
 class SparseCodedPLEEmbedding(nn.Module):
     """Drop-in replacement for Gemma4 embed_tokens_per_layer."""
 
@@ -321,6 +342,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         embed_scale: float,
         compute_dtype: torch.dtype,
         support_block_layers: int = 1,
+        num_sparse_by_support_block: Optional[Sequence[int]] = None,
         atom_dim: Optional[int] = None,
         dict_fp: Optional[torch.Tensor] = None,
         coef_fp: Optional[torch.Tensor] = None,
@@ -352,6 +374,11 @@ class SparseCodedPLEEmbedding(nn.Module):
         num_support_blocks = math.ceil(num_layers / support_block_layers)
         if tuple(indices.shape) != (num_support_blocks, num_groups, vocab_size, num_sparse):
             raise ValueError(f"bad indices shape: {tuple(indices.shape)}")
+        sparse_schedule = _normalize_num_sparse_schedule(
+            num_sparse_by_support_block,
+            num_support_blocks=num_support_blocks,
+            max_num_sparse=num_sparse,
+        )
 
         self.num_layers = num_layers
         self.num_groups = num_groups
@@ -362,6 +389,14 @@ class SparseCodedPLEEmbedding(nn.Module):
         self.vocab_size = vocab_size
         self.support_block_layers = support_block_layers
         self.num_support_blocks = num_support_blocks
+        if sparse_schedule is None:
+            self.num_sparse_by_support_block = None
+        else:
+            self.register_buffer(
+                "num_sparse_by_support_block",
+                torch.tensor(sparse_schedule, dtype=torch.int16),
+                persistent=True,
+            )
         self.atom_dim = int(atom_dim or subdim)
         if self.atom_dim <= 0:
             raise ValueError(f"atom_dim must be positive, got {self.atom_dim}")
@@ -506,6 +541,7 @@ class SparseCodedPLEEmbedding(nn.Module):
         fixed_coef_fp: Optional[torch.Tensor] = None,
         tail_basis: Optional[torch.Tensor] = None,
         support_block_layers: int = 1,
+        num_sparse_by_support_block: Optional[Sequence[int]] = None,
     ) -> "SparseCodedPLEEmbedding":
         num_layers, num_groups, num_atoms, subdim = dict_fp.shape
         vocab_size = coef_fp.shape[2]
@@ -523,6 +559,7 @@ class SparseCodedPLEEmbedding(nn.Module):
             embed_scale=embed_scale,
             compute_dtype=compute_dtype,
             support_block_layers=support_block_layers,
+            num_sparse_by_support_block=num_sparse_by_support_block,
             atom_dim=subdim,
             dict_fp=dict_fp,
             coef_fp=coef_fp,
@@ -599,6 +636,11 @@ class SparseCodedPLEEmbedding(nn.Module):
             embed_scale=self.embed_scale,
             compute_dtype=self.compute_dtype,
             support_block_layers=self.support_block_layers,
+            num_sparse_by_support_block=(
+                self.num_sparse_by_support_block.detach().cpu().tolist()
+                if self.num_sparse_by_support_block is not None
+                else None
+            ),
             atom_dim=self.atom_dim,
             dict_q4=dict_q4,
             dict_scales=dict_scales,
@@ -715,7 +757,17 @@ class SparseCodedPLEEmbedding(nn.Module):
         return (out * self.embed_scale).reshape(batch, seq, self.num_layers * self.ple_dim)
 
     def storage_bytes(self) -> dict[str, int]:
-        out: dict[str, int] = {"indices": self.indices.numel() * self.indices.element_size()}
+        sparse_schedule = (
+            [int(value) for value in self.num_sparse_by_support_block.detach().cpu().tolist()]
+            if self.num_sparse_by_support_block is not None
+            else None
+        )
+        if sparse_schedule is None:
+            out: dict[str, int] = {"indices": self.indices.numel() * self.indices.element_size()}
+        else:
+            out = {
+                "indices": int(sum(sparse_schedule)) * self.num_groups * self.vocab_size * self.indices.element_size()
+            }
         if self.dict_quantized:
             out["dict_q4"] = self.dict_q4.numel() * self.dict_q4.element_size()
             out["dict_scales"] = self.dict_scales.numel() * self.dict_scales.element_size()
@@ -724,12 +776,40 @@ class SparseCodedPLEEmbedding(nn.Module):
         else:
             out["dict_fp"] = self.dict_fp.numel() * self.dict_fp.element_size()
         if self.coef_quantized:
-            out["coef_q4"] = self.coef_q4.numel() * self.coef_q4.element_size()
-            out["coef_scales"] = self.coef_scales.numel() * self.coef_scales.element_size()
-            if self.coef_offsets is not None:
-                out["coef_offsets"] = self.coef_offsets.numel() * self.coef_offsets.element_size()
+            if sparse_schedule is None:
+                out["coef_q4"] = self.coef_q4.numel() * self.coef_q4.element_size()
+                out["coef_scales"] = self.coef_scales.numel() * self.coef_scales.element_size()
+                if self.coef_offsets is not None:
+                    out["coef_offsets"] = self.coef_offsets.numel() * self.coef_offsets.element_size()
+            else:
+                packed_coef_rows = 0
+                coef_scale_rows = 0
+                for block_idx, sparse_count in enumerate(sparse_schedule):
+                    block_start = block_idx * self.support_block_layers
+                    block_stop = min(block_start + self.support_block_layers, self.num_layers)
+                    block_layers = max(block_stop - block_start, 0)
+                    packed_coef_rows += block_layers * math.ceil(sparse_count / 2)
+                    coef_scale_rows += block_layers * math.ceil(sparse_count / self.coef_group_size)
+                out["coef_q4"] = (
+                    packed_coef_rows * self.num_groups * self.vocab_size * self.coef_q4.element_size()
+                )
+                out["coef_scales"] = (
+                    coef_scale_rows * self.num_groups * self.vocab_size * self.coef_scales.element_size()
+                )
+                if self.coef_offsets is not None:
+                    out["coef_offsets"] = (
+                        coef_scale_rows * self.num_groups * self.vocab_size * self.coef_offsets.element_size()
+                    )
         else:
-            out["coef_fp"] = self.coef_fp.numel() * self.coef_fp.element_size()
+            if sparse_schedule is None:
+                out["coef_fp"] = self.coef_fp.numel() * self.coef_fp.element_size()
+            else:
+                coef_values = 0
+                for block_idx, sparse_count in enumerate(sparse_schedule):
+                    block_start = block_idx * self.support_block_layers
+                    block_stop = min(block_start + self.support_block_layers, self.num_layers)
+                    coef_values += max(block_stop - block_start, 0) * sparse_count
+                out["coef_fp"] = coef_values * self.num_groups * self.vocab_size * self.coef_fp.element_size()
         if self.fixed_width:
             out["fixed_basis"] = self.fixed_basis.numel() * self.fixed_basis.element_size()
             if self.fixed_coef_quantized:
@@ -771,6 +851,7 @@ def build_sparse_coded_ple_from_weight(
     transform_domain: str = "none",
     dct_lowband_r: int = 0,
     support_block_layers: int = 1,
+    num_sparse_by_support_block: Optional[Sequence[int]] = None,
     shared_dictionary_over_support_block: bool = False,
     shared_support_score: str = "abs",
     verbose: bool = True,
@@ -810,6 +891,12 @@ def build_sparse_coded_ple_from_weight(
     if support_block_layers <= 0:
         raise ValueError(f"support_block_layers must be positive, got {support_block_layers}")
     num_support_blocks = math.ceil(num_layers / support_block_layers)
+    sparse_schedule = _normalize_num_sparse_schedule(
+        num_sparse_by_support_block,
+        num_support_blocks=num_support_blocks,
+        max_num_sparse=num_sparse,
+    )
+    active_sparse_by_block = sparse_schedule or [num_sparse for _ in range(num_support_blocks)]
     shared_dictionary_over_support_block = bool(shared_dictionary_over_support_block)
     shared_support_score = (shared_support_score or "abs").strip().lower()
     if shared_support_score not in {"abs", "l2", "square", "squared"}:
@@ -828,8 +915,8 @@ def build_sparse_coded_ple_from_weight(
     atom_dim = int(tail_basis_tensor.shape[0]) if tail_basis_tensor is not None else subdim
 
     dict_full = torch.empty(num_layers, num_groups, num_atoms, atom_dim, dtype=output_dtype)
-    coef_full = torch.empty(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
-    idx_full = torch.empty(num_support_blocks, num_groups, vocab_size, num_sparse, dtype=torch.int64)
+    coef_full = torch.zeros(num_layers, num_groups, vocab_size, num_sparse, dtype=output_dtype)
+    idx_full = torch.zeros(num_support_blocks, num_groups, vocab_size, num_sparse, dtype=torch.int64)
     fixed_width = 0 if fixed_basis_tensor is None else int(fixed_basis_tensor.shape[0])
     fixed_coef_full = (
         torch.empty(num_layers, num_groups, vocab_size, fixed_width, dtype=output_dtype)
@@ -844,6 +931,7 @@ def build_sparse_coded_ple_from_weight(
 
     if support_block_layers == 1:
         for layer_idx in range(num_layers):
+            active_num_sparse = active_sparse_by_block[layer_idx]
             if verbose:
                 print(f"PLE sparse layer {layer_idx + 1}/{num_layers}")
             layer_w = weight_cpu[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
@@ -896,13 +984,18 @@ def build_sparse_coded_ple_from_weight(
                 dictionary = centers / centers.norm(dim=1, keepdim=True).clamp_min(1e-6)
 
                 if verbose:
-                    print(f"  group {group_idx + 1}/{num_groups}: omp s={num_sparse}")
-                idx, coefs = batched_omp(x_fit, dictionary, num_sparse=num_sparse, batch_size=omp_batch)
+                    print(f"  group {group_idx + 1}/{num_groups}: omp s={active_num_sparse}/{num_sparse}")
+                idx, coefs = batched_omp(
+                    x_fit,
+                    dictionary,
+                    num_sparse=active_num_sparse,
+                    batch_size=omp_batch,
+                )
                 if fold_prenorm:
                     coefs = coefs * sigma
                 dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
-                coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
-                idx_full[layer_idx, group_idx] = idx.cpu()
+                coef_full[layer_idx, group_idx, :, :active_num_sparse] = coefs.to(output_dtype).cpu()
+                idx_full[layer_idx, group_idx, :, :active_num_sparse] = idx.cpu()
 
                 del x, x_fit, centers, dictionary, idx, coefs
                 if use_dct_tail:
@@ -931,6 +1024,7 @@ def build_sparse_coded_ple_from_weight(
             for block_start in range(0, num_layers, support_block_layers):
                 block_stop = min(block_start + support_block_layers, num_layers)
                 block_idx = block_start // support_block_layers
+                active_num_sparse = active_sparse_by_block[block_idx]
                 x_fits: list[torch.Tensor] = []
                 dictionaries: list[torch.Tensor] = []
                 fold_sigmas: list[torch.Tensor | None] = []
@@ -1038,17 +1132,17 @@ def build_sparse_coded_ple_from_weight(
 
                 if verbose:
                     print(
-                        f"    shared-support omp L={len(block_layers)} s={num_sparse} "
+                        f"    shared-support omp L={len(block_layers)} s={active_num_sparse}/{num_sparse} "
                         f"score={shared_support_score}"
                     )
                 idx, coefs_by_layer = batched_shared_support_omp(
                     x_fits,
                     dictionaries,
-                    num_sparse=num_sparse,
+                    num_sparse=active_num_sparse,
                     batch_size=omp_batch,
                     score_mode=shared_support_score,
                 )
-                idx_full[block_idx, group_idx] = idx.cpu()
+                idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):
                     coefs = coefs_by_layer[local_idx]
                     if fold_prenorm:
@@ -1056,7 +1150,7 @@ def build_sparse_coded_ple_from_weight(
                         if sigma is None:
                             raise AssertionError("missing fold sigma")
                         coefs = coefs * sigma
-                    coef_full[layer_idx, group_idx] = coefs.to(output_dtype).cpu()
+                    coef_full[layer_idx, group_idx, :, :active_num_sparse] = coefs.to(output_dtype).cpu()
 
                 del idx, coefs_by_layer, x_fits, dictionaries, fold_sigmas
                 gc.collect()
@@ -1076,6 +1170,7 @@ def build_sparse_coded_ple_from_weight(
         fixed_coef_fp=fixed_coef_full,
         tail_basis=tail_basis_tensor.cpu().to(output_dtype) if tail_basis_tensor is not None else None,
         support_block_layers=support_block_layers,
+        num_sparse_by_support_block=sparse_schedule,
     )
 
 
@@ -1126,6 +1221,11 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
         "vocab_size": compressed.vocab_size,
         "support_block_layers": compressed.support_block_layers,
         "num_support_blocks": compressed.num_support_blocks,
+        "num_sparse_by_support_block": (
+            compressed.num_sparse_by_support_block.detach().cpu()
+            if compressed.num_sparse_by_support_block is not None
+            else None
+        ),
         "dict_quantized": compressed.dict_quantized,
         "coef_quantized": compressed.coef_quantized,
         "use_prenorm": compressed.use_prenorm,
