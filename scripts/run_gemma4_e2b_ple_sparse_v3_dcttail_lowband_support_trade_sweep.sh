@@ -25,35 +25,40 @@ TOP8_KL = [2, 3, 4, 6, 9, 10, 11, 12]
 TOP12_KL = [1, 2, 3, 4, 6, 9, 10, 11, 12, 14, 15, 18]
 ALL_BLOCKS = list(range(1, 19))
 
-configs = {
+configs = [
     # r3 saves one lowband q4 coefficient per token-layer; spend it on the
     # historically strongest support blocks.
-    "r3_s11top6_km30_seed123": {
+    ("r3_s11top6_km30_seed123", {
         "dct_lowband_r": 3,
+        "fixed_coef_group_size": 3,
         "schedule": schedule_with_extra(TOP6_KL),
         "dict_group_size": 64,
-    },
+    }),
     # Coarser dictionary scales buy enough storage for a slightly wider r3 top-block schedule.
-    "r3_s11top8_dictg128_km30_seed123": {
+    ("r3_s11top8_dictg128_km30_seed123", {
         "dct_lowband_r": 3,
+        "fixed_coef_group_size": 3,
         "schedule": schedule_with_extra(TOP8_KL),
         "dict_group_size": 128,
-    },
+    }),
     # r2 frees enough fixed-lowband budget for a broad selected s11 schedule.
-    "r2_s11top12_km30_seed123": {
+    ("r2_s11top12_km30_seed123", {
         "dct_lowband_r": 2,
+        "fixed_coef_group_size": 2,
         "schedule": schedule_with_extra(TOP12_KL),
         "dict_group_size": 64,
-    },
+    }),
     # Extreme control: mostly sparse tail, one lowband coefficient, all blocks at s11.
-    "r1_s11all_km30_seed123": {
+    ("r1_s11all_km30_seed123", {
         "dct_lowband_r": 1,
+        "fixed_coef_group_size": 1,
         "schedule": schedule_with_extra(ALL_BLOCKS),
         "dict_group_size": 64,
-    },
-}
+    }),
+]
 
-for name, cfg in configs.items():
+run_list = []
+for name, cfg in configs:
     schedule_text = ", ".join(str(value) for value in cfg["schedule"])
     run_name = (
         "gemma4_e2b_it_bf16_ple_sparse_v3_dcttail_"
@@ -64,6 +69,7 @@ for name, cfg in configs.items():
         f"{name}_k16k_g1_l2_l2score_idx14"
     )
     path = out_dir / f"{run_name}.yaml"
+    run_list.append(path)
     path.write_text(
         f"""run:
   name: {run_name}
@@ -114,7 +120,7 @@ ple_sparse_coding:
     symmetric_scale_iters: 2
     dict_group_size: {cfg["dict_group_size"]}
     coef_group_size: 11
-    fixed_coef_group_size: 4
+    fixed_coef_group_size: {cfg["fixed_coef_group_size"]}
     reconstruction_sample_tokens: 2048
     save_payload: false
     verbose: true
@@ -131,9 +137,11 @@ eval:
         encoding="utf-8",
     )
 
+manifest = out_dir / "run_order.txt"
+manifest.write_text("\n".join(str(path) for path in run_list) + "\n", encoding="utf-8")
 print(f"Generated {len(configs)} lowband/support trade configs in {out_dir}")
 PY
 
-for config in "$OUT_DIR"/*.yaml; do
+while IFS= read -r config; do
   bash scripts/run_thestage_pipeline.sh "$config" --force
-done
+done < "$OUT_DIR/run_order.txt"
