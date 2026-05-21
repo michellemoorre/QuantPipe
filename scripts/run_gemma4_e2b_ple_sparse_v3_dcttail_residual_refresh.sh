@@ -7,10 +7,13 @@ mkdir -p "$OUT_DIR"
 python - "$OUT_DIR" <<'PY'
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
 out_dir = Path(sys.argv[1])
+save_payload = os.environ.get("SAVE_PAYLOAD", "false").strip().lower() in {"1", "true", "yes", "y"}
+name_suffix = "_payload" if save_payload else ""
 
 
 def schedule(base: int, bumps: dict[int, int]) -> list[int]:
@@ -36,11 +39,11 @@ for name, cfg in configs:
     schedule_text = ", ".join(str(value) for value in cfg["schedule"])
     run_name = (
         "gemma4_e2b_it_bf16_ple_sparse_v3_dcttail_"
-        f"{name}_k16k_g1_l2_l2score_idx14_dist_proxy_light"
+        f"{name}{name_suffix}_k16k_g1_l2_l2score_idx14_dist_proxy_light"
     )
     step_name = (
         "ple_sparse_v3_dcttail_"
-        f"{name}_k16k_g1_l2_l2score_idx14"
+        f"{name}{name_suffix}_k16k_g1_l2_l2score_idx14"
     )
     path = out_dir / f"{run_name}.yaml"
     run_list.append(path)
@@ -99,7 +102,7 @@ ple_sparse_coding:
     coef_group_size: {cfg["coef_group_size"]}
     fixed_coef_group_size: 2
     reconstruction_sample_tokens: 2048
-    save_payload: false
+    save_payload: {str(save_payload).lower()}
     verbose: true
 
 eval:
