@@ -1726,6 +1726,7 @@ def build_sparse_coded_ple_from_weight(
     ols_candidate_chunk: int = 1024,
     dictionary_residual_refresh_fraction: float = 0.0,
     dictionary_residual_refresh_batch: Optional[int] = None,
+    dictionary_residual_refresh_iters: int = 1,
     dictionary_residual_refresh_method: str = "top_residual",
     dictionary_residual_refresh_oversample: int = 8,
     dictionary_residual_refresh_kmeans_iters: int = 8,
@@ -1803,6 +1804,7 @@ def build_sparse_coded_ple_from_weight(
     support_candidate_top_m = max(1, int(support_candidate_top_m))
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
     dictionary_residual_refresh_fraction = max(0.0, float(dictionary_residual_refresh_fraction))
+    dictionary_residual_refresh_iters = max(1, int(dictionary_residual_refresh_iters))
     dictionary_residual_refresh_method = (dictionary_residual_refresh_method or "top_residual").strip().lower()
     if dictionary_residual_refresh_method not in {
         "top_residual",
@@ -1929,43 +1931,45 @@ def build_sparse_coded_ple_from_weight(
                     ols_candidate_chunk=ols_candidate_chunk,
                 )
                 if dictionary_residual_refresh_fraction > 0.0:
-                    if verbose:
-                        print(
-                            f"  group {group_idx + 1}/{num_groups}: residual atom refresh "
-                            f"method={dictionary_residual_refresh_method} "
-                            f"fraction={dictionary_residual_refresh_fraction:g}"
+                    for refresh_iter in range(dictionary_residual_refresh_iters):
+                        if verbose:
+                            print(
+                                f"  group {group_idx + 1}/{num_groups}: residual atom refresh "
+                                f"{refresh_iter + 1}/{dictionary_residual_refresh_iters} "
+                                f"method={dictionary_residual_refresh_method} "
+                                f"fraction={dictionary_residual_refresh_fraction:g}"
+                            )
+                        dictionary, refresh_stats = _refresh_dictionary_from_residuals(
+                            x_fit,
+                            dictionary,
+                            idx,
+                            coefs,
+                            replace_fraction=dictionary_residual_refresh_fraction,
+                            batch_size=dictionary_residual_refresh_batch,
+                            method=dictionary_residual_refresh_method,
+                            oversample=dictionary_residual_refresh_oversample,
+                            kmeans_iters=dictionary_residual_refresh_kmeans_iters,
+                            kmeans_chunk=kmeans_chunk,
+                            diversity_strength=dictionary_residual_refresh_diversity_strength,
+                            seed=seed + 2000 * layer_idx + 97 * refresh_iter + group_idx,
                         )
-                    dictionary, refresh_stats = _refresh_dictionary_from_residuals(
-                        x_fit,
-                        dictionary,
-                        idx,
-                        coefs,
-                        replace_fraction=dictionary_residual_refresh_fraction,
-                        batch_size=dictionary_residual_refresh_batch,
-                        method=dictionary_residual_refresh_method,
-                        oversample=dictionary_residual_refresh_oversample,
-                        kmeans_iters=dictionary_residual_refresh_kmeans_iters,
-                        kmeans_chunk=kmeans_chunk,
-                        diversity_strength=dictionary_residual_refresh_diversity_strength,
-                        seed=seed + 2000 * layer_idx + group_idx,
-                    )
-                    if verbose:
-                        print(
-                            f"    refreshed atoms={refresh_stats['num_replaced']} "
-                            f"usage={refresh_stats['min_replaced_usage']:.0f}"
-                            f"..{refresh_stats['max_replaced_usage']:.0f} "
-                            f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                        if verbose:
+                            print(
+                                f"    refreshed atoms={refresh_stats['num_replaced']} "
+                                f"usage={refresh_stats['min_replaced_usage']:.0f}"
+                                f"..{refresh_stats['max_replaced_usage']:.0f} "
+                                f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                            )
+                        idx, coefs = batched_omp(
+                            x_fit,
+                            dictionary,
+                            num_sparse=active_num_sparse,
+                            batch_size=omp_batch,
+                            candidate_top_m=support_candidate_top_m,
+                            objective_weight=fit_weight,
+                            support_search_method=support_search_method,
+                            ols_candidate_chunk=ols_candidate_chunk,
                         )
-                    idx, coefs = batched_omp(
-                        x_fit,
-                        dictionary,
-                        num_sparse=active_num_sparse,
-                        batch_size=omp_batch,
-                        candidate_top_m=support_candidate_top_m,
-                        objective_weight=fit_weight,
-                        support_search_method=support_search_method,
-                        ols_candidate_chunk=ols_candidate_chunk,
-                    )
                 if dictionary_refit_iters:
                     if verbose:
                         print(
@@ -2161,55 +2165,58 @@ def build_sparse_coded_ple_from_weight(
                     ],
                 )
                 if dictionary_residual_refresh_fraction > 0.0:
-                    if verbose:
-                        print(
-                            f"    residual atom refresh method={dictionary_residual_refresh_method} "
-                            f"fraction={dictionary_residual_refresh_fraction:g}"
-                        )
-                    refreshed_dictionaries: list[torch.Tensor] = []
-                    for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
-                        refreshed_dictionary, refresh_stats = _refresh_dictionary_from_residuals(
-                            x_fit,
-                            dictionary,
-                            idx,
-                            coefs_by_layer[local_idx],
-                            replace_fraction=dictionary_residual_refresh_fraction,
-                            batch_size=dictionary_residual_refresh_batch,
-                            method=dictionary_residual_refresh_method,
-                            oversample=dictionary_residual_refresh_oversample,
-                            kmeans_iters=dictionary_residual_refresh_kmeans_iters,
-                            kmeans_chunk=kmeans_chunk,
-                            diversity_strength=dictionary_residual_refresh_diversity_strength,
-                            seed=seed + 2000 * (block_layers[local_idx] + 1) + group_idx,
-                        )
-                        refreshed_dictionaries.append(refreshed_dictionary)
+                    for refresh_iter in range(dictionary_residual_refresh_iters):
                         if verbose:
                             print(
-                                f"      layer {block_layers[local_idx] + 1}: "
-                                f"refreshed={refresh_stats['num_replaced']} "
-                                f"usage={refresh_stats['min_replaced_usage']:.0f}"
-                                f"..{refresh_stats['max_replaced_usage']:.0f} "
-                                f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                                f"    residual atom refresh {refresh_iter + 1}/"
+                                f"{dictionary_residual_refresh_iters} "
+                                f"method={dictionary_residual_refresh_method} "
+                                f"fraction={dictionary_residual_refresh_fraction:g}"
                             )
-                    dictionaries = refreshed_dictionaries
-                    idx, coefs_by_layer = batched_shared_support_omp(
-                        x_fits,
-                        dictionaries,
-                        num_sparse=active_num_sparse,
-                        batch_size=omp_batch,
-                        score_mode=shared_support_score,
-                        candidate_top_m=support_candidate_top_m,
-                        support_search_method=support_search_method,
-                        ols_candidate_chunk=ols_candidate_chunk,
-                        objective_weights=[
-                            _fit_space_objective_weight(
-                                objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
-                                tail_basis=tail_basis_tensor,
-                                device=device,
+                        refreshed_dictionaries: list[torch.Tensor] = []
+                        for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
+                            refreshed_dictionary, refresh_stats = _refresh_dictionary_from_residuals(
+                                x_fit,
+                                dictionary,
+                                idx,
+                                coefs_by_layer[local_idx],
+                                replace_fraction=dictionary_residual_refresh_fraction,
+                                batch_size=dictionary_residual_refresh_batch,
+                                method=dictionary_residual_refresh_method,
+                                oversample=dictionary_residual_refresh_oversample,
+                                kmeans_iters=dictionary_residual_refresh_kmeans_iters,
+                                kmeans_chunk=kmeans_chunk,
+                                diversity_strength=dictionary_residual_refresh_diversity_strength,
+                                seed=seed + 2000 * (block_layers[local_idx] + 1) + 97 * refresh_iter + group_idx,
                             )
-                            for layer_idx in block_layers
-                        ],
-                    )
+                            refreshed_dictionaries.append(refreshed_dictionary)
+                            if verbose:
+                                print(
+                                    f"      layer {block_layers[local_idx] + 1}: "
+                                    f"refreshed={refresh_stats['num_replaced']} "
+                                    f"usage={refresh_stats['min_replaced_usage']:.0f}"
+                                    f"..{refresh_stats['max_replaced_usage']:.0f} "
+                                    f"source_resid={refresh_stats['mean_source_residual_norm']:.4f}"
+                                )
+                        dictionaries = refreshed_dictionaries
+                        idx, coefs_by_layer = batched_shared_support_omp(
+                            x_fits,
+                            dictionaries,
+                            num_sparse=active_num_sparse,
+                            batch_size=omp_batch,
+                            score_mode=shared_support_score,
+                            candidate_top_m=support_candidate_top_m,
+                            support_search_method=support_search_method,
+                            ols_candidate_chunk=ols_candidate_chunk,
+                            objective_weights=[
+                                _fit_space_objective_weight(
+                                    objective_weights[layer_idx, group_idx] if objective_weights is not None else None,
+                                    tail_basis=tail_basis_tensor,
+                                    device=device,
+                                )
+                                for layer_idx in block_layers
+                            ],
+                        )
                 if dictionary_refit_iters:
                     if verbose:
                         print(
