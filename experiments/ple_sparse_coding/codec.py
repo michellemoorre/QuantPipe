@@ -818,7 +818,13 @@ def refit_coefficients_for_quantized_dictionary(
         if compressed.num_sparse_by_support_block is not None
         else None
     )
+    row_sparse_counts = (
+        compressed.row_sparse_counts.detach().cpu().to(torch.int64)
+        if compressed.row_sparse_counts is not None
+        else None
+    )
     total_rows = 0
+    variable_count_rows = 0
 
     for layer_idx in range(num_layers):
         support_idx = min(layer_idx // compressed.support_block_layers, compressed.indices.shape[0] - 1)
@@ -853,15 +859,35 @@ def refit_coefficients_for_quantized_dictionary(
                 device=device,
                 dtype=torch.long,
             )
-            layer_coefs = torch.empty(vocab_size, active_sparse, dtype=torch.float32, device=device)
-            for start in range(0, vocab_size, batch_size):
-                stop = min(start + batch_size, vocab_size)
-                solved, _ = _solve_support_coefficients(
-                    target[start:stop],
-                    dictionary_q,
-                    supports[start:stop],
-                )
-                layer_coefs[start:stop] = solved
+            layer_coefs = torch.zeros(vocab_size, active_sparse, dtype=torch.float32, device=device)
+            if row_sparse_counts is None:
+                for start in range(0, vocab_size, batch_size):
+                    stop = min(start + batch_size, vocab_size)
+                    solved, _ = _solve_support_coefficients(
+                        target[start:stop],
+                        dictionary_q,
+                        supports[start:stop],
+                    )
+                    layer_coefs[start:stop] = solved
+            else:
+                counts = row_sparse_counts[support_idx, group_idx].to(device=device, dtype=torch.long)
+                counts = counts.clamp(min=1, max=active_sparse)
+                variable_count_rows += int(counts.numel())
+                for sparse_count_value in counts.unique(sorted=True).tolist():
+                    sparse_count = int(sparse_count_value)
+                    rows = torch.nonzero(counts == sparse_count, as_tuple=False).flatten()
+                    if rows.numel() == 0:
+                        continue
+                    support_rows = supports.index_select(0, rows)[:, :sparse_count]
+                    for start in range(0, int(rows.numel()), batch_size):
+                        stop = min(start + batch_size, int(rows.numel()))
+                        local_rows = rows[start:stop]
+                        solved, _ = _solve_support_coefficients(
+                            target.index_select(0, local_rows),
+                            dictionary_q,
+                            support_rows[start:stop],
+                        )
+                        layer_coefs[local_rows, :sparse_count] = solved
             coef_out[layer_idx, group_idx, :, :active_sparse] = layer_coefs.to(
                 dtype=compressed.coef_fp.dtype,
                 device="cpu",
@@ -883,6 +909,8 @@ def refit_coefficients_for_quantized_dictionary(
         "scale_iters": int(scale_iters),
         "batch_size": int(batch_size),
         "rows_refit": int(total_rows),
+        "respects_row_sparse_counts": row_sparse_counts is not None,
+        "variable_count_rows": int(variable_count_rows),
     }
 
 
