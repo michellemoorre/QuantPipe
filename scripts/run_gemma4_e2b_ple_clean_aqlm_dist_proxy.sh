@@ -10,8 +10,10 @@ ASSIGN_CHUNK_VALUE="${ASSIGN_CHUNK:-4096}"
 KMEANS_CHUNK_VALUE="${KMEANS_CHUNK:-4096}"
 PROFILE_VALUE="${PROFILE:-light}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
+VERBOSE_VALUE="${VERBOSE:-false}"
+CANDIDATES_VALUE="${CANDIDATES:-all}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -24,6 +26,8 @@ assign_chunk = int(sys.argv[4])
 kmeans_chunk = int(sys.argv[5])
 profile = sys.argv[6]
 save_payload = sys.argv[7].strip().lower() in {"1", "true", "yes", "y"}
+verbose = sys.argv[8].strip().lower() in {"1", "true", "yes", "y"}
+candidate_filter = sys.argv[9].strip()
 
 candidates = [
     ("g8_k128_m1_greedy", 128, 1, "greedy", 1),
@@ -31,6 +35,12 @@ candidates = [
     ("g8_k16_m2_beam4", 16, 2, "beam", 4),
     ("g8_k32_m2_beam4", 32, 2, "beam", 4),
 ]
+if candidate_filter and candidate_filter.lower() != "all":
+    wanted = {item.strip() for item in candidate_filter.split(",") if item.strip()}
+    candidates = [candidate for candidate in candidates if candidate[0] in wanted]
+    missing = wanted.difference({candidate[0] for candidate in candidates})
+    if missing:
+        raise SystemExit(f"Unknown CANDIDATES entries: {sorted(missing)}")
 
 run_list = []
 for name, num_codes, stages, assignment, beam in candidates:
@@ -76,7 +86,7 @@ ple_aqlm_coding:
     assign_chunk: {assign_chunk}
     reconstruction_sample_tokens: 2048
     save_payload: {str(save_payload).lower()}
-    verbose: true
+    verbose: {str(verbose).lower()}
 
 eval:
   dist_proxy_{profile}:
