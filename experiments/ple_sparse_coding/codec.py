@@ -527,6 +527,52 @@ def _refit_dictionary_fixed_support(
 
 
 @torch.no_grad()
+def _refit_dictionary_then_refresh_support(
+    x: torch.Tensor,
+    dictionary: torch.Tensor,
+    supports: torch.Tensor,
+    coefs: torch.Tensor,
+    *,
+    num_iters: int,
+    refit_batch_size: int,
+    omp_batch_size: int,
+    num_sparse: int,
+    candidate_top_m: int,
+    objective_weight: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Alternate atomwise dictionary refit with a fresh OMP pass.
+
+    The older refit path updates atoms under a fixed support. This mode is a
+    lightweight MOD/OMP alternation: update the dictionary for the current
+    supports, then let the support set move under the improved dictionary.
+    """
+    num_iters = int(num_iters)
+    if num_iters <= 0:
+        return dictionary, supports, coefs
+    refreshed_dictionary = dictionary
+    refreshed_supports = supports
+    refreshed_coefs = coefs
+    for _ in range(num_iters):
+        refreshed_dictionary, refreshed_coefs = _refit_dictionary_fixed_support(
+            x,
+            refreshed_dictionary,
+            refreshed_supports,
+            refreshed_coefs,
+            num_iters=1,
+            batch_size=refit_batch_size,
+        )
+        refreshed_supports, refreshed_coefs = batched_omp(
+            x,
+            refreshed_dictionary,
+            num_sparse=num_sparse,
+            batch_size=omp_batch_size,
+            candidate_top_m=candidate_top_m,
+            objective_weight=objective_weight,
+        )
+    return refreshed_dictionary, refreshed_supports, refreshed_coefs
+
+
+@torch.no_grad()
 def _candidate_refit_objective(
     xb: torch.Tensor,
     dictionary: torch.Tensor,
@@ -1302,6 +1348,8 @@ def build_sparse_coded_ple_from_weight(
     support_candidate_top_m: int = 1,
     dictionary_refit_iters: int = 0,
     dictionary_refit_batch: Optional[int] = None,
+    dictionary_refit_refresh_support: bool = False,
+    dictionary_refit_refresh_top_m: Optional[int] = None,
     objective_weights: Optional[torch.Tensor] = None,
     verbose: bool = True,
 ) -> SparseCodedPLEEmbedding:
@@ -1360,6 +1408,8 @@ def build_sparse_coded_ple_from_weight(
     support_candidate_top_m = max(1, int(support_candidate_top_m))
     dictionary_refit_iters = max(0, int(dictionary_refit_iters))
     dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
+    dictionary_refit_refresh_support = bool(dictionary_refit_refresh_support)
+    dictionary_refit_refresh_top_m = max(1, int(dictionary_refit_refresh_top_m or support_candidate_top_m))
     if dictionary_refit_iters and shared_dictionary_over_support_block:
         raise ValueError("dictionary_refit_iters is not supported with shared_dictionary_over_support_block=true")
     if dictionary_refit_iters and objective_weights is not None:
@@ -1468,16 +1518,31 @@ def build_sparse_coded_ple_from_weight(
                     if verbose:
                         print(
                             f"  group {group_idx + 1}/{num_groups}: "
-                            f"fixed-support dictionary refit iters={dictionary_refit_iters}"
+                            f"dictionary refit iters={dictionary_refit_iters} "
+                            f"refresh_support={dictionary_refit_refresh_support}"
                         )
-                    dictionary, coefs = _refit_dictionary_fixed_support(
-                        x_fit,
-                        dictionary,
-                        idx,
-                        coefs,
-                        num_iters=dictionary_refit_iters,
-                        batch_size=dictionary_refit_batch,
-                    )
+                    if dictionary_refit_refresh_support:
+                        dictionary, idx, coefs = _refit_dictionary_then_refresh_support(
+                            x_fit,
+                            dictionary,
+                            idx,
+                            coefs,
+                            num_iters=dictionary_refit_iters,
+                            refit_batch_size=dictionary_refit_batch,
+                            omp_batch_size=omp_batch,
+                            num_sparse=active_num_sparse,
+                            candidate_top_m=dictionary_refit_refresh_top_m,
+                            objective_weight=fit_weight,
+                        )
+                    else:
+                        dictionary, coefs = _refit_dictionary_fixed_support(
+                            x_fit,
+                            dictionary,
+                            idx,
+                            coefs,
+                            num_iters=dictionary_refit_iters,
+                            batch_size=dictionary_refit_batch,
+                        )
                 if fold_prenorm:
                     coefs = coefs * sigma
                 dict_full[layer_idx, group_idx] = dictionary.to(output_dtype).cpu()
@@ -1641,23 +1706,49 @@ def build_sparse_coded_ple_from_weight(
                 if dictionary_refit_iters:
                     if verbose:
                         print(
-                            f"    fixed-support dictionary refit iters={dictionary_refit_iters}"
+                            f"    dictionary refit iters={dictionary_refit_iters} "
+                            f"refresh_support={dictionary_refit_refresh_support}"
                         )
-                    refit_dictionaries: list[torch.Tensor] = []
-                    refit_coefs: list[torch.Tensor] = []
-                    for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
-                        refit_dictionary, refit_coef = _refit_dictionary_fixed_support(
-                            x_fit,
-                            dictionary,
-                            idx,
-                            coefs_by_layer[local_idx],
-                            num_iters=dictionary_refit_iters,
-                            batch_size=dictionary_refit_batch,
-                        )
-                        refit_dictionaries.append(refit_dictionary)
-                        refit_coefs.append(refit_coef)
-                    dictionaries = refit_dictionaries
-                    coefs_by_layer = torch.stack(refit_coefs, dim=0)
+                    for refit_iter in range(dictionary_refit_iters):
+                        refit_dictionaries: list[torch.Tensor] = []
+                        refit_coefs: list[torch.Tensor] = []
+                        for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
+                            refit_dictionary, refit_coef = _refit_dictionary_fixed_support(
+                                x_fit,
+                                dictionary,
+                                idx,
+                                coefs_by_layer[local_idx],
+                                num_iters=1,
+                                batch_size=dictionary_refit_batch,
+                            )
+                            refit_dictionaries.append(refit_dictionary)
+                            refit_coefs.append(refit_coef)
+                        dictionaries = refit_dictionaries
+                        coefs_by_layer = torch.stack(refit_coefs, dim=0)
+                        if dictionary_refit_refresh_support:
+                            if verbose:
+                                print(
+                                    f"    support refresh {refit_iter + 1}/{dictionary_refit_iters} "
+                                    f"top_m={dictionary_refit_refresh_top_m}"
+                                )
+                            idx, coefs_by_layer = batched_shared_support_omp(
+                                x_fits,
+                                dictionaries,
+                                num_sparse=active_num_sparse,
+                                batch_size=omp_batch,
+                                score_mode=shared_support_score,
+                                candidate_top_m=dictionary_refit_refresh_top_m,
+                                objective_weights=[
+                                    _fit_space_objective_weight(
+                                        objective_weights[layer_idx, group_idx]
+                                        if objective_weights is not None
+                                        else None,
+                                        tail_basis=tail_basis_tensor,
+                                        device=device,
+                                    )
+                                    for layer_idx in block_layers
+                                ],
+                            )
                 idx_full[block_idx, group_idx, :, :active_num_sparse] = idx.cpu()
                 for local_idx, layer_idx in enumerate(block_layers):
                     coefs = coefs_by_layer[local_idx]

@@ -62,6 +62,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     support_candidate_top_m = int(config.get("support_candidate_top_m", 1))
     dictionary_refit_iters = int(config.get("dictionary_refit_iters", 0))
     dictionary_refit_batch = int(config.get("dictionary_refit_batch", omp_batch))
+    dictionary_refit_refresh_support = bool(config.get("dictionary_refit_refresh_support", False))
+    dictionary_refit_refresh_top_m = int(config.get("dictionary_refit_refresh_top_m", support_candidate_top_m))
     objective_weighting = str(config.get("objective_weighting", "none"))
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
@@ -93,6 +95,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"shared_score={shared_support_score} sparse_schedule={num_sparse_by_support_block} "
         f"support_top_m={support_candidate_top_m} "
         f"dict_refit_iters={dictionary_refit_iters} "
+        f"dict_refit_refresh={dictionary_refit_refresh_support} "
+        f"dict_refit_refresh_top_m={dictionary_refit_refresh_top_m} "
         f"objective_weighting={objective_weighting} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
     )
@@ -132,6 +136,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         support_candidate_top_m=support_candidate_top_m,
         dictionary_refit_iters=dictionary_refit_iters,
         dictionary_refit_batch=dictionary_refit_batch,
+        dictionary_refit_refresh_support=dictionary_refit_refresh_support,
+        dictionary_refit_refresh_top_m=dictionary_refit_refresh_top_m,
         objective_weights=objective_weights,
         verbose=verbose,
     )
@@ -210,6 +216,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "support_candidate_top_m": support_candidate_top_m,
         "dictionary_refit_iters": dictionary_refit_iters,
         "dictionary_refit_batch": dictionary_refit_batch,
+        "dictionary_refit_refresh_support": dictionary_refit_refresh_support,
+        "dictionary_refit_refresh_top_m": dictionary_refit_refresh_top_m,
         "objective_weighting": objective_weighting,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
