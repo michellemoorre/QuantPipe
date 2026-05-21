@@ -23,6 +23,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     from experiments.ple_sparse_coding.codec import (
         SparseCodedPLEEmbedding,
         build_sparse_coded_ple_from_weight,
+        refit_coefficients_for_quantized_dictionary,
         reconstruction_error_report,
         save_sparse_ple_payload,
     )
@@ -74,6 +75,8 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     fixed_coef_group_size = config.get("fixed_coef_group_size")
     fixed_coef_group_size = int(fixed_coef_group_size) if fixed_coef_group_size is not None else None
     symmetric_scale_iters = int(config.get("symmetric_scale_iters", 2))
+    coef_refit_after_dict_quant = bool(config.get("coef_refit_after_dict_quant", False))
+    coef_refit_batch = int(config.get("coef_refit_batch", dictionary_refit_batch))
     sample_tokens = int(config.get("reconstruction_sample_tokens", 2048))
     save_payload = bool(config.get("save_payload", True))
     verbose = bool(config.get("verbose", True))
@@ -98,6 +101,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         f"dict_refit_refresh={dictionary_refit_refresh_support} "
         f"dict_refit_refresh_top_m={dictionary_refit_refresh_top_m} "
         f"objective_weighting={objective_weighting} "
+        f"coef_refit_after_dict_quant={coef_refit_after_dict_quant} "
         f"index_bits={index_storage_bits} qmode={quantization_mode}"
     )
     objective_weights, objective_weight_stats = _build_objective_weights(
@@ -153,7 +157,24 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     fp_storage = compressed.storage_bytes()
 
     final_reconstruction = fp_reconstruction
+    coef_refit_stats = None
     if quant_4bit:
+        if coef_refit_after_dict_quant:
+            log.info(
+                "PLE sparse coding: refitting coefficients against simulated int4 dictionary "
+                f"[mode={quantization_mode}, dict_g={dict_group_size}, batch={coef_refit_batch}]"
+            )
+            compressed, coef_refit_stats = refit_coefficients_for_quantized_dictionary(
+                original_weight_2d=original_weight_cpu,
+                compressed=compressed,
+                num_layers=num_layers,
+                ple_dim=ple_dim,
+                dict_group_size=dict_group_size,
+                quantization_mode=quantization_mode,
+                scale_iters=symmetric_scale_iters,
+                batch_size=coef_refit_batch,
+                device=fit_device,
+            )
         log.info(
             "PLE sparse coding: quantizing dict/coefs to int4 "
             f"[mode={quantization_mode}, dict_g={dict_group_size}, coef_g={coef_group_size}, "
@@ -228,6 +249,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "coef_group_size": coef_group_size if quant_4bit else None,
         "fixed_coef_group_size": fixed_coef_group_size if quant_4bit else None,
         "symmetric_scale_iters": symmetric_scale_iters if quant_4bit else None,
+        "coef_refit_after_dict_quant": coef_refit_after_dict_quant if quant_4bit else False,
+        "coef_refit_batch": coef_refit_batch if quant_4bit and coef_refit_after_dict_quant else None,
+        "coef_refit_stats": coef_refit_stats,
         "original_dtype": str(original_dtype),
         "original_bytes": int(original_bytes),
         "original_mib": original_bytes / 1024**2,

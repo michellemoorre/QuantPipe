@@ -573,6 +573,156 @@ def _refit_dictionary_then_refresh_support(
 
 
 @torch.no_grad()
+def _dequantized_dictionary_for_refit(
+    dictionary: torch.Tensor,
+    *,
+    quantization_mode: str,
+    dict_group_size: int,
+    scale_iters: int,
+) -> torch.Tensor:
+    mode = quantization_mode.strip().lower()
+    if mode == "affine":
+        packed, scales, offsets = quantize_uint4_affine_groupwise(
+            dictionary.float(),
+            group_size=dict_group_size,
+        )
+        unpacked = unpack_uint4(packed).to(dictionary.device, dtype=torch.float32)
+        rows, width = unpacked.shape
+        grouped = unpacked.view(rows, width // dict_group_size, dict_group_size)
+        return (grouped * scales.to(dictionary.device).unsqueeze(-1) + offsets.to(dictionary.device).unsqueeze(-1)).view(
+            rows,
+            width,
+        )
+    if mode == "symmetric":
+        packed, scales = quantize_int4_symmetric_groupwise(
+            dictionary.float(),
+            group_size=dict_group_size,
+            scale_iters=scale_iters,
+        )
+        return dequantize_int4_symmetric_groupwise(
+            packed,
+            scales,
+            group_size=dict_group_size,
+            width=int(dictionary.shape[-1]),
+            dtype=torch.float32,
+        ).to(dictionary.device)
+    raise ValueError(f"Unknown quantization_mode={quantization_mode!r}; expected affine or symmetric")
+
+
+@torch.no_grad()
+def refit_coefficients_for_quantized_dictionary(
+    *,
+    original_weight_2d: torch.Tensor,
+    compressed: "SparseCodedPLEEmbedding",
+    num_layers: int,
+    ple_dim: int,
+    dict_group_size: int,
+    quantization_mode: str,
+    scale_iters: int,
+    batch_size: int,
+    device: torch.device,
+) -> tuple["SparseCodedPLEEmbedding", dict[str, Any]]:
+    """Refit sparse coefficients against the dictionary after simulated int4 quantization.
+
+    Dictionary and support ids stay fixed. This is a post-training local LS
+    correction for the deploy path: the coefficients are solved against the
+    dequantized dictionary that `to_int4()` will expose at runtime.
+    """
+    if compressed.dict_quantized or compressed.coef_quantized:
+        raise RuntimeError("coefficient refit expects an fp sparse PLE module")
+    if compressed.num_groups * compressed.subdim != ple_dim:
+        raise ValueError("compressed PLE dimensions do not match requested ple_dim")
+    if int(num_layers) != int(compressed.num_layers):
+        raise ValueError("compressed layer count does not match requested num_layers")
+
+    vocab_size = int(compressed.vocab_size)
+    subdim = int(compressed.subdim)
+    batch_size = max(1, int(batch_size))
+    coef_out = torch.zeros_like(compressed.coef_fp.detach().cpu())
+    fixed_basis = (
+        compressed.fixed_basis.detach().to(device=device, dtype=torch.float32)
+        if compressed.fixed_width
+        else None
+    )
+    tail_basis = (
+        compressed.tail_basis.detach().to(device=device, dtype=torch.float32)
+        if compressed.use_tail_basis
+        else None
+    )
+    schedule = (
+        [int(value) for value in compressed.num_sparse_by_support_block.detach().cpu().tolist()]
+        if compressed.num_sparse_by_support_block is not None
+        else None
+    )
+    total_rows = 0
+
+    for layer_idx in range(num_layers):
+        support_idx = min(layer_idx // compressed.support_block_layers, compressed.indices.shape[0] - 1)
+        active_sparse = compressed.num_sparse if schedule is None else schedule[support_idx]
+        layer_w = original_weight_2d[:, layer_idx * ple_dim : (layer_idx + 1) * ple_dim]
+        for group_idx in range(compressed.num_groups):
+            x = layer_w[:, group_idx * subdim : (group_idx + 1) * subdim].to(
+                device=device,
+                dtype=torch.float32,
+            )
+            if tail_basis is not None:
+                target = x @ tail_basis.T
+            elif fixed_basis is not None:
+                fixed_coef = x @ fixed_basis.T
+                target = x - fixed_coef @ fixed_basis
+            elif compressed.use_prenorm:
+                mu = compressed.row_mu[layer_idx, group_idx].to(device=device, dtype=torch.float32).unsqueeze(-1)
+                sigma = compressed.row_sigma[layer_idx, group_idx].to(device=device, dtype=torch.float32).unsqueeze(-1)
+                target = (x - mu) / sigma.clamp_min(1.0e-6)
+            else:
+                target = x
+            del x
+
+            dictionary = compressed.dict_fp[layer_idx, group_idx].detach().to(device=device, dtype=torch.float32)
+            dictionary_q = _dequantized_dictionary_for_refit(
+                dictionary,
+                quantization_mode=quantization_mode,
+                dict_group_size=dict_group_size,
+                scale_iters=scale_iters,
+            )
+            supports = compressed.indices[support_idx, group_idx, :, :active_sparse].to(
+                device=device,
+                dtype=torch.long,
+            )
+            layer_coefs = torch.empty(vocab_size, active_sparse, dtype=torch.float32, device=device)
+            for start in range(0, vocab_size, batch_size):
+                stop = min(start + batch_size, vocab_size)
+                solved, _ = _solve_support_coefficients(
+                    target[start:stop],
+                    dictionary_q,
+                    supports[start:stop],
+                )
+                layer_coefs[start:stop] = solved
+            coef_out[layer_idx, group_idx, :, :active_sparse] = layer_coefs.to(
+                dtype=compressed.coef_fp.dtype,
+                device="cpu",
+            )
+            total_rows += vocab_size
+            del target, dictionary, dictionary_q, supports, layer_coefs
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    compressed.coef_fp = nn.Parameter(
+        coef_out.to(device=compressed.coef_fp.device, dtype=compressed.compute_dtype).contiguous(),
+        requires_grad=False,
+    )
+    return compressed, {
+        "enabled": True,
+        "mode": "quantized_dictionary_ls",
+        "quantization_mode": quantization_mode,
+        "dict_group_size": int(dict_group_size),
+        "scale_iters": int(scale_iters),
+        "batch_size": int(batch_size),
+        "rows_refit": int(total_rows),
+    }
+
+
+@torch.no_grad()
 def _candidate_refit_objective(
     xb: torch.Tensor,
     dictionary: torch.Tensor,
