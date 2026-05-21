@@ -539,6 +539,7 @@ def _refresh_dictionary_from_residuals(
     oversample: int = 8,
     kmeans_iters: int = 8,
     kmeans_chunk: Optional[int] = None,
+    diversity_strength: float = 0.5,
     seed: int = 0,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Replace least-used atoms with high-error residual directions."""
@@ -547,7 +548,7 @@ def _refresh_dictionary_from_residuals(
         return dictionary, {"enabled": False}
     batch_size = max(1, int(batch_size))
     method = (method or "top_residual").strip().lower()
-    if method not in {"top_residual", "residual_kmeans", "kmeans_residual"}:
+    if method not in {"top_residual", "residual_kmeans", "kmeans_residual", "diverse_top_residual"}:
         raise ValueError(f"Unknown dictionary residual refresh method={method!r}")
     oversample = max(1, int(oversample))
     kmeans_iters = max(1, int(kmeans_iters))
@@ -575,7 +576,7 @@ def _refresh_dictionary_from_residuals(
 
     replace_atoms = usage.argsort()[:n_replace]
     pool_size = n_replace
-    if method in {"residual_kmeans", "kmeans_residual"}:
+    if method in {"residual_kmeans", "kmeans_residual", "diverse_top_residual"}:
         pool_size = min(num_rows, max(n_replace, n_replace * oversample))
     source_rows = residual_norm.topk(pool_size).indices
     source_idx = supports_fit[source_rows]
@@ -585,6 +586,24 @@ def _refresh_dictionary_from_residuals(
     source_residual = x_fit[source_rows] - source_recon
     source_residual_norm = source_residual.norm(dim=1)
     source_residual = source_residual / source_residual.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
+    if method == "diverse_top_residual" and pool_size > n_replace:
+        diversity_strength = max(0.0, float(diversity_strength))
+        norm_score = (source_residual_norm / source_residual_norm.max().clamp_min(1.0e-6)).float()
+        active = torch.ones(pool_size, dtype=torch.bool, device=x_fit.device)
+        max_abs_cos = torch.zeros(pool_size, dtype=torch.float32, device=x_fit.device)
+        selected: list[torch.Tensor] = []
+        for _ in range(n_replace):
+            diversity_penalty = (1.0 - diversity_strength * max_abs_cos).clamp_min(0.0)
+            score = norm_score * diversity_penalty
+            score = score.masked_fill(~active, -torch.inf)
+            chosen = score.argmax()
+            selected.append(chosen)
+            active[chosen] = False
+            cos = (source_residual @ source_residual[chosen].unsqueeze(1)).squeeze(1).abs()
+            max_abs_cos = torch.maximum(max_abs_cos, cos)
+        select_idx = torch.stack(selected).to(torch.long)
+        source_residual = source_residual[select_idx]
+        source_residual_norm = source_residual_norm[select_idx]
     if method in {"residual_kmeans", "kmeans_residual"} and pool_size > n_replace:
         centers, _ = gpu_kmeans(
             source_residual,
@@ -606,6 +625,7 @@ def _refresh_dictionary_from_residuals(
         "num_atoms": num_atoms,
         "num_replaced": int(n_replace),
         "source_pool_size": int(pool_size),
+        "diversity_strength": float(diversity_strength) if method == "diverse_top_residual" else None,
         "min_replaced_usage": float(usage[replace_atoms].min().item()),
         "max_replaced_usage": float(usage[replace_atoms].max().item()),
         "mean_replaced_usage": float(usage[replace_atoms].mean().item()),
@@ -1709,6 +1729,7 @@ def build_sparse_coded_ple_from_weight(
     dictionary_residual_refresh_method: str = "top_residual",
     dictionary_residual_refresh_oversample: int = 8,
     dictionary_residual_refresh_kmeans_iters: int = 8,
+    dictionary_residual_refresh_diversity_strength: float = 0.5,
     dictionary_refit_iters: int = 0,
     dictionary_refit_batch: Optional[int] = None,
     dictionary_refit_refresh_support: bool = False,
@@ -1783,10 +1804,19 @@ def build_sparse_coded_ple_from_weight(
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
     dictionary_residual_refresh_fraction = max(0.0, float(dictionary_residual_refresh_fraction))
     dictionary_residual_refresh_method = (dictionary_residual_refresh_method or "top_residual").strip().lower()
-    if dictionary_residual_refresh_method not in {"top_residual", "residual_kmeans", "kmeans_residual"}:
+    if dictionary_residual_refresh_method not in {
+        "top_residual",
+        "residual_kmeans",
+        "kmeans_residual",
+        "diverse_top_residual",
+    }:
         raise ValueError(f"Unknown dictionary_residual_refresh_method={dictionary_residual_refresh_method!r}")
     dictionary_residual_refresh_oversample = max(1, int(dictionary_residual_refresh_oversample))
     dictionary_residual_refresh_kmeans_iters = max(1, int(dictionary_residual_refresh_kmeans_iters))
+    dictionary_residual_refresh_diversity_strength = max(
+        0.0,
+        float(dictionary_residual_refresh_diversity_strength),
+    )
     dictionary_refit_iters = max(0, int(dictionary_refit_iters))
     dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
     dictionary_residual_refresh_batch = max(1, int(dictionary_residual_refresh_batch or dictionary_refit_batch))
@@ -1916,6 +1946,7 @@ def build_sparse_coded_ple_from_weight(
                         oversample=dictionary_residual_refresh_oversample,
                         kmeans_iters=dictionary_residual_refresh_kmeans_iters,
                         kmeans_chunk=kmeans_chunk,
+                        diversity_strength=dictionary_residual_refresh_diversity_strength,
                         seed=seed + 2000 * layer_idx + group_idx,
                     )
                     if verbose:
@@ -2148,6 +2179,7 @@ def build_sparse_coded_ple_from_weight(
                             oversample=dictionary_residual_refresh_oversample,
                             kmeans_iters=dictionary_residual_refresh_kmeans_iters,
                             kmeans_chunk=kmeans_chunk,
+                            diversity_strength=dictionary_residual_refresh_diversity_strength,
                             seed=seed + 2000 * (block_layers[local_idx] + 1) + group_idx,
                         )
                         refreshed_dictionaries.append(refreshed_dictionary)

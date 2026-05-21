@@ -70,6 +70,9 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
     dictionary_residual_refresh_method = str(config.get("dictionary_residual_refresh_method", "top_residual"))
     dictionary_residual_refresh_oversample = int(config.get("dictionary_residual_refresh_oversample", 8))
     dictionary_residual_refresh_kmeans_iters = int(config.get("dictionary_residual_refresh_kmeans_iters", 8))
+    dictionary_residual_refresh_diversity_strength = float(
+        config.get("dictionary_residual_refresh_diversity_strength", 0.5)
+    )
     dictionary_refit_refresh_support = bool(config.get("dictionary_refit_refresh_support", False))
     dictionary_refit_refresh_top_m = int(config.get("dictionary_refit_refresh_top_m", support_candidate_top_m))
     objective_weighting = str(config.get("objective_weighting", "none"))
@@ -156,6 +159,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         dictionary_residual_refresh_method=dictionary_residual_refresh_method,
         dictionary_residual_refresh_oversample=dictionary_residual_refresh_oversample,
         dictionary_residual_refresh_kmeans_iters=dictionary_residual_refresh_kmeans_iters,
+        dictionary_residual_refresh_diversity_strength=dictionary_residual_refresh_diversity_strength,
         dictionary_refit_iters=dictionary_refit_iters,
         dictionary_refit_batch=dictionary_refit_batch,
         dictionary_refit_refresh_support=dictionary_refit_refresh_support,
@@ -260,6 +264,7 @@ def ple_sparse_coding_step(context: RunContext, config: dict[str, Any], artifact
         "dictionary_residual_refresh_method": dictionary_residual_refresh_method,
         "dictionary_residual_refresh_oversample": dictionary_residual_refresh_oversample,
         "dictionary_residual_refresh_kmeans_iters": dictionary_residual_refresh_kmeans_iters,
+        "dictionary_residual_refresh_diversity_strength": dictionary_residual_refresh_diversity_strength,
         "dictionary_refit_iters": dictionary_refit_iters,
         "dictionary_refit_batch": dictionary_refit_batch,
         "dictionary_refit_refresh_support": dictionary_refit_refresh_support,

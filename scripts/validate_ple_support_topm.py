@@ -91,6 +91,24 @@ def _check_independent() -> None:
         or stats_km.get("source_pool_size", 0) <= stats_km.get("num_replaced", 0)
     ):
         raise AssertionError("residual k-means refresh returned unexpected output")
+    refreshed_diverse, stats_diverse = _refresh_dictionary_from_residuals(
+        x,
+        dictionary,
+        idx1,
+        coef1,
+        replace_fraction=0.05,
+        batch_size=17,
+        method="diverse_top_residual",
+        oversample=4,
+        diversity_strength=0.5,
+        seed=3,
+    )
+    if (
+        refreshed_diverse.shape != dictionary.shape
+        or stats_diverse.get("method") != "diverse_top_residual"
+        or stats_diverse.get("source_pool_size", 0) <= stats_diverse.get("num_replaced", 0)
+    ):
+        raise AssertionError("diverse residual refresh returned unexpected output")
     idx_r, coef_r = batched_omp(x, refreshed, num_sparse=5, batch_size=17, candidate_top_m=1)
     if idx_r.shape != idx1.shape or coef_r.shape != coef1.shape:
         raise AssertionError("residual-refresh independent OMP returned unexpected shapes")
