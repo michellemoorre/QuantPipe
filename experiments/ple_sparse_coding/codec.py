@@ -535,12 +535,23 @@ def _refresh_dictionary_from_residuals(
     *,
     replace_fraction: float,
     batch_size: int,
+    method: str = "top_residual",
+    oversample: int = 8,
+    kmeans_iters: int = 8,
+    kmeans_chunk: Optional[int] = None,
+    seed: int = 0,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Replace least-used atoms with high-error residual directions."""
     replace_fraction = float(replace_fraction)
     if replace_fraction <= 0.0:
         return dictionary, {"enabled": False}
     batch_size = max(1, int(batch_size))
+    method = (method or "top_residual").strip().lower()
+    if method not in {"top_residual", "residual_kmeans", "kmeans_residual"}:
+        raise ValueError(f"Unknown dictionary residual refresh method={method!r}")
+    oversample = max(1, int(oversample))
+    kmeans_iters = max(1, int(kmeans_iters))
+    kmeans_chunk = max(1, int(kmeans_chunk or batch_size))
     x_fit = x.float()
     dictionary_fit = dictionary.float()
     supports_fit = supports.to(torch.long)
@@ -563,13 +574,26 @@ def _refresh_dictionary_from_residuals(
         usage.index_add_(0, idx.reshape(-1), torch.ones(idx.numel(), dtype=torch.float32, device=x_fit.device))
 
     replace_atoms = usage.argsort()[:n_replace]
-    source_rows = residual_norm.topk(n_replace).indices
+    pool_size = n_replace
+    if method in {"residual_kmeans", "kmeans_residual"}:
+        pool_size = min(num_rows, max(n_replace, n_replace * oversample))
+    source_rows = residual_norm.topk(pool_size).indices
     source_idx = supports_fit[source_rows]
     source_coef = coefs_fit[source_rows]
     source_atoms = dictionary_fit[source_idx]
     source_recon = (source_coef.unsqueeze(-1) * source_atoms).sum(dim=1)
     source_residual = x_fit[source_rows] - source_recon
+    source_residual_norm = source_residual.norm(dim=1)
     source_residual = source_residual / source_residual.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
+    if method in {"residual_kmeans", "kmeans_residual"} and pool_size > n_replace:
+        centers, _ = _kmeans(
+            source_residual,
+            n_clusters=n_replace,
+            n_iter=kmeans_iters,
+            chunk=kmeans_chunk,
+            seed=seed,
+        )
+        source_residual = centers / centers.norm(dim=1, keepdim=True).clamp_min(1.0e-6)
 
     refreshed = dictionary_fit.clone()
     if source_residual.shape[1] != atom_dim:
@@ -577,14 +601,18 @@ def _refresh_dictionary_from_residuals(
     refreshed[replace_atoms] = source_residual
     stats = {
         "enabled": True,
+        "method": method,
         "replace_fraction": replace_fraction,
         "num_atoms": num_atoms,
         "num_replaced": int(n_replace),
+        "source_pool_size": int(pool_size),
         "min_replaced_usage": float(usage[replace_atoms].min().item()),
         "max_replaced_usage": float(usage[replace_atoms].max().item()),
         "mean_replaced_usage": float(usage[replace_atoms].mean().item()),
         "mean_source_residual_norm": float(residual_norm[source_rows].mean().item()),
         "max_source_residual_norm": float(residual_norm[source_rows].max().item()),
+        "mean_source_vector_norm": float(source_residual_norm.mean().item()),
+        "max_source_vector_norm": float(source_residual_norm.max().item()),
     }
     return refreshed.to(dictionary.dtype), stats
 
@@ -1678,6 +1706,9 @@ def build_sparse_coded_ple_from_weight(
     ols_candidate_chunk: int = 1024,
     dictionary_residual_refresh_fraction: float = 0.0,
     dictionary_residual_refresh_batch: Optional[int] = None,
+    dictionary_residual_refresh_method: str = "top_residual",
+    dictionary_residual_refresh_oversample: int = 8,
+    dictionary_residual_refresh_kmeans_iters: int = 8,
     dictionary_refit_iters: int = 0,
     dictionary_refit_batch: Optional[int] = None,
     dictionary_refit_refresh_support: bool = False,
@@ -1751,6 +1782,11 @@ def build_sparse_coded_ple_from_weight(
     support_candidate_top_m = max(1, int(support_candidate_top_m))
     ols_candidate_chunk = max(1, int(ols_candidate_chunk))
     dictionary_residual_refresh_fraction = max(0.0, float(dictionary_residual_refresh_fraction))
+    dictionary_residual_refresh_method = (dictionary_residual_refresh_method or "top_residual").strip().lower()
+    if dictionary_residual_refresh_method not in {"top_residual", "residual_kmeans", "kmeans_residual"}:
+        raise ValueError(f"Unknown dictionary_residual_refresh_method={dictionary_residual_refresh_method!r}")
+    dictionary_residual_refresh_oversample = max(1, int(dictionary_residual_refresh_oversample))
+    dictionary_residual_refresh_kmeans_iters = max(1, int(dictionary_residual_refresh_kmeans_iters))
     dictionary_refit_iters = max(0, int(dictionary_refit_iters))
     dictionary_refit_batch = max(1, int(dictionary_refit_batch or omp_batch))
     dictionary_residual_refresh_batch = max(1, int(dictionary_residual_refresh_batch or dictionary_refit_batch))
@@ -1866,6 +1902,7 @@ def build_sparse_coded_ple_from_weight(
                     if verbose:
                         print(
                             f"  group {group_idx + 1}/{num_groups}: residual atom refresh "
+                            f"method={dictionary_residual_refresh_method} "
                             f"fraction={dictionary_residual_refresh_fraction:g}"
                         )
                     dictionary, refresh_stats = _refresh_dictionary_from_residuals(
@@ -1875,6 +1912,11 @@ def build_sparse_coded_ple_from_weight(
                         coefs,
                         replace_fraction=dictionary_residual_refresh_fraction,
                         batch_size=dictionary_residual_refresh_batch,
+                        method=dictionary_residual_refresh_method,
+                        oversample=dictionary_residual_refresh_oversample,
+                        kmeans_iters=dictionary_residual_refresh_kmeans_iters,
+                        kmeans_chunk=kmeans_chunk,
+                        seed=seed + 2000 * layer_idx + group_idx,
                     )
                     if verbose:
                         print(
@@ -2090,7 +2132,8 @@ def build_sparse_coded_ple_from_weight(
                 if dictionary_residual_refresh_fraction > 0.0:
                     if verbose:
                         print(
-                            f"    residual atom refresh fraction={dictionary_residual_refresh_fraction:g}"
+                            f"    residual atom refresh method={dictionary_residual_refresh_method} "
+                            f"fraction={dictionary_residual_refresh_fraction:g}"
                         )
                     refreshed_dictionaries: list[torch.Tensor] = []
                     for local_idx, (x_fit, dictionary) in enumerate(zip(x_fits, dictionaries)):
@@ -2101,6 +2144,11 @@ def build_sparse_coded_ple_from_weight(
                             coefs_by_layer[local_idx],
                             replace_fraction=dictionary_residual_refresh_fraction,
                             batch_size=dictionary_residual_refresh_batch,
+                            method=dictionary_residual_refresh_method,
+                            oversample=dictionary_residual_refresh_oversample,
+                            kmeans_iters=dictionary_residual_refresh_kmeans_iters,
+                            kmeans_chunk=kmeans_chunk,
+                            seed=seed + 2000 * (block_layers[local_idx] + 1) + group_idx,
                         )
                         refreshed_dictionaries.append(refreshed_dictionary)
                         if verbose:
