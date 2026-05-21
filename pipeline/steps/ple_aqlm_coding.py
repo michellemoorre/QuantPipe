@@ -91,6 +91,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     )
     objective_weight_clip = float(config.get("objective_weight_clip", 30.0))
     objective_weight_power = float(config.get("objective_weight_power", 1.0))
+    objective_metric_shrinkage = float(config.get("objective_metric_shrinkage", 0.0))
+    objective_metric_eig_floor = float(config.get("objective_metric_eig_floor", 0.0))
+    objective_metric_eig_ceil = float(config.get("objective_metric_eig_ceil", 0.0))
 
     fit_device = torch.device(str(config.get("fit_device") or device_name))
     compute_dtype = _resolve_torch_dtype(torch, config.get("compute_dtype", "bfloat16"), "compute_dtype")
@@ -123,6 +126,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         seq_len=objective_weight_seq_len,
         batch_size=objective_weight_batch_size,
         text_add_special_tokens=objective_weight_text_add_special_tokens,
+        metric_shrinkage=objective_metric_shrinkage,
+        metric_eig_floor=objective_metric_eig_floor,
+        metric_eig_ceil=objective_metric_eig_ceil,
         torch=torch,
     )
     row_weights, row_weight_stats, train_token_ids = _build_row_weights(
@@ -149,6 +155,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         f"assignment={assignment} beam={beam_size} train_tokens={train_tokens or 'all'} "
         f"train_source={train_token_source} refit_iters={aqlm_refit_iters} "
         f"row_weighting={row_weighting} objective_weighting={objective_weighting} "
+        f"objective_metric_shrinkage={objective_metric_shrinkage} "
         f"materialize={materialize_for_eval}"
     )
 
@@ -251,6 +258,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "objective_weight_batch_size": objective_weight_batch_size,
         "objective_weight_clip": objective_weight_clip,
         "objective_weight_power": objective_weight_power,
+        "objective_metric_shrinkage": objective_metric_shrinkage,
+        "objective_metric_eig_floor": objective_metric_eig_floor,
+        "objective_metric_eig_ceil": objective_metric_eig_ceil,
         "objective_weight_stats": objective_weight_stats,
         "materialize_for_eval": materialize_for_eval,
         "original_dtype": str(original_dtype),
