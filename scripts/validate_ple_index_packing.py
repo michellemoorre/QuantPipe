@@ -110,7 +110,7 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
     gen = torch.Generator(device="cpu").manual_seed(3)
     indices = torch.randint(0, 16, (2, 1, 7, 4), generator=gen, dtype=torch.int64)
     coef_fp = torch.randn(3, 1, 7, 4, generator=gen)
-    coef_fp[0:2, :, :, 1:] = 0.0
+    coef_fp[0:2, :, :, 2:] = 0.0
     module = SparseCodedPLEEmbedding(
         indices=indices,
         num_layers=3,
@@ -123,13 +123,13 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
         embed_scale=8**0.5,
         compute_dtype=torch.float32,
         support_block_layers=2,
-        num_sparse_by_support_block=[1, 4],
+        num_sparse_by_support_block=[2, 4],
         index_storage_bits=14,
         dict_fp=torch.randn(3, 1, 16, 8, generator=gen),
         coef_fp=coef_fp,
     ).to_int4(
         dict_group_size=4,
-        coef_group_size=2,
+        coef_group_size=4,
         quantization_mode="symmetric",
     )
     full_coef_q4_count = module.coef_q4.numel()
@@ -146,11 +146,11 @@ def _check_scheduled_quant_payload_roundtrip() -> None:
             raise AssertionError("scheduled quant payload did not reduce coef_scales values")
 
         restored_module = sparse_ple_from_payload(payload, compute_dtype=torch.float32)
-        for block_idx, active_sparse in enumerate([1, 4]):
+        for block_idx, active_sparse in enumerate([2, 4]):
             start = block_idx * 2
             stop = min(start + 2, 3)
             active_q4 = (active_sparse + 1) // 2
-            active_scales = (active_sparse + 1) // 2
+            active_scales = (active_sparse + 3) // 4
             _assert_equal(
                 restored_module.coef_q4[start:stop, :, :, :active_q4],
                 module.coef_q4[start:stop, :, :, :active_q4],

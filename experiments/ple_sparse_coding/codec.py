@@ -304,6 +304,7 @@ def restore_active_scheduled_tensor(
     support_block_layers: int,
     mode: str,
     group_size: Optional[int] = None,
+    fill_value: int | float = 0,
 ) -> torch.Tensor:
     """Restore a padded runtime coefficient tensor from active payload values."""
     shape = tuple(int(value) for value in (
@@ -312,7 +313,7 @@ def restore_active_scheduled_tensor(
     if len(shape) != 4:
         raise ValueError(f"scheduled tensor shape must have 4 values, got {shape}")
     flat_cpu = flat.detach().cpu().reshape(-1).contiguous()
-    out = torch.zeros(shape, dtype=flat_cpu.dtype)
+    out = torch.full(shape, fill_value, dtype=flat_cpu.dtype)
     schedule = _schedule_list(num_sparse_by_support_block)
     if schedule is None:
         expected = int(math.prod(shape))
@@ -1778,7 +1779,7 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
     else:
         payload["dict_fp"] = compressed.dict_fp.detach().cpu()
     if compressed.coef_quantized:
-        if sparse_schedule is not None:
+        if sparse_schedule is not None and compressed.coef_symmetric:
             payload["coef_encoding"] = "scheduled_active"
             payload["coef_q4_shape"] = tuple(int(value) for value in compressed.coef_q4.shape)
             payload["coef_q4"] = flatten_active_scheduled_tensor(
@@ -1801,7 +1802,7 @@ def save_sparse_ple_payload(path: Path, compressed: SparseCodedPLEEmbedding) -> 
             payload["coef_scales"] = compressed.coef_scales.detach().cpu()
         payload["coef_symmetric"] = compressed.coef_symmetric
         if compressed.coef_offsets is not None:
-            if sparse_schedule is not None:
+            if sparse_schedule is not None and compressed.coef_symmetric:
                 payload["coef_offsets_shape"] = tuple(int(value) for value in compressed.coef_offsets.shape)
                 payload["coef_offsets"] = flatten_active_scheduled_tensor(
                     compressed.coef_offsets,
@@ -1901,6 +1902,7 @@ def sparse_ple_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dty
                 num_sparse_by_support_block=payload.get("num_sparse_by_support_block"),
                 support_block_layers=int(payload.get("support_block_layers", 1)),
                 mode="q4",
+                fill_value=0x88 if bool(payload.get("coef_symmetric", False)) else 0,
             )
             coef_scales = restore_active_scheduled_tensor(
                 coef_scales,
