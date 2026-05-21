@@ -41,9 +41,23 @@ OBJECTIVE_WEIGHT_TEMPERATURE_VALUE="${OBJECTIVE_WEIGHT_TEMPERATURE:-1.0}"
 OBJECTIVE_WEIGHT_SEED_VALUE="${OBJECTIVE_WEIGHT_SEED:-123}"
 MATERIALIZE_FOR_EVAL_VALUE="${MATERIALIZE_FOR_EVAL:-true}"
 MATERIALIZE_TOKEN_CHUNK_VALUE="${MATERIALIZE_TOKEN_CHUNK:-4096}"
+PV_TUNE_VALUE="${PV_TUNE:-false}"
+PV_TUNE_STEPS_VALUE="${PV_TUNE_STEPS:-0}"
+PV_TUNE_LR_VALUE="${PV_TUNE_LR:-1e-4}"
+PV_TUNE_L2_VALUE="${PV_TUNE_L2:-1e-4}"
+PV_TUNE_TAU_VALUE="${PV_TUNE_TAU:-1.0}"
+PV_TUNE_PROFILE_VALUE="${PV_TUNE_PROFILE:-light}"
+PV_TUNE_PROMPT_FILE_VALUE="${PV_TUNE_PROMPT_FILE:-}"
+PV_TUNE_TEXT_FILE_VALUE="${PV_TUNE_TEXT_FILE:-/workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl}"
+PV_TUNE_MAX_RECORDS_VALUE="${PV_TUNE_MAX_RECORDS:-256}"
+PV_TUNE_MAX_BATCHES_VALUE="${PV_TUNE_MAX_BATCHES:-16}"
+PV_TUNE_SEQ_LEN_VALUE="${PV_TUNE_SEQ_LEN:-512}"
+PV_TUNE_BATCH_SIZE_VALUE="${PV_TUNE_BATCH_SIZE:-1}"
+PV_TUNE_EVAL_BATCHES_VALUE="${PV_TUNE_EVAL_BATCHES:-4}"
+PV_TUNE_LOG_EVERY_VALUE="${PV_TUNE_LOG_EVERY:-10}"
 CANDIDATES_VALUE="${CANDIDATES:-g8_k128_m1_greedy}"
 
-python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_METRIC_IDENTITY_MIX_VALUE" "$OBJECTIVE_WEIGHT_SHARDS_VALUE" "$OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE" "$OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" <<'PY'
+python - "$OUT_DIR" "$TRAIN_TOKENS_VALUE" "$KMEANS_ITERS_VALUE" "$ASSIGN_CHUNK_VALUE" "$KMEANS_CHUNK_VALUE" "$PROFILE_VALUE" "$SAVE_PAYLOAD_VALUE" "$VERBOSE_VALUE" "$CANDIDATES_VALUE" "$AQLM_REFIT_ITERS_VALUE" "$TRAIN_TOKEN_SOURCE_VALUE" "$ROW_WEIGHTING_VALUE" "$ROW_WEIGHT_VIEW_FILE_VALUE" "$ROW_WEIGHT_MAX_RECORDS_VALUE" "$ROW_WEIGHT_POWER_VALUE" "$ROW_WEIGHT_CLIP_VALUE" "$ROW_WEIGHT_SMOOTHING_VALUE" "$OBJECTIVE_WEIGHTING_VALUE" "$OBJECTIVE_WEIGHT_CLIP_VALUE" "$OBJECTIVE_WEIGHT_POWER_VALUE" "$OBJECTIVE_METRIC_SHRINKAGE_VALUE" "$OBJECTIVE_METRIC_EIG_FLOOR_VALUE" "$OBJECTIVE_METRIC_EIG_CEIL_VALUE" "$OBJECTIVE_METRIC_IDENTITY_MIX_VALUE" "$OBJECTIVE_WEIGHT_SHARDS_VALUE" "$OBJECTIVE_WEIGHT_TRIM_FRACTION_VALUE" "$OBJECTIVE_WEIGHT_TRACE_NORMALIZE_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_FLOOR_VALUE" "$OBJECTIVE_WEIGHT_SHARD_EIG_CEIL_VALUE" "$OBJECTIVE_WEIGHT_PROFILE_VALUE" "$OBJECTIVE_WEIGHT_MAX_RECORDS_VALUE" "$OBJECTIVE_WEIGHT_MAX_BATCHES_VALUE" "$OBJECTIVE_WEIGHT_SEQ_LEN_VALUE" "$OBJECTIVE_WEIGHT_BATCH_SIZE_VALUE" "$OBJECTIVE_WEIGHT_SAMPLES_VALUE" "$OBJECTIVE_WEIGHT_TEMPERATURE_VALUE" "$OBJECTIVE_WEIGHT_SEED_VALUE" "$MATERIALIZE_FOR_EVAL_VALUE" "$MATERIALIZE_TOKEN_CHUNK_VALUE" "$PV_TUNE_VALUE" "$PV_TUNE_STEPS_VALUE" "$PV_TUNE_LR_VALUE" "$PV_TUNE_L2_VALUE" "$PV_TUNE_TAU_VALUE" "$PV_TUNE_PROFILE_VALUE" "$PV_TUNE_PROMPT_FILE_VALUE" "$PV_TUNE_TEXT_FILE_VALUE" "$PV_TUNE_MAX_RECORDS_VALUE" "$PV_TUNE_MAX_BATCHES_VALUE" "$PV_TUNE_SEQ_LEN_VALUE" "$PV_TUNE_BATCH_SIZE_VALUE" "$PV_TUNE_EVAL_BATCHES_VALUE" "$PV_TUNE_LOG_EVERY_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -88,6 +102,20 @@ objective_weight_temperature = float(sys.argv[36])
 objective_weight_seed = int(sys.argv[37])
 materialize_for_eval = sys.argv[38].strip().lower() in {"1", "true", "yes", "y"}
 materialize_token_chunk = int(sys.argv[39])
+pv_tune = sys.argv[40].strip().lower() in {"1", "true", "yes", "y"}
+pv_tune_steps = int(sys.argv[41])
+pv_tune_lr = float(sys.argv[42])
+pv_tune_l2 = float(sys.argv[43])
+pv_tune_tau = float(sys.argv[44])
+pv_tune_profile = sys.argv[45]
+pv_tune_prompt_file = sys.argv[46]
+pv_tune_text_file = sys.argv[47]
+pv_tune_max_records = int(sys.argv[48])
+pv_tune_max_batches = int(sys.argv[49])
+pv_tune_seq_len = int(sys.argv[50])
+pv_tune_batch_size = int(sys.argv[51])
+pv_tune_eval_batches = int(sys.argv[52])
+pv_tune_log_every = int(sys.argv[53])
 
 candidates = [
     ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
@@ -120,6 +148,12 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
     objective_trace_tag = "tn1" if objective_weight_trace_normalize else "tn0"
     objective_samples_tag = str(objective_weight_samples).replace(".", "p").replace("-", "m")
     objective_temperature_tag = str(objective_weight_temperature).replace(".", "p").replace("-", "m")
+    pv_tag = ""
+    if pv_tune:
+        pv_lr_tag = str(pv_tune_lr).replace(".", "p").replace("-", "m")
+        pv_l2_tag = str(pv_tune_l2).replace(".", "p").replace("-", "m")
+        pv_tau_tag = str(pv_tune_tau).replace(".", "p").replace("-", "m")
+        pv_tag = f"_pv{pv_tune_steps}_lr{pv_lr_tag}_l2{pv_l2_tag}_tau{pv_tau_tag}"
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
         f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
@@ -127,7 +161,7 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
         f"_omi{objective_identity_tag}_osh{objective_weight_shards}_otr{objective_trim_tag}_{objective_trace_tag}"
         f"_ob{objective_weight_max_batches}"
         f"_os{objective_samples_tag}_ot{objective_temperature_tag}"
-        f"_refit{aqlm_refit_iters}_dist_proxy_{profile}"
+        f"_refit{aqlm_refit_iters}{pv_tag}_dist_proxy_{profile}"
     )
     step_name = f"ple_clean_aqlm_{name}_refit{aqlm_refit_iters}"
     path = out_dir / f"{run_name}.yaml"
@@ -198,6 +232,20 @@ ple_aqlm_coding:
     objective_weight_seed: {objective_weight_seed}
     materialize_for_eval: {str(materialize_for_eval).lower()}
     materialize_token_chunk: {materialize_token_chunk}
+    pv_tune: {str(pv_tune).lower()}
+    pv_tune_steps: {pv_tune_steps}
+    pv_tune_lr: {pv_tune_lr}
+    pv_tune_l2: {pv_tune_l2}
+    pv_tune_tau: {pv_tune_tau}
+    pv_tune_profile: {pv_tune_profile}
+    pv_tune_prompt_file: {pv_tune_prompt_file}
+    pv_tune_text_file: {pv_tune_text_file}
+    pv_tune_max_records: {pv_tune_max_records}
+    pv_tune_max_batches: {pv_tune_max_batches}
+    pv_tune_seq_len: {pv_tune_seq_len}
+    pv_tune_batch_size: {pv_tune_batch_size}
+    pv_tune_eval_batches: {pv_tune_eval_batches}
+    pv_tune_log_every: {pv_tune_log_every}
     reconstruction_sample_tokens: 2048
     save_payload: {str(save_payload).lower()}
     verbose: {str(verbose).lower()}

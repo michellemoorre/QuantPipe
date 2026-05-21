@@ -62,6 +62,23 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     verbose = _config_bool(config, "verbose", True)
     materialize_for_eval = _config_bool(config, "materialize_for_eval", False)
     materialize_token_chunk = int(config.get("materialize_token_chunk", 4096))
+    pv_tune = _config_bool(config, "pv_tune", False)
+    pv_tune_steps = int(config.get("pv_tune_steps", 0))
+    pv_tune_lr = float(config.get("pv_tune_lr", 1.0e-4))
+    pv_tune_l2 = float(config.get("pv_tune_l2", 1.0e-4))
+    pv_tune_tau = float(config.get("pv_tune_tau", 1.0))
+    pv_tune_profile = str(config.get("pv_tune_profile", "light"))
+    pv_tune_prompt_file = config.get("pv_tune_prompt_file")
+    pv_tune_text_file = config.get("pv_tune_text_file")
+    pv_tune_text_key = str(config.get("pv_tune_text_key", "text"))
+    pv_tune_input_ids_key = str(config.get("pv_tune_input_ids_key", "input_ids"))
+    pv_tune_max_records = int(config.get("pv_tune_max_records", 256))
+    pv_tune_max_batches = int(config.get("pv_tune_max_batches", 16))
+    pv_tune_seq_len = int(config.get("pv_tune_seq_len", 512))
+    pv_tune_batch_size = int(config.get("pv_tune_batch_size", 1))
+    pv_tune_eval_batches = int(config.get("pv_tune_eval_batches", 4))
+    pv_tune_log_every = int(config.get("pv_tune_log_every", 10))
+    pv_tune_text_add_special_tokens = _config_bool(config, "pv_tune_text_add_special_tokens", False)
 
     row_weighting = str(config.get("row_weighting", "none"))
     row_weight_view_file = config.get("row_weight_view_file")
@@ -177,7 +194,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         f"objective_metric_identity_mix={objective_metric_identity_mix} "
         f"objective_shards={objective_weight_shards} "
         f"objective_samples={objective_weight_samples} objective_temperature={objective_weight_temperature} "
-        f"materialize={materialize_for_eval}"
+        f"materialize={materialize_for_eval} pv_tune={pv_tune}"
     )
 
     compressed = build_clean_aqlm_ple_from_weight(
@@ -206,6 +223,36 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     compressed = compressed.to(original_device)
     if not isinstance(compressed, CleanAQLMPLEEmbedding):
         raise AssertionError("internal error: compressed PLE has unexpected type")
+
+    pv_tune_stats = None
+    if pv_tune:
+        pv_tune_stats = _pv_tune_clean_aqlm_codebooks(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            tokenizer=context.state.get("tokenizer"),
+            processor=context.state.get("processor"),
+            device=torch.device(str(device_name)),
+            prompt_file=pv_tune_prompt_file,
+            text_file=pv_tune_text_file,
+            profile=pv_tune_profile,
+            text_key=pv_tune_text_key,
+            input_ids_key=pv_tune_input_ids_key,
+            max_records=pv_tune_max_records,
+            max_batches=pv_tune_max_batches,
+            seq_len=pv_tune_seq_len,
+            batch_size=pv_tune_batch_size,
+            steps=pv_tune_steps,
+            lr=pv_tune_lr,
+            l2=pv_tune_l2,
+            tau=pv_tune_tau,
+            eval_batches=pv_tune_eval_batches,
+            log_every=pv_tune_log_every,
+            text_add_special_tokens=pv_tune_text_add_special_tokens,
+            torch=torch,
+        )
 
     final_reconstruction = reconstruction_error_report(
         original_weight_2d=original_weight_cpu,
@@ -293,6 +340,20 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "objective_weight_seed": objective_weight_seed,
         "objective_weight_stats": objective_weight_stats,
         "materialize_for_eval": materialize_for_eval,
+        "pv_tune": pv_tune,
+        "pv_tune_steps": pv_tune_steps,
+        "pv_tune_lr": pv_tune_lr,
+        "pv_tune_l2": pv_tune_l2,
+        "pv_tune_tau": pv_tune_tau,
+        "pv_tune_profile": pv_tune_profile,
+        "pv_tune_text_file": str(pv_tune_text_file) if pv_tune_text_file is not None else None,
+        "pv_tune_prompt_file": str(pv_tune_prompt_file) if pv_tune_prompt_file is not None else None,
+        "pv_tune_max_records": pv_tune_max_records,
+        "pv_tune_max_batches": pv_tune_max_batches,
+        "pv_tune_seq_len": pv_tune_seq_len,
+        "pv_tune_batch_size": pv_tune_batch_size,
+        "pv_tune_eval_batches": pv_tune_eval_batches,
+        "pv_tune_stats": pv_tune_stats,
         "original_dtype": str(original_dtype),
         "original_bytes": int(original_bytes),
         "original_mib": original_bytes / 1024**2,
@@ -316,6 +377,301 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
             "final_reconstruction": final_reconstruction,
         },
     )
+
+
+def _pv_tune_clean_aqlm_codebooks(
+    *,
+    model: Any,
+    owner: Any,
+    attr: str,
+    original_embedding: Any,
+    compressed: Any,
+    tokenizer: Any,
+    processor: Any,
+    device: Any,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    steps: int,
+    lr: float,
+    l2: float,
+    tau: float,
+    eval_batches: int,
+    log_every: int,
+    text_add_special_tokens: bool,
+    torch: Any,
+) -> dict[str, Any]:
+    if int(steps) <= 0:
+        return {"enabled": True, "skipped": True, "reason": "pv_tune_steps <= 0"}
+    if tokenizer is None:
+        tokenizer = getattr(processor, "tokenizer", None) if processor is not None else None
+    if tokenizer is None:
+        raise RuntimeError("PV tuning requires tokenizer or processor.tokenizer in runtime state")
+
+    from pipeline.steps.ple_sparse_coding import _iter_objective_token_batches, _load_objective_token_ids
+
+    token_ids, source_snapshot = _load_objective_token_ids(
+        tokenizer=tokenizer,
+        processor=processor,
+        prompt_file=prompt_file,
+        text_file=text_file,
+        profile=profile,
+        text_key=text_key,
+        input_ids_key=input_ids_key,
+        max_records=max_records,
+        text_add_special_tokens=text_add_special_tokens,
+        torch=torch,
+    )
+    batches = list(
+        _iter_objective_token_batches(
+            token_ids,
+            seq_len=int(seq_len),
+            batch_size=int(batch_size),
+            torch=torch,
+        )
+    )
+    if int(max_batches) > 0:
+        batches = batches[: int(max_batches)]
+    if not batches:
+        raise RuntimeError("PV tuning token source produced no full token batches")
+
+    device = torch.device(str(device))
+    old_use_cache = getattr(model.config, "use_cache", None) if hasattr(model, "config") else None
+    was_training = bool(model.training)
+    init_buffer = compressed.codebooks.detach().to(device=device, dtype=torch.float32).clone()
+    param = torch.nn.Parameter(init_buffer.clone(), requires_grad=True)
+    trainable_params = int(param.numel())
+
+    log.info(
+        "PV tuning clean AQLM PLE codebooks: "
+        f"steps={int(steps)} lr={float(lr)} l2={float(l2)} tau={float(tau)} "
+        f"batches={len(batches)} seq_len={int(seq_len)} batch_size={int(batch_size)} "
+        f"trainable_params={trainable_params}"
+    )
+
+    for model_param in model.parameters():
+        model_param.requires_grad_(False)
+
+    compressed._buffers.pop("codebooks", None)
+    compressed.register_parameter("codebooks", param)
+    compressed.to(device)
+    optimizer = torch.optim.Adam([compressed.codebooks], lr=float(lr))
+    history: list[dict[str, float | int]] = []
+
+    try:
+        if hasattr(model, "config"):
+            model.config.use_cache = False
+        model.eval()
+        setattr(owner, attr, compressed)
+        initial_eval = _pv_eval_clean_aqlm_kl(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            batches=batches[: max(1, min(int(eval_batches), len(batches)))],
+            device=device,
+            tau=float(tau),
+            torch=torch,
+        )
+        log.info(
+            "PV tuning initial eval: "
+            f"kl_mean={initial_eval['kl_mean']:.6f} kl_p95={initial_eval['kl_p95']:.6f} "
+            f"positions={initial_eval['positions']}"
+        )
+
+        for step_idx in range(1, int(steps) + 1):
+            batch_cpu = batches[(step_idx - 1) % len(batches)]
+            input_ids = batch_cpu.to(device=device)
+            attention_mask = torch.ones_like(input_ids, device=device)
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.no_grad():
+                setattr(owner, attr, original_embedding)
+                teacher_logits = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                ).logits[:, :-1, :].detach()
+
+            setattr(owner, attr, compressed)
+            student_logits = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+            ).logits[:, :-1, :]
+            kl = _shifted_teacher_kl(
+                teacher_logits=teacher_logits,
+                student_logits=student_logits,
+                tau=float(tau),
+                torch=torch,
+            )
+            reg_sum = (compressed.codebooks - init_buffer).float().square().sum()
+            loss = kl + float(l2) * reg_sum
+            loss.backward()
+            grad = compressed.codebooks.grad
+            grad_norm = float(grad.detach().float().norm().item()) if grad is not None else 0.0
+            optimizer.step()
+
+            should_log = (
+                step_idx == 1
+                or step_idx == int(steps)
+                or (int(log_every) > 0 and step_idx % int(log_every) == 0)
+            )
+            if should_log:
+                with torch.no_grad():
+                    delta = (compressed.codebooks.detach() - init_buffer).float()
+                    row = {
+                        "step": int(step_idx),
+                        "train_kl": float(kl.detach().item()),
+                        "reg_sum": float(reg_sum.detach().item()),
+                        "loss": float(loss.detach().item()),
+                        "grad_norm": grad_norm,
+                        "codebook_delta_rms": float(delta.square().mean().sqrt().item()),
+                        "codebook_delta_max": float(delta.abs().max().item()),
+                    }
+                history.append(row)
+                log.info(
+                    "PV tuning step "
+                    f"{step_idx}/{int(steps)}: kl={row['train_kl']:.6f} "
+                    f"reg={row['reg_sum']:.6e} loss={row['loss']:.6f} "
+                    f"delta_rms={row['codebook_delta_rms']:.6e} grad_norm={grad_norm:.6e}"
+                )
+            del input_ids, attention_mask, teacher_logits, student_logits, kl, reg_sum, loss
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        final_eval = _pv_eval_clean_aqlm_kl(
+            model=model,
+            owner=owner,
+            attr=attr,
+            original_embedding=original_embedding,
+            compressed=compressed,
+            batches=batches[: max(1, min(int(eval_batches), len(batches)))],
+            device=device,
+            tau=float(tau),
+            torch=torch,
+        )
+        with torch.no_grad():
+            final_delta = (compressed.codebooks.detach() - init_buffer).float()
+            codebook_delta_rms = float(final_delta.square().mean().sqrt().item())
+            codebook_delta_max = float(final_delta.abs().max().item())
+            codebook_l2_sum = float(final_delta.square().sum().item())
+        log.info(
+            "PV tuning final eval: "
+            f"kl_mean={final_eval['kl_mean']:.6f} kl_p95={final_eval['kl_p95']:.6f} "
+            f"delta_rms={codebook_delta_rms:.6e}"
+        )
+        return {
+            "enabled": True,
+            "skipped": False,
+            "source": source_snapshot,
+            "batches": int(len(batches)),
+            "steps": int(steps),
+            "lr": float(lr),
+            "l2": float(l2),
+            "tau": float(tau),
+            "trainable_params": trainable_params,
+            "initial_eval": initial_eval,
+            "final_eval": final_eval,
+            "history": history,
+            "codebook_delta_rms": codebook_delta_rms,
+            "codebook_delta_max": codebook_delta_max,
+            "codebook_l2_sum": codebook_l2_sum,
+        }
+    finally:
+        if isinstance(getattr(compressed, "codebooks", None), torch.nn.Parameter):
+            restored = compressed.codebooks.detach().to(dtype=compressed.compute_dtype).contiguous()
+            compressed._parameters.pop("codebooks", None)
+            compressed.register_buffer("codebooks", restored, persistent=True)
+        compressed.to(device)
+        setattr(owner, attr, original_embedding)
+        if hasattr(model, "config"):
+            model.config.use_cache = old_use_cache
+        if was_training:
+            model.train()
+
+
+def _pv_eval_clean_aqlm_kl(
+    *,
+    model: Any,
+    owner: Any,
+    attr: str,
+    original_embedding: Any,
+    compressed: Any,
+    batches: list[Any],
+    device: Any,
+    tau: float,
+    torch: Any,
+) -> dict[str, float | int]:
+    values = []
+    with torch.no_grad():
+        for batch_cpu in batches:
+            input_ids = batch_cpu.to(device=device)
+            attention_mask = torch.ones_like(input_ids, device=device)
+            setattr(owner, attr, original_embedding)
+            teacher_logits = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+            ).logits[:, :-1, :].detach()
+            setattr(owner, attr, compressed)
+            student_logits = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+            ).logits[:, :-1, :].detach()
+            kl = _shifted_teacher_kl_per_position(
+                teacher_logits=teacher_logits,
+                student_logits=student_logits,
+                tau=float(tau),
+                torch=torch,
+            )
+            values.append(kl.detach().cpu())
+    if not values:
+        raise RuntimeError("PV tuning eval received no batches")
+    all_values = torch.cat([value.reshape(-1).float() for value in values], dim=0)
+    return {
+        "kl_mean": float(all_values.mean().item()),
+        "kl_p50": float(all_values.quantile(0.50).item()),
+        "kl_p95": float(all_values.quantile(0.95).item()),
+        "positions": int(all_values.numel()),
+    }
+
+
+def _shifted_teacher_kl(
+    *,
+    teacher_logits: Any,
+    student_logits: Any,
+    tau: float,
+    torch: Any,
+) -> Any:
+    return _shifted_teacher_kl_per_position(
+        teacher_logits=teacher_logits,
+        student_logits=student_logits,
+        tau=tau,
+        torch=torch,
+    ).mean()
+
+
+def _shifted_teacher_kl_per_position(
+    *,
+    teacher_logits: Any,
+    student_logits: Any,
+    tau: float,
+    torch: Any,
+) -> Any:
+    temp = max(float(tau), 1.0e-6)
+    teacher_logp = torch.nn.functional.log_softmax(teacher_logits.float() / temp, dim=-1)
+    student_logp = torch.nn.functional.log_softmax(student_logits.float() / temp, dim=-1)
+    teacher_prob = teacher_logp.exp()
+    return (teacher_prob * (teacher_logp - student_logp)).sum(dim=-1) * (temp * temp)
 
 
 def _resolve_module_attr(root: Any, qualified_name: str) -> tuple[Any, str]:
