@@ -55,6 +55,7 @@ fi
   --kmeans-iters "${KMEANS_ITERS:-6}" \
   --kmeans-chunk "${KMEANS_CHUNK:-4096}" \
   --assign-chunk "${ASSIGN_CHUNK:-2048}" \
+  --group-size "${GROUP_SIZE:-0}" \
   --seed "${SEED:-123}" \
   --device "${DEVICE:-cuda}" \
   --dtype "${DTYPE:-bfloat16}" \

@@ -324,16 +324,25 @@ def estimate_storage_mib(
     num_layers: int,
     lowband_r: int,
     tail_dim: int,
+    num_fit_groups: int,
     num_codes: int,
     stages: int,
     normalized_tail: bool,
 ) -> float | None:
     assignment_bits = math.ceil(math.log2(num_codes))
-    assign_bytes = vocab_size * num_layers * stages * assignment_bits / 8.0
-    codebook_bytes = num_layers * stages * num_codes * tail_dim * 2.0
+    assign_bytes = vocab_size * num_layers * num_fit_groups * stages * assignment_bits / 8.0
+    codebook_bytes = num_layers * num_fit_groups * stages * num_codes * (tail_dim / num_fit_groups) * 2.0
     lowband_q4_bytes = vocab_size * num_layers * lowband_r * 4.0 / 8.0
     gain_q8_bytes = vocab_size * num_layers if normalized_tail else 0.0
     return (assign_bytes + codebook_bytes + lowband_q4_bytes + gain_q8_bytes) / (1024.0 * 1024.0)
+
+
+def make_group_slices(width: int, group_size: int) -> list[slice]:
+    if group_size <= 0 or group_size >= width:
+        return [slice(0, width)]
+    if width % group_size != 0:
+        raise ValueError(f"group_size={group_size} must divide fit width {width}")
+    return [slice(start, start + group_size) for start in range(0, width, group_size)]
 
 
 def evaluate_sparse_payload(
@@ -404,6 +413,7 @@ def run_layer_metric(
     beam_sizes: list[int],
     seed: int,
     normalized_tail: bool,
+    group_size: int,
     refit_iters: int,
     sparse_payloads: list[tuple[str, torch.nn.Module, float]],
     num_layers: int,
@@ -459,22 +469,33 @@ def run_layer_metric(
     y_train_metric = y_train * sqrt_tail_weight
     y_val_metric = y_val * sqrt_tail_weight
     max_stages = max(stages_grid)
+    group_slices = make_group_slices(int(tail_basis.shape[0]), group_size)
     t0 = time.perf_counter()
-    codebooks_metric = train_residual_codebooks_metric(
-        y_train_metric,
-        num_codes=num_codes,
-        stages=max_stages,
-        kmeans_iters=kmeans_iters,
-        kmeans_chunk=kmeans_chunk,
-        assign_chunk=assign_chunk,
-        seed=seed + 100_003 * layer + 41 * stable_name_offset(metric_name),
-        refit_iters=refit_iters,
-    )
+    codebooks_by_group: list[list[torch.Tensor]] = []
+    seed_base = seed + 100_003 * layer + 41 * stable_name_offset(metric_name)
+    for group_idx, group_slice in enumerate(group_slices):
+        codebooks_by_group.append(
+            train_residual_codebooks_metric(
+                y_train_metric[:, group_slice],
+                num_codes=num_codes,
+                stages=max_stages,
+                kmeans_iters=kmeans_iters,
+                kmeans_chunk=kmeans_chunk,
+                assign_chunk=assign_chunk,
+                seed=seed_base + 7001 * group_idx,
+                refit_iters=refit_iters,
+            )
+        )
     train_seconds = time.perf_counter() - t0
 
     for stages in stages_grid:
-        selected = codebooks_metric[:stages]
-        greedy_metric_hat = reconstruct_greedy_metric(y_val_metric, selected, chunk=assign_chunk)
+        greedy_metric_hat = torch.empty_like(y_val_metric)
+        for group_slice, group_codebooks in zip(group_slices, codebooks_by_group):
+            greedy_metric_hat[:, group_slice] = reconstruct_greedy_metric(
+                y_val_metric[:, group_slice],
+                group_codebooks[:stages],
+                chunk=assign_chunk,
+            )
         for variant_name, beam_size, metric_hat in [("greedy", 1, greedy_metric_hat)]:
             y_hat = metric_hat / sqrt_tail_weight
             tail_hat = y_hat * val_gain if normalized_tail else y_hat
@@ -504,6 +525,7 @@ def run_layer_metric(
                         num_layers=num_layers,
                         lowband_r=int(low_basis.shape[0]),
                         tail_dim=int(tail_basis.shape[0]),
+                        num_fit_groups=len(group_slices),
                         num_codes=num_codes,
                         stages=stages,
                         normalized_tail=normalized_tail,
@@ -514,7 +536,14 @@ def run_layer_metric(
             if beam_size <= 1:
                 continue
             t_beam = time.perf_counter()
-            beam_metric_hat = reconstruct_beam_metric(y_val_metric, selected, beam_size=beam_size, chunk=assign_chunk)
+            beam_metric_hat = torch.empty_like(y_val_metric)
+            for group_slice, group_codebooks in zip(group_slices, codebooks_by_group):
+                beam_metric_hat[:, group_slice] = reconstruct_beam_metric(
+                    y_val_metric[:, group_slice],
+                    group_codebooks[:stages],
+                    beam_size=beam_size,
+                    chunk=assign_chunk,
+                )
             beam_seconds = time.perf_counter() - t_beam
             y_hat = beam_metric_hat / sqrt_tail_weight
             tail_hat = y_hat * val_gain if normalized_tail else y_hat
@@ -544,6 +573,7 @@ def run_layer_metric(
                         num_layers=num_layers,
                         lowband_r=int(low_basis.shape[0]),
                         tail_dim=int(tail_basis.shape[0]),
+                        num_fit_groups=len(group_slices),
                         num_codes=num_codes,
                         stages=stages,
                         normalized_tail=normalized_tail,
@@ -635,6 +665,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--kmeans-iters", type=int, default=6)
     parser.add_argument("--kmeans-chunk", type=int, default=4096)
     parser.add_argument("--assign-chunk", type=int, default=2048)
+    parser.add_argument(
+        "--group-size",
+        type=int,
+        default=0,
+        help="Fit AQ independently over tail chunks of this size. 0 means one full-tail group.",
+    )
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dtype", default="bfloat16")
@@ -737,6 +773,7 @@ def main() -> int:
                         beam_sizes=beam_sizes,
                         seed=args.seed,
                         normalized_tail=bool(args.normalized_tail),
+                        group_size=int(args.group_size),
                         refit_iters=int(args.refit_iters),
                         sparse_payloads=sparse_payloads,
                         num_layers=num_layers,
