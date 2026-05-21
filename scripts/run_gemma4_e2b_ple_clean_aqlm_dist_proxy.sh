@@ -87,6 +87,7 @@ for name, group_size, num_codes, stages, assignment, beam in candidates:
     run_name = (
         f"gemma4_e2b_it_bf16_ple_clean_aqlm_{name}"
         f"_calibUrandom256x5120_obj{objective_tag}_op{objective_power_tag}_oc{objective_clip_tag}"
+        f"_ob{objective_weight_max_batches}"
         f"_refit{aqlm_refit_iters}_dist_proxy_{profile}"
     )
     step_name = f"ple_clean_aqlm_{name}_refit{aqlm_refit_iters}"
