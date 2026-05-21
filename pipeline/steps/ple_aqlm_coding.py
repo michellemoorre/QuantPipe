@@ -280,6 +280,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "payload_file_bytes": payload_file_bytes,
         "payload_file_mib": payload_file_bytes / 1024**2 if payload_file_bytes is not None else None,
         "final_reconstruction": final_reconstruction,
+        "aqlm_fit_stats": getattr(compressed, "fit_stats", None),
         "payload_path": str(payload_path) if payload_path is not None else None,
     }
     context.write_json(artifacts.step_dir / "meta.json", {"step_kind": "ple_aqlm_coding", **metrics})

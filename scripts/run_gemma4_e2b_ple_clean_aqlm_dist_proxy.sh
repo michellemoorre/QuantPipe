@@ -79,6 +79,10 @@ materialize_token_chunk = int(sys.argv[33])
 
 candidates = [
     ("g8_k128_m1_greedy", 8, 128, 1, "greedy", 1),
+    ("g8_k16_m2_beam4", 8, 16, 2, "beam", 4),
+    ("g8_k16_m2_beam8", 8, 16, 2, "beam", 8),
+    ("g8_k32_m2_beam4", 8, 32, 2, "beam", 4),
+    ("g8_k32_m2_beam8", 8, 32, 2, "beam", 8),
     ("g16_k2048_m1_greedy", 16, 2048, 1, "greedy", 1),
     ("g32_k4096_m1_greedy", 32, 4096, 1, "greedy", 1),
     ("ref_g8_k256_m1_greedy", 8, 256, 1, "greedy", 1),

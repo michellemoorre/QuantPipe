@@ -411,6 +411,7 @@ class CleanAQLMPLEEmbedding(nn.Module):
         embed_scale: float,
         compute_dtype: torch.dtype,
         index_storage_bits: int | None = None,
+        fit_stats: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         if codes.ndim != 4:
@@ -434,6 +435,7 @@ class CleanAQLMPLEEmbedding(nn.Module):
         self.embed_scale = float(embed_scale)
         self.compute_dtype = compute_dtype
         self.index_storage_bits = int(index_storage_bits) if index_storage_bits is not None else None
+        self.fit_stats = fit_stats or {}
         self.register_buffer("codes", codes.contiguous(), persistent=True)
         self.register_buffer("codebooks", codebooks.to(compute_dtype).contiguous(), persistent=True)
         self.register_buffer("forward_calls", torch.zeros((), dtype=torch.long), persistent=False)
@@ -593,6 +595,17 @@ def build_clean_aqlm_ple_from_weight(
         if int(weights_cpu.numel()) != int(vocab_size):
             raise ValueError(f"row_weights has {weights_cpu.numel()} entries, expected vocab_size={vocab_size}")
         train_sample_weight = weights_cpu.index_select(0, train_ids_cpu).to(device=device)
+    refit_summary: list[dict[str, float | int]] = [
+        {
+            "iter": int(iter_idx + 1),
+            "groups": 0,
+            "train_mse_before_sum": 0.0,
+            "train_mse_after_sum": 0.0,
+            "train_mse_after_max": 0.0,
+            "dead_codes_total": 0,
+        }
+        for iter_idx in range(max(0, int(aqlm_refit_iters)))
+    ]
 
     for layer_idx in range(num_layers):
         start_col = layer_idx * ple_dim
@@ -633,6 +646,24 @@ def build_clean_aqlm_ple_from_weight(
                     sample_weight=train_sample_weight,
                     verbose=verbose,
                 )
+                for row in _refit_stats:
+                    iter_index = int(row["iter"]) - 1
+                    if 0 <= iter_index < len(refit_summary):
+                        summary = refit_summary[iter_index]
+                        summary["groups"] = int(summary["groups"]) + 1
+                        summary["train_mse_before_sum"] = float(summary["train_mse_before_sum"]) + float(
+                            row["train_mse_before"]
+                        )
+                        summary["train_mse_after_sum"] = float(summary["train_mse_after_sum"]) + float(
+                            row["train_mse_after"]
+                        )
+                        summary["train_mse_after_max"] = max(
+                            float(summary["train_mse_after_max"]),
+                            float(row["train_mse_after"]),
+                        )
+                        summary["dead_codes_total"] = int(summary["dead_codes_total"]) + int(
+                            row["dead_codes_total"]
+                        )
             if metric_factor is None:
                 raw_group_codebooks = group_codebooks
             else:
@@ -664,6 +695,23 @@ def build_clean_aqlm_ple_from_weight(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+    refit_stats: list[dict[str, float | int]] = []
+    for row in refit_summary:
+        groups = max(1, int(row["groups"]))
+        before_mean = float(row["train_mse_before_sum"]) / groups
+        after_mean = float(row["train_mse_after_sum"]) / groups
+        refit_stats.append(
+            {
+                "iter": int(row["iter"]),
+                "groups": int(row["groups"]),
+                "train_mse_before_mean": before_mean,
+                "train_mse_after_mean": after_mean,
+                "train_mse_delta_mean": after_mean - before_mean,
+                "train_mse_after_max": float(row["train_mse_after_max"]),
+                "dead_codes_total": int(row["dead_codes_total"]),
+            }
+        )
+
     return CleanAQLMPLEEmbedding(
         codes=codes,
         codebooks=codebooks,
@@ -671,6 +719,11 @@ def build_clean_aqlm_ple_from_weight(
         embed_scale=math.sqrt(ple_dim),
         compute_dtype=output_dtype,
         index_storage_bits=index_storage_bits,
+        fit_stats={
+            "train_tokens": int(train_ids_cpu.numel()),
+            "aqlm_refit_iters": int(aqlm_refit_iters),
+            "alternating_refit": refit_stats,
+        },
     )
 
 
@@ -793,6 +846,7 @@ def save_clean_aqlm_payload(path: Path, module: CleanAQLMPLEEmbedding) -> None:
         "codes_packed": packed_codes,
         "codebooks": module.codebooks.detach().cpu(),
         "storage_bytes": module.storage_bytes(),
+        "fit_stats": getattr(module, "fit_stats", None),
     }
     torch.save(payload, path)
 
@@ -817,6 +871,7 @@ def clean_aqlm_from_payload(payload: dict[str, Any], *, compute_dtype: torch.dty
         embed_scale=float(payload["embed_scale"]),
         compute_dtype=compute_dtype,
         index_storage_bits=payload.get("index_storage_bits"),
+        fit_stats=payload.get("fit_stats"),
     )
 
 
