@@ -218,6 +218,8 @@ def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
         dtype=torch.float16,
     )
     hessian = torch.eye(weight.shape[1], dtype=torch.float32)
+    hessian[0, 1] = 0.2
+    hessian[1, 0] = 0.2
     qep_cross = torch.zeros_like(hessian)
 
     quantized, meta = quantize_weight_gptq(
