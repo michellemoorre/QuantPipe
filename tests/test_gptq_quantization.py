@@ -173,6 +173,77 @@ def test_quantize_weight_gptq_preserves_shape_and_dtype() -> None:
     assert meta["block_size"] == 4
 
 
+def test_quantize_weight_gptq_accepts_gptaq_variant() -> None:
+    weight = torch.tensor(
+        [
+            [-1.0, -0.3, 0.2, 0.9, 1.5, -2.0, 0.7, 0.0],
+            [0.1, 0.2, 0.3, 0.4, -0.5, -0.6, 0.7, 0.8],
+        ],
+        dtype=torch.float16,
+    )
+    hessian = torch.eye(weight.shape[1], dtype=torch.float32)
+    qep_cross = torch.zeros_like(hessian)
+    qep_cross[0, 1] = 0.25
+
+    quantized, meta = quantize_weight_gptq(
+        weight,
+        hessian=hessian,
+        qep_cross=qep_cross,
+        samples=1,
+        module_config={
+            "weights_scheme": {"type": "int", "n_bit": 4, "symmetric": False},
+            "weights_granularity": {"type": "block", "axis": 0, "block_size": 4},
+        },
+        blocksize=4,
+        percdamp=0.01,
+        mse=False,
+        asym_cfg=gptq_module._AsymmetricCalibrationConfig(variant="gptaq", alpha=0.25),
+    )
+
+    assert quantized.shape == weight.shape
+    assert torch.isfinite(quantized).all()
+    assert meta["asymmetric_calibration"]["variant"] == "gptaq"
+    assert meta["asymmetric_calibration"]["enabled"] is True
+    assert meta["asymmetric_calibration"]["p1_norm"] > 0
+
+
+def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
+    weight = torch.tensor(
+        [
+            [-1.0, -0.3, 0.2, 0.9, 1.5, -2.0, 0.7, 0.0],
+            [0.1, 0.2, 0.3, 0.4, -0.5, -0.6, 0.7, 0.8],
+        ],
+        dtype=torch.float16,
+    )
+    hessian = torch.eye(weight.shape[1], dtype=torch.float32)
+    qep_cross = torch.zeros_like(hessian)
+
+    quantized, meta = quantize_weight_gptq(
+        weight,
+        hessian=hessian,
+        qep_cross=qep_cross,
+        samples=1,
+        module_config={
+            "weights_scheme": {"type": "int", "n_bit": 4, "symmetric": False},
+            "weights_granularity": {"type": "block", "axis": 0, "block_size": 4},
+        },
+        blocksize=4,
+        percdamp=0.01,
+        mse=False,
+        asym_cfg=gptq_module._AsymmetricCalibrationConfig(
+            variant="gptaq_rescomp",
+            alpha=0.25,
+            rescomp_alpha=0.25,
+        ),
+    )
+
+    assert quantized.shape == weight.shape
+    assert torch.isfinite(quantized).all()
+    assert meta["asymmetric_calibration"]["variant"] == "gptaq_rescomp"
+    assert meta["asymmetric_calibration"]["rescomp_enabled"] is True
+    assert meta["asymmetric_calibration"]["p2_norm"] > 0
+
+
 def test_hessian_aggregation_modes_are_distinct() -> None:
     assert gptq_module._resolve_hessian_aggregation("uniform") == "token"
     assert gptq_module._resolve_hessian_aggregation("sample_mean") == "maca"
@@ -180,6 +251,12 @@ def test_hessian_aggregation_modes_are_distinct() -> None:
     assert gptq_module._resolve_hessian_aggregation("fisher") == "fisher_emp"
     assert gptq_module._resolve_hessian_aggregation("true_fisher") == "fisher_true"
     assert gptq_module._resolve_hessian_aggregation("fisher_emp_maca") == "fisher_emp_maca"
+    assert gptq_module._resolve_asymmetric_calibration_config({}).variant == "gptq"
+    assert gptq_module._resolve_asymmetric_calibration_config({"variant": "gptaq"}).variant == "gptaq"
+    assert (
+        gptq_module._resolve_asymmetric_calibration_config({"variant": "rescomp"}).variant
+        == "gptaq_rescomp"
+    )
 
 
 def test_second_order_stats_separate_pure_fisher_from_maca_product() -> None:
@@ -313,6 +390,45 @@ def test_empirical_fisher_uses_single_prepass_for_token_weights() -> None:
     records = {record["name"]: record for record in meta["gptq"]["modules"]}
     assert records["model.language_model.layers.0.mlp.up_proj"]["samples"] > 0
     assert records["model.language_model.layers.0.mlp.down_proj"]["samples"] > 0
+
+
+def test_run_gptq_quantization_gptaq_collects_reference_inputs() -> None:
+    model = _TinyModel()
+
+    _quantized_model, meta = run_gptq_quantization(
+        model=model,
+        config={
+            "backend": "torch",
+            "method": "gptq",
+            "exclude_lm_head": True,
+            "include_module_patterns": ["model.language_model.*"],
+            "extra_weight_module_patterns": ["model.language_model.embed_tokens"],
+            "weights": {
+                "type": "int",
+                "n_bit": 4,
+                "symmetric": False,
+                "granularity": {"type": "block", "axis": 0, "block_size": 4},
+            },
+            "gptq": {
+                "blocksize": 4,
+                "percdamp": 0.01,
+                "hessian_device": "cpu",
+                "cache_device": "cpu",
+                "sequential_groups": True,
+                "variant": "gptaq",
+            },
+        },
+        calibration_batches=[{"input_ids": torch.tensor([[0, 1, 2, 3]])}],
+        device="cpu",
+    )
+
+    assert meta["gptq"]["qep"]["enabled"] is False
+    assert meta["gptq"]["qep"]["reference_layer_forwards"] == 0
+    assert meta["gptq"]["asymmetric_calibration"]["variant"] == "gptaq"
+    assert meta["gptq"]["asymmetric_calibration"]["reference_layer_forwards"] == 2
+    records = {record["name"]: record for record in meta["gptq"]["modules"]}
+    assert records["model.language_model.layers.0.mlp.up_proj"]["asymmetric_calibration"]["enabled"] is True
+    assert records["model.language_model.layers.0.mlp.down_proj"]["asymmetric_calibration"]["enabled"] is True
 
 
 def test_true_fisher_uses_single_prepass_for_token_weights() -> None:

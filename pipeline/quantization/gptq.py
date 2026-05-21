@@ -74,6 +74,21 @@ class _QEPConfig:
 
 
 @dataclass(frozen=True)
+class _AsymmetricCalibrationConfig:
+    variant: str = "gptq"
+    alpha: float = 0.25
+    rescomp_alpha: float = 0.25
+
+    @property
+    def enabled(self) -> bool:
+        return self.variant in {"gptaq", "gptaq_rescomp"}
+
+    @property
+    def rescomp_enabled(self) -> bool:
+        return self.variant == "gptaq_rescomp"
+
+
+@dataclass(frozen=True)
 class _LayerInputSample:
     hidden_state: torch.Tensor
     args_tail: tuple[Any, ...]
@@ -324,10 +339,19 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
         else f" + {fallback_rtn_backend}-fallback"
     )
     qep_cfg = _resolve_qep_config(gptq_cfg)
+    asym_cfg = _resolve_asymmetric_calibration_config(gptq_cfg)
     qep_text = "" if not qep_cfg.enabled else f" + qep(alpha={qep_cfg.alpha:g})"
+    asym_text = ""
+    if asym_cfg.variant == "gptaq":
+        asym_text = f" + gptaq(alpha={asym_cfg.alpha:g})"
+    elif asym_cfg.variant == "gptaq_rescomp":
+        asym_text = (
+            f" + gptaq(alpha={asym_cfg.alpha:g})"
+            f" + rescomp(alpha={asym_cfg.rescomp_alpha:g})"
+        )
     return (
         f"{bit_text}  |  GPTQ materialized layerwise "
-        f"{group_text}{act_order_text}{qep_text}{rtn_text}{fallback_text}"
+        f"{group_text}{act_order_text}{qep_text}{asym_text}{rtn_text}{fallback_text}"
     )
 
 
@@ -411,6 +435,7 @@ def run_gptq_quantization(
     rtn_backend = _resolve_rtn_backend(gptq_cfg)
     fallback_rtn_backend = _resolve_fallback_rtn_backend(gptq_cfg)
     qep_cfg = _resolve_qep_config(gptq_cfg)
+    asym_cfg = _resolve_asymmetric_calibration_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
     records: list[dict[str, Any]] = []
@@ -574,6 +599,14 @@ def run_gptq_quantization(
                     "reference": qep_cfg.reference,
                     "reference_layer_forwards": 0,
                 },
+                "asymmetric_calibration": {
+                    "variant": asym_cfg.variant,
+                    "enabled": asym_cfg.enabled,
+                    "alpha": asym_cfg.alpha,
+                    "rescomp_enabled": asym_cfg.rescomp_enabled,
+                    "rescomp_alpha": asym_cfg.rescomp_alpha,
+                    "reference_layer_forwards": 0,
+                },
                 "calibration_mode": "decoder_layer_cache",
                 "initial_decoder_input_captures": initial_capture_count,
                 "hessian_layer_forwards": 0,
@@ -607,7 +640,7 @@ def run_gptq_quantization(
         return model, meta
 
     hessian_forward_count = 0
-    qep_reference_forward_count = 0
+    reference_forward_count = 0
     propagation_forward_count = 0
     for layer_index, _layer in enumerate(log.progress(layers, "gptq layers")):
         layer_prefix = f"{layers_prefix}.{layer_index}"
@@ -617,7 +650,12 @@ def run_gptq_quantization(
             if name.startswith(layer_prefix + ".")
         }
         if layer_linears:
-            reference_layer = _make_qep_reference_layer(_layer, qep_cfg=qep_cfg, device=device)
+            reference_layer = _make_reference_layer(
+                _layer,
+                qep_cfg=qep_cfg,
+                asym_cfg=asym_cfg,
+                device=device,
+            )
             try:
                 for group_name, group_names in _ordered_layer_groups(
                     layer_prefix=layer_prefix,
@@ -644,15 +682,17 @@ def run_gptq_quantization(
                     )
                     hessian_forward_count += len(layer_samples)
                     if reference_layer is not None:
-                        qep_reference_forward_count += len(layer_samples)
+                        reference_forward_count += len(layer_samples)
                     for name in group_names:
                         module = layer_linears[name]
                         stats = collectors.get(name)
                         if stats is None or stats.hessian is None or stats.samples <= 0:
                             skipped.append({"name": name, "reason": "missing_hessian"})
                             continue
-                        if qep_cfg.enabled and stats.qep_cross is None:
-                            raise RuntimeError(f"QEP enabled but missing reference inputs for {name}.")
+                        if (qep_cfg.enabled or asym_cfg.enabled) and stats.qep_cross is None:
+                            raise RuntimeError(
+                                f"Reference calibration enabled but missing reference inputs for {name}."
+                            )
                         weight = module.weight
                         qweight, quant_info = quantize_weight_gptq(
                             weight,
@@ -665,6 +705,7 @@ def run_gptq_quantization(
                             mse=mse,
                             act_order=act_order,
                             qep_cfg=qep_cfg,
+                            asym_cfg=asym_cfg,
                             rtn_backend=rtn_backend,
                             k_cfg=k_cfg,
                         )
@@ -729,7 +770,15 @@ def run_gptq_quantization(
                 "enabled": qep_cfg.enabled,
                 "alpha": qep_cfg.alpha,
                 "reference": qep_cfg.reference,
-                "reference_layer_forwards": qep_reference_forward_count,
+                "reference_layer_forwards": reference_forward_count if qep_cfg.enabled else 0,
+            },
+            "asymmetric_calibration": {
+                "variant": asym_cfg.variant,
+                "enabled": asym_cfg.enabled,
+                "alpha": asym_cfg.alpha,
+                "rescomp_enabled": asym_cfg.rescomp_enabled,
+                "rescomp_alpha": asym_cfg.rescomp_alpha,
+                "reference_layer_forwards": reference_forward_count if asym_cfg.enabled else 0,
             },
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
@@ -776,10 +825,12 @@ def quantize_weight_gptq(
     mse: bool,
     act_order: bool = False,
     qep_cfg: _QEPConfig | None = None,
+    asym_cfg: _AsymmetricCalibrationConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     qep_cfg = qep_cfg or _QEPConfig()
+    asym_cfg = asym_cfg or _AsymmetricCalibrationConfig()
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
     symmetric = bool(weights_scheme.get("symmetric", True))
@@ -798,9 +849,17 @@ def quantize_weight_gptq(
                 "alpha": qep_cfg.alpha,
                 "reference": qep_cfg.reference,
             },
+            "asymmetric_calibration": {
+                "variant": asym_cfg.variant,
+                "enabled": False,
+                "alpha": asym_cfg.alpha,
+                "rescomp_enabled": False,
+                "rescomp_alpha": asym_cfg.rescomp_alpha,
+            },
         }
 
-    W = weight.detach().to(torch.float32).clone()
+    W_original = weight.detach().to(torch.float32).clone()
+    W = W_original.clone()
     H = (hessian.to(device=W.device, dtype=torch.float32) / max(float(samples), 1.0)).clone()
     if H.shape != (W.shape[1], W.shape[1]):
         raise ValueError(
@@ -813,6 +872,7 @@ def quantize_weight_gptq(
     if torch.any(dead):
         H[dead, dead] = 1.0
         W[:, dead] = 0.0
+        W_original[:, dead] = 0.0
     live_diag = torch.diag(H)
     damp = float(percdamp) * float(live_diag.mean().item())
 
@@ -843,6 +903,29 @@ def quantize_weight_gptq(
         )
         del delta_qep
 
+    asym_info: dict[str, Any] = {
+        "variant": asym_cfg.variant,
+        "enabled": asym_cfg.enabled,
+        "alpha": asym_cfg.alpha,
+        "rescomp_enabled": asym_cfg.rescomp_enabled,
+        "rescomp_alpha": asym_cfg.rescomp_alpha,
+    }
+    gptaq_cross: torch.Tensor | None = None
+    if asym_cfg.enabled:
+        if qep_cross is None:
+            raise RuntimeError("GPTAQ enabled but reference cross-stats are missing.")
+        gptaq_cross = (
+            qep_cross.to(device=W.device, dtype=torch.float32) / max(float(samples), 1.0)
+        ).clone()
+        if gptaq_cross.shape != H.shape:
+            raise ValueError(
+                "GPTAQ cross-stat shape mismatch: "
+                f"got {tuple(gptaq_cross.shape)}, expected {tuple(H.shape)}."
+            )
+        if torch.any(dead):
+            gptaq_cross[dead, :] = 0.0
+            gptaq_cross[:, dead] = 0.0
+
     act_order_columns = int(W.shape[1]) if act_order else 0
     inverse_perm: torch.Tensor | None = None
     if act_order:
@@ -853,12 +936,35 @@ def quantize_weight_gptq(
         natural = torch.arange(perm.numel(), device=perm.device)
         if not torch.equal(perm, natural):
             W = W[:, perm].contiguous()
+            W_original = W_original[:, perm].contiguous()
             H = H[perm][:, perm].contiguous()
+            if gptaq_cross is not None:
+                gptaq_cross = gptaq_cross[perm][:, perm].contiguous()
             inverse_perm = torch.empty_like(perm)
             inverse_perm[perm] = natural
             act_order_columns = int(perm.numel())
 
     Hinv = _inverse_hessian_cholesky(H, damp)
+    gptaq_p1: torch.Tensor | None = None
+    rescomp_p2: torch.Tensor | None = None
+    if asym_cfg.enabled:
+        if gptaq_cross is None:
+            raise RuntimeError("GPTAQ enabled but normalized cross-stat is missing.")
+        gptaq_p1, rescomp_p2 = _asymmetric_calibration_matrices(
+            hessian=H,
+            hessian_inverse_chol=Hinv,
+            drift_cross=gptaq_cross,
+            alpha=asym_cfg.alpha,
+            rescomp_alpha=asym_cfg.rescomp_alpha,
+            rescomp=asym_cfg.rescomp_enabled,
+        )
+        asym_info.update(
+            {
+                "p1_norm": float(gptaq_p1.norm().item()),
+                "p2_norm": float(rescomp_p2.norm().item()) if rescomp_p2 is not None else 0.0,
+                "cross_norm": float(gptaq_cross.norm().item()),
+            }
+        )
 
     quantizer = _make_quantizer(
         weight=W,
@@ -872,6 +978,9 @@ def quantize_weight_gptq(
         quantizer=quantizer,
         hessian_inverse_chol=Hinv,
         blocksize=blocksize,
+        gptaq_p1=gptaq_p1,
+        rescomp_p2=rescomp_p2,
+        original_weight=W_original if rescomp_p2 is not None else None,
     )
     if inverse_perm is not None:
         quantized = quantized[:, inverse_perm].contiguous()
@@ -894,6 +1003,7 @@ def quantize_weight_gptq(
         "act_order_columns": act_order_columns,
         "rtn_backend": resolved_rtn_backend,
         "qep": qep_info,
+        "asymmetric_calibration": asym_info,
     }
 
 
@@ -980,6 +1090,52 @@ def _resolve_qep_config(gptq_cfg: dict[str, Any]) -> _QEPConfig:
     if reference not in {"layer_fp"}:
         raise ValueError(f"Unsupported gptq.qep.reference: {reference!r}")
     return _QEPConfig(alpha=alpha, reference=reference)
+
+
+def _resolve_asymmetric_calibration_config(gptq_cfg: dict[str, Any]) -> _AsymmetricCalibrationConfig:
+    raw_variant = gptq_cfg.get(
+        "variant",
+        gptq_cfg.get("asymmetric_calibration", gptq_cfg.get("calibration_variant", "gptq")),
+    )
+    if isinstance(raw_variant, dict):
+        cfg = dict(raw_variant)
+        raw_variant = cfg.get("variant", cfg.get("mode", "gptaq" if cfg.get("enabled") else "gptq"))
+    else:
+        cfg = dict(gptq_cfg.get("gptaq") or {})
+    variant = str(raw_variant or "gptq").lower().replace("-", "_").replace("+", "_")
+    aliases = {
+        "baseline": "gptq",
+        "none": "gptq",
+        "false": "gptq",
+        "0": "gptq",
+        "true": "gptaq",
+        "1": "gptaq",
+        "aq": "gptaq",
+        "asymmetric": "gptaq",
+        "asymmetric_calibration": "gptaq",
+        "gptqv2": "gptaq",
+        "gptq_v2": "gptaq",
+        "gptaq_rescomp": "gptaq_rescomp",
+        "gptaq_res_comp": "gptaq_rescomp",
+        "gptaq_residual_compensation": "gptaq_rescomp",
+        "rescomp": "gptaq_rescomp",
+        "gptaq_ours": "gptaq_rescomp",
+    }
+    variant = aliases.get(variant, variant)
+    if variant not in {"gptq", "gptaq", "gptaq_rescomp"}:
+        raise ValueError(
+            f"Unsupported gptq.variant: {raw_variant!r}. "
+            "Use gptq, gptaq, or gptaq_rescomp."
+        )
+    alpha = float(gptq_cfg.get("gptaq_alpha", cfg.get("alpha", 0.25)))
+    rescomp_alpha = float(
+        gptq_cfg.get("rescomp_alpha", cfg.get("rescomp_alpha", cfg.get("cae_alpha", alpha)))
+    )
+    return _AsymmetricCalibrationConfig(
+        variant=variant,
+        alpha=alpha,
+        rescomp_alpha=rescomp_alpha,
+    )
 
 
 def _resolve_fisher_weight_config(
@@ -1085,6 +1241,9 @@ def _gptq_quantize_with_params(
     quantizer: _WeightQuantizer,
     hessian_inverse_chol: torch.Tensor,
     blocksize: int,
+    gptaq_p1: torch.Tensor | None = None,
+    rescomp_p2: torch.Tensor | None = None,
+    original_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     columns = W.shape[1]
     row_count = W.shape[0]
@@ -1094,18 +1253,31 @@ def _gptq_quantize_with_params(
 
     Q = torch.zeros_like(W)
     W_work = W.clone()
+    W_original = (
+        original_weight.to(device=W.device, dtype=torch.float32).clone()
+        if original_weight is not None
+        else None
+    )
     Hinv = hessian_inverse_chol.to(device=W.device, dtype=torch.float32)
+    P1 = gptaq_p1.to(device=W.device, dtype=torch.float32) if gptaq_p1 is not None else None
+    P2 = rescomp_p2.to(device=W.device, dtype=torch.float32) if rescomp_p2 is not None else None
+    if P2 is not None and W_original is None:
+        raise ValueError("rescomp_p2 requires original_weight.")
     for i1 in range(0, columns, blocksize):
         i2 = min(i1 + blocksize, columns)
         count = i2 - i1
         W1 = W_work[:, i1:i2].clone()
+        W0_1 = W_original[:, i1:i2].clone() if W_original is not None else None
         Q1 = torch.zeros_like(W1)
         Err1 = torch.zeros_like(W1)
         Hinv1 = Hinv[i1:i2, i1:i2]
+        P1_1 = P1[i1:i2, i1:i2] if P1 is not None else None
+        P2_1 = P2[i1:i2, i1:i2] if P2 is not None else None
 
         for i in range(count):
             col_idx = i1 + i
-            w = W1[:, i]
+            w = W1[:, i].clone()
+            w0 = W0_1[:, i] if W0_1 is not None else None
             d = Hinv1[i, i].clamp_min(1.0e-12)
             q = _quantize_column_with_params(
                 quantizer,
@@ -1118,11 +1290,50 @@ def _gptq_quantize_with_params(
             Q1[:, i] = q
             err1 = (w - q) / d
             W1[:, i:] -= err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
+            if P1_1 is not None:
+                W1[:, i:] += w.unsqueeze(1).matmul(P1_1[i, i:].unsqueeze(0))
+            if P2_1 is not None:
+                if w0 is None:
+                    raise AssertionError("internal error: missing original ResComp column")
+                W1[:, i:] += (w0 - w).unsqueeze(1).matmul(P2_1[i, i:].unsqueeze(0))
             Err1[:, i] = err1
 
         Q[:, i1:i2] = Q1
-        W_work[:, i2:] -= Err1.matmul(Hinv[i1:i2, i2:])
+        if i2 < columns:
+            W_work[:, i2:] -= Err1.matmul(Hinv[i1:i2, i2:])
+            if P1 is not None:
+                W_work[:, i2:] += W1.matmul(P1[i1:i2, i2:])
+            if P2 is not None:
+                if W_original is None:
+                    raise AssertionError("internal error: missing original ResComp block")
+                W_work[:, i2:] += (W_original[:, i1:i2] - W1).matmul(P2[i1:i2, i2:])
     return Q
+
+
+def _asymmetric_calibration_matrices(
+    *,
+    hessian: torch.Tensor,
+    hessian_inverse_chol: torch.Tensor,
+    drift_cross: torch.Tensor,
+    alpha: float,
+    rescomp_alpha: float,
+    rescomp: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    Hinv = hessian_inverse_chol.to(dtype=torch.float32)
+    drift = drift_cross.to(device=Hinv.device, dtype=torch.float32)
+    if drift.shape != Hinv.shape:
+        raise ValueError(
+            "GPTAQ drift-cross shape mismatch: "
+            f"got {tuple(drift.shape)}, expected {tuple(Hinv.shape)}."
+        )
+    p1 = (drift.matmul(Hinv.t())).triu(diagonal=1).matmul(Hinv)
+    p1.mul_(float(alpha))
+    if not rescomp:
+        return p1, None
+    base = hessian.to(device=Hinv.device, dtype=torch.float32) + drift
+    p2 = (base.matmul(Hinv.t())).triu(diagonal=1).matmul(Hinv)
+    p2.mul_(float(rescomp_alpha))
+    return p1, p2
 
 
 def _compute_qep_delta(
@@ -1284,13 +1495,14 @@ def _capture_decoder_inputs(
     return samples
 
 
-def _make_qep_reference_layer(
+def _make_reference_layer(
     layer: torch.nn.Module,
     *,
     qep_cfg: _QEPConfig,
+    asym_cfg: _AsymmetricCalibrationConfig,
     device: str,
 ) -> torch.nn.Module | None:
-    if not qep_cfg.enabled:
+    if not qep_cfg.enabled and not asym_cfg.enabled:
         return None
     reference_layer = copy.deepcopy(layer).to(device)
     reference_layer.eval()
