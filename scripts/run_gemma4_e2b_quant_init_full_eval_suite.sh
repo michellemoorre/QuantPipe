@@ -93,6 +93,16 @@ unsloth_configs = {
         "load_name": "gemma4_e2b_it_gguf_ud_iq3_xxs_hf",
         "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-UD-IQ3_XXS.bfloat16.pt",
     },
+    "q4_k_m": {
+        "tag": "unsloth_q4_k_m",
+        "load_name": "gemma4_e2b_it_gguf_q4_k_m_hf",
+        "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-Q4_K_M.bfloat16.pt",
+    },
+    "ud_q4_k_xl": {
+        "tag": "unsloth_ud_q4_k_xl",
+        "load_name": "gemma4_e2b_it_gguf_ud_q4_k_xl_hf",
+        "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-UD-Q4_K_XL.bfloat16.pt",
+    },
 }
 
 unknown_variants = sorted(set(variants).difference(variant_configs))
