@@ -105,6 +105,15 @@ class _OBRQuantCorrectionConfig:
 
 
 @dataclass(frozen=True)
+class _OBRQuantOrderConfig:
+    enabled: bool = False
+    alpha: float = 0.5
+    superblock_size: int = 0
+    selection: str = "hessian_error"
+    direction: str = "high_first"
+
+
+@dataclass(frozen=True)
 class _LayerInputSample:
     hidden_state: torch.Tensor
     args_tail: tuple[Any, ...]
@@ -365,6 +374,13 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
             f" + gptaq(alpha={asym_cfg.alpha:g})"
             f" + rescomp(alpha={asym_cfg.rescomp_alpha:g})"
         )
+    obr_order_cfg = _resolve_obr_quant_order_config(gptq_cfg)
+    obr_order_text = ""
+    if obr_order_cfg.enabled:
+        obr_order_text = (
+            f" + obr-order(alpha={obr_order_cfg.alpha:g},"
+            f" {obr_order_cfg.direction})"
+        )
     obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
     obr_quant_text = ""
     if obr_quant_cfg.enabled:
@@ -375,7 +391,7 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
     return (
         f"{bit_text}  |  GPTQ materialized layerwise "
         f"{group_text}{act_order_text}{qep_text}{asym_text}"
-        f"{obr_quant_text}{rtn_text}{fallback_text}"
+        f"{obr_order_text}{obr_quant_text}{rtn_text}{fallback_text}"
     )
 
 
@@ -460,6 +476,7 @@ def run_gptq_quantization(
     fallback_rtn_backend = _resolve_fallback_rtn_backend(gptq_cfg)
     qep_cfg = _resolve_qep_config(gptq_cfg)
     asym_cfg = _resolve_asymmetric_calibration_config(gptq_cfg)
+    obr_order_cfg = _resolve_obr_quant_order_config(gptq_cfg)
     obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
@@ -638,6 +655,13 @@ def run_gptq_quantization(
                     else "none",
                     "reference_layer_forwards": 0,
                 },
+                "obr_quant_order": {
+                    "enabled": obr_order_cfg.enabled,
+                    "alpha": obr_order_cfg.alpha,
+                    "superblock_size": obr_order_cfg.superblock_size,
+                    "selection": obr_order_cfg.selection,
+                    "direction": obr_order_cfg.direction,
+                },
                 "obr_quant_correction": {
                     "enabled": obr_quant_cfg.enabled,
                     "alpha": obr_quant_cfg.alpha,
@@ -747,6 +771,7 @@ def run_gptq_quantization(
                             act_order=act_order,
                             qep_cfg=qep_cfg,
                             asym_cfg=asym_cfg,
+                            obr_order_cfg=obr_order_cfg,
                             obr_quant_cfg=obr_quant_cfg,
                             rtn_backend=rtn_backend,
                             k_cfg=k_cfg,
@@ -828,6 +853,13 @@ def run_gptq_quantization(
                 else "none",
                 "reference_layer_forwards": reference_forward_count if asym_cfg.enabled else 0,
             },
+            "obr_quant_order": {
+                "enabled": obr_order_cfg.enabled,
+                "alpha": obr_order_cfg.alpha,
+                "superblock_size": obr_order_cfg.superblock_size,
+                "selection": obr_order_cfg.selection,
+                "direction": obr_order_cfg.direction,
+            },
             "obr_quant_correction": {
                 "enabled": obr_quant_cfg.enabled,
                 "alpha": obr_quant_cfg.alpha,
@@ -884,12 +916,14 @@ def quantize_weight_gptq(
     act_order: bool = False,
     qep_cfg: _QEPConfig | None = None,
     asym_cfg: _AsymmetricCalibrationConfig | None = None,
+    obr_order_cfg: _OBRQuantOrderConfig | None = None,
     obr_quant_cfg: _OBRQuantCorrectionConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     qep_cfg = qep_cfg or _QEPConfig()
     asym_cfg = asym_cfg or _AsymmetricCalibrationConfig()
+    obr_order_cfg = obr_order_cfg or _OBRQuantOrderConfig()
     obr_quant_cfg = obr_quant_cfg or _OBRQuantCorrectionConfig()
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
@@ -916,6 +950,11 @@ def quantize_weight_gptq(
                 "rescomp_enabled": False,
                 "rescomp_alpha": asym_cfg.rescomp_alpha,
                 "rescomp_mode": "none",
+            },
+            "obr_quant_order": {
+                "enabled": obr_order_cfg.enabled,
+                "applied": False,
+                "reason": "bits>=16",
             },
             "obr_quant_correction": {
                 "enabled": obr_quant_cfg.enabled,
@@ -995,23 +1034,40 @@ def quantize_weight_gptq(
             gptaq_cross[dead, :] = 0.0
             gptaq_cross[:, dead] = 0.0
 
+    natural_order = torch.arange(W.shape[1], device=W.device)
+    column_order = natural_order
     act_order_columns = int(W.shape[1]) if act_order else 0
-    inverse_perm: torch.Tensor | None = None
     if act_order:
         order_diag = live_diag.to(device=W.device, dtype=torch.float32).clone()
         if torch.any(dead):
             order_diag[dead.to(device=W.device)] = -float("inf")
         perm = torch.argsort(order_diag, descending=True)
-        natural = torch.arange(perm.numel(), device=perm.device)
-        if not torch.equal(perm, natural):
+        if not torch.equal(perm, natural_order):
             W = W[:, perm].contiguous()
             W_original = W_original[:, perm].contiguous()
             H = H[perm][:, perm].contiguous()
             if gptaq_cross is not None:
                 gptaq_cross = gptaq_cross[perm][:, perm].contiguous()
-            inverse_perm = torch.empty_like(perm)
-            inverse_perm[perm] = natural
+            column_order = column_order[perm]
             act_order_columns = int(perm.numel())
+
+    obr_order_perm, obr_order_info = _build_obr_quant_order_perm(
+        W,
+        hessian=H,
+        n_bit=n_bit,
+        symmetric=symmetric,
+        block_size=block_size,
+        mse=mse,
+        k_cfg=k_cfg or {},
+        config=obr_order_cfg,
+    )
+    if obr_order_perm is not None:
+        W = W[:, obr_order_perm].contiguous()
+        W_original = W_original[:, obr_order_perm].contiguous()
+        H = H[obr_order_perm][:, obr_order_perm].contiguous()
+        if gptaq_cross is not None:
+            gptaq_cross = gptaq_cross[obr_order_perm][:, obr_order_perm].contiguous()
+        column_order = column_order[obr_order_perm]
 
     Hinv = _inverse_hessian_cholesky(H, damp)
     gptaq_p1: torch.Tensor | None = None
@@ -1069,7 +1125,9 @@ def quantize_weight_gptq(
         k_cfg=k_cfg or {},
         config=obr_quant_cfg,
     )
-    if inverse_perm is not None:
+    if not torch.equal(column_order, natural_order):
+        inverse_perm = torch.empty_like(column_order)
+        inverse_perm[column_order] = natural_order
         quantized = quantized[:, inverse_perm].contiguous()
     resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
     if resolved_rtn_backend == "llama_k":
@@ -1091,6 +1149,7 @@ def quantize_weight_gptq(
         "rtn_backend": resolved_rtn_backend,
         "qep": qep_info,
         "asymmetric_calibration": asym_info,
+        "obr_quant_order": obr_order_info,
         "gptq_param_quantization": param_quant_info,
         "obr_quant_correction": obr_quant_info,
     }
@@ -1291,6 +1350,61 @@ def _resolve_obr_quant_correction_config(gptq_cfg: dict[str, Any]) -> _OBRQuantC
         selection=selection,
         sign=sign,
         accept_only_improved=accept_only_improved,
+    )
+
+
+def _resolve_obr_quant_order_config(gptq_cfg: dict[str, Any]) -> _OBRQuantOrderConfig:
+    raw = gptq_cfg.get("obr_quant_order", {})
+    if isinstance(raw, bool):
+        cfg: dict[str, Any] = {"enabled": raw}
+    else:
+        cfg = dict(raw or {})
+    enabled = bool(cfg.get("enabled", False))
+    alpha = float(cfg.get("alpha", cfg.get("evict_fraction", cfg.get("hard_fraction", 0.5))))
+    superblock_size = int(cfg.get("superblock_size", cfg.get("window_size", 0)) or 0)
+    selection = str(cfg.get("selection", cfg.get("score", "hessian_error"))).lower()
+    direction = str(cfg.get("direction", cfg.get("order", "high_first"))).lower()
+
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"gptq.obr_quant_order.alpha must be in (0, 1), got {alpha}.")
+    if superblock_size < 0:
+        raise ValueError(
+            "gptq.obr_quant_order.superblock_size must be non-negative, "
+            f"got {superblock_size}."
+        )
+    selection_aliases = {
+        "error": "hessian_error",
+        "weighted_error": "hessian_error",
+        "hessian": "hessian_error",
+        "mse": "mse",
+        "first": "first",
+    }
+    selection = selection_aliases.get(selection, selection)
+    if selection not in {"hessian_error", "mse", "first"}:
+        raise ValueError(
+            "Unsupported gptq.obr_quant_order.selection: "
+            f"{selection!r}. Use hessian_error, mse, or first."
+        )
+    direction_aliases = {
+        "hard_first": "high_first",
+        "bad_first": "high_first",
+        "high": "high_first",
+        "easy_first": "low_first",
+        "good_first": "low_first",
+        "low": "low_first",
+    }
+    direction = direction_aliases.get(direction, direction)
+    if direction not in {"high_first", "low_first"}:
+        raise ValueError(
+            f"Unsupported gptq.obr_quant_order.direction: {direction!r}. "
+            "Use high_first or low_first."
+        )
+    return _OBRQuantOrderConfig(
+        enabled=enabled,
+        alpha=alpha,
+        superblock_size=superblock_size,
+        selection=selection,
+        direction=direction,
     )
 
 
@@ -1651,6 +1765,122 @@ def _apply_obr_quant_correction(
         }
     )
     return current.to(dtype=quantized.dtype), info
+
+
+def _build_obr_quant_order_perm(
+    W: torch.Tensor,
+    *,
+    hessian: torch.Tensor,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    mse: bool,
+    k_cfg: dict[str, Any],
+    config: _OBRQuantOrderConfig,
+) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    info: dict[str, Any] = {
+        "enabled": config.enabled,
+        "applied": False,
+        "alpha": config.alpha,
+        "superblock_size": config.superblock_size,
+        "selection": config.selection,
+        "direction": config.direction,
+    }
+    if not config.enabled:
+        return None, info
+    if n_bit >= 16:
+        info["reason"] = "bits>=16"
+        return None, info
+    if block_size <= 0:
+        info["reason"] = "ungrouped_quantization"
+        return None, info
+    columns = int(W.shape[1])
+    if columns % block_size != 0:
+        raise ValueError(
+            "OBR quant order requires in_features divisible by group size, "
+            f"got {columns}/{block_size}."
+        )
+    superblock_size = int(
+        config.superblock_size
+        or k_cfg.get("superblock_size", 256)
+        or 256
+    )
+    if superblock_size <= 0:
+        raise ValueError(
+            f"gptq.obr_quant_order.superblock_size must be positive, got {superblock_size}."
+        )
+    if superblock_size % block_size != 0:
+        raise ValueError(
+            "OBR quant order superblock_size must be divisible by group size, "
+            f"got {superblock_size}/{block_size}."
+        )
+    if columns % superblock_size != 0:
+        raise ValueError(
+            "OBR quant order requires in_features divisible by superblock size, "
+            f"got {columns}/{superblock_size}."
+        )
+    groups_per_super = superblock_size // block_size
+    if groups_per_super < 2:
+        info["reason"] = "groups_per_super<2"
+        return None, info
+
+    hdiag = torch.diag(hessian).clamp_min(0).to(device=W.device, dtype=torch.float32)
+    quantized_probe: torch.Tensor | None = None
+    if config.selection != "first":
+        quantized_probe = _requantize_weight_with_gptq_format(
+            W,
+            n_bit=n_bit,
+            symmetric=symmetric,
+            block_size=block_size,
+            mse=mse,
+            k_cfg=k_cfg,
+        ).to(dtype=torch.float32)
+
+    pieces: list[torch.Tensor] = []
+    evict_groups_total = 0
+    retain_groups_total = 0
+    changed_superblocks = 0
+    for start in range(0, columns, superblock_size):
+        groups = superblock_size // block_size
+        evict_count = int(round(float(config.alpha) * groups))
+        evict_count = min(max(evict_count, 1), groups - 1)
+        group_ids = torch.arange(groups, device=W.device)
+        if config.selection == "first":
+            evict_local = group_ids[:evict_count]
+        else:
+            assert quantized_probe is not None
+            block = slice(start, start + superblock_size)
+            group_scores = _obr_quant_group_scores(
+                W[:, block],
+                quantized_probe[:, block],
+                hdiag[block],
+                group_size=block_size,
+                selection=config.selection,
+            )
+            largest = config.direction == "high_first"
+            evict_local = torch.topk(group_scores, k=evict_count, largest=largest).indices
+        evict_mask = torch.zeros(groups, device=W.device, dtype=torch.bool)
+        evict_mask[evict_local] = True
+        retain_local = group_ids[~evict_mask]
+        ordered_groups = torch.cat([evict_local, retain_local], dim=0)
+        if not torch.equal(ordered_groups, group_ids):
+            changed_superblocks += 1
+        pieces.append(_expand_group_columns(ordered_groups, group_size=block_size, offset=start))
+        evict_groups_total += int(evict_local.numel())
+        retain_groups_total += int(retain_local.numel())
+    perm = torch.cat(pieces, dim=0)
+    info.update(
+        {
+            "applied": True,
+            "group_size": block_size,
+            "superblock_size": superblock_size,
+            "groups_per_super": groups_per_super,
+            "evict_groups_total": evict_groups_total,
+            "retain_groups_total": retain_groups_total,
+            "changed_superblocks": changed_superblocks,
+        }
+    )
+    return perm, info
 
 
 def _build_obr_quant_correction_target(
