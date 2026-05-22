@@ -120,7 +120,7 @@ def _load_down_weight(*, model_id: str, layer: int, device: str) -> torch.Tensor
         torch_dtype=torch.bfloat16,
         token=token,
     )
-    layers = model.language_model.layers
+    layers = _resolve_decoder_layers(model)
     if layer < 0 or layer >= len(layers):
         raise ValueError(f"Layer {layer} is outside [0, {len(layers) - 1}].")
     down = layers[layer].mlp.down_proj
@@ -129,6 +129,24 @@ def _load_down_weight(*, model_id: str, layer: int, device: str) -> torch.Tensor
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
     return W
+
+
+def _resolve_decoder_layers(model: Any) -> list[Any]:
+    for prefix in (
+        "model.language_model.layers",
+        "language_model.layers",
+        "model.layers",
+        "layers",
+    ):
+        try:
+            current: Any = model
+            for part in prefix.split("."):
+                current = getattr(current, part)
+        except AttributeError:
+            continue
+        if isinstance(current, (list, tuple, torch.nn.ModuleList)):
+            return list(current)
+    raise ValueError("Could not resolve decoder layers from the loaded model.")
 
 
 def _build_candidate_orders(W: torch.Tensor, *, group_size: int, seed: int) -> dict[str, torch.Tensor]:
@@ -447,4 +465,3 @@ def _print_table(rows: list[dict[str, Any]]) -> None:
 
 if __name__ == "__main__":
     main()
-
