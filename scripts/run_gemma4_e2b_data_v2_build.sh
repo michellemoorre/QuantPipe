@@ -43,7 +43,8 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2
 MODEL_ID="${MODEL_ID:-google/gemma-4-E2B-it}"
 TOKENIZER_ID="${TOKENIZER_ID:-${MODEL_ID}}"
 SEED="${SEED:-42}"
-BOS_COUNT="${BOS_COUNT:-64}"
+BOS_COUNT="${BOS_COUNT:-24}"
+BOS_MAX_NEW_TOKENS="${BOS_MAX_NEW_TOKENS:-768}"
 SYNTHETIC_DOMAIN_COUNT="${SYNTHETIC_DOMAIN_COUNT:-1024}"
 
 mkdir -p "${OUTPUT_ROOT}/dist_proxy"
@@ -70,7 +71,7 @@ mkdir -p "${OUTPUT_ROOT}/train"
   --allow-source-failures \
   --synthetic-domain-count "${SYNTHETIC_DOMAIN_COUNT}" \
   --bos-count "${BOS_COUNT}" \
-  --bos-max-new-tokens 1536 \
+  --bos-max-new-tokens "${BOS_MAX_NEW_TOKENS}" \
   --chimera-count 256 \
   --random-counts 256,512 \
   --logdet-count 256 \
