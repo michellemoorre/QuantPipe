@@ -78,6 +78,7 @@ class _AsymmetricCalibrationConfig:
     variant: str = "gptq"
     alpha: float = 0.25
     rescomp_alpha: float = 0.25
+    rescomp_mode: str = "auto"
 
     @property
     def enabled(self) -> bool:
@@ -605,6 +606,12 @@ def run_gptq_quantization(
                     "alpha": asym_cfg.alpha,
                     "rescomp_enabled": asym_cfg.rescomp_enabled,
                     "rescomp_alpha": asym_cfg.rescomp_alpha,
+                    "rescomp_mode": _resolve_rescomp_update_mode(
+                        asym_cfg.rescomp_mode,
+                        int(weights_cfg["n_bit"]),
+                    )
+                    if asym_cfg.rescomp_enabled
+                    else "none",
                     "reference_layer_forwards": 0,
                 },
                 "calibration_mode": "decoder_layer_cache",
@@ -778,6 +785,12 @@ def run_gptq_quantization(
                 "alpha": asym_cfg.alpha,
                 "rescomp_enabled": asym_cfg.rescomp_enabled,
                 "rescomp_alpha": asym_cfg.rescomp_alpha,
+                "rescomp_mode": _resolve_rescomp_update_mode(
+                    asym_cfg.rescomp_mode,
+                    int(weights_cfg["n_bit"]),
+                )
+                if asym_cfg.rescomp_enabled
+                else "none",
                 "reference_layer_forwards": reference_forward_count if asym_cfg.enabled else 0,
             },
             "calibration_mode": "decoder_layer_cache",
@@ -855,6 +868,7 @@ def quantize_weight_gptq(
                 "alpha": asym_cfg.alpha,
                 "rescomp_enabled": False,
                 "rescomp_alpha": asym_cfg.rescomp_alpha,
+                "rescomp_mode": "none",
             },
         }
 
@@ -909,6 +923,9 @@ def quantize_weight_gptq(
         "alpha": asym_cfg.alpha,
         "rescomp_enabled": asym_cfg.rescomp_enabled,
         "rescomp_alpha": asym_cfg.rescomp_alpha,
+        "rescomp_mode": _resolve_rescomp_update_mode(asym_cfg.rescomp_mode, n_bit)
+        if asym_cfg.rescomp_enabled
+        else "none",
     }
     gptaq_cross: torch.Tensor | None = None
     if asym_cfg.enabled:
@@ -981,6 +998,7 @@ def quantize_weight_gptq(
         gptaq_p1=gptaq_p1,
         rescomp_p2=rescomp_p2,
         original_weight=W_original if rescomp_p2 is not None else None,
+        rescomp_mode=asym_cfg.rescomp_mode,
     )
     if inverse_perm is not None:
         quantized = quantized[:, inverse_perm].contiguous()
@@ -1135,6 +1153,7 @@ def _resolve_asymmetric_calibration_config(gptq_cfg: dict[str, Any]) -> _Asymmet
         variant=variant,
         alpha=alpha,
         rescomp_alpha=rescomp_alpha,
+        rescomp_mode=str(gptq_cfg.get("rescomp_mode", cfg.get("rescomp_mode", "auto"))),
     )
 
 
@@ -1244,6 +1263,7 @@ def _gptq_quantize_with_params(
     gptaq_p1: torch.Tensor | None = None,
     rescomp_p2: torch.Tensor | None = None,
     original_weight: torch.Tensor | None = None,
+    rescomp_mode: str = "auto",
 ) -> torch.Tensor:
     columns = W.shape[1]
     row_count = W.shape[0]
@@ -1263,6 +1283,9 @@ def _gptq_quantize_with_params(
     P2 = rescomp_p2.to(device=W.device, dtype=torch.float32) if rescomp_p2 is not None else None
     if P2 is not None and W_original is None:
         raise ValueError("rescomp_p2 requires original_weight.")
+    resolved_rescomp_mode = (
+        _resolve_rescomp_update_mode(rescomp_mode, quantizer.bits) if P2 is not None else "none"
+    )
     for i1 in range(0, columns, blocksize):
         i2 = min(i1 + blocksize, columns)
         count = i2 - i1
@@ -1289,25 +1312,92 @@ def _gptq_quantize_with_params(
             )
             Q1[:, i] = q
             err1 = (w - q) / d
-            W1[:, i:] -= err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
-            if P1_1 is not None:
-                W1[:, i:] += w.unsqueeze(1).matmul(P1_1[i, i:].unsqueeze(0))
-            if P2_1 is not None:
-                if w0 is None:
-                    raise AssertionError("internal error: missing original ResComp column")
-                W1[:, i:] += (w0 - w).unsqueeze(1).matmul(P2_1[i, i:].unsqueeze(0))
+            if resolved_rescomp_mode == "allw":
+                if i + 1 < count:
+                    W1[:, i + 1 :] -= err1.unsqueeze(1).matmul(
+                        Hinv1[i, i + 1 :].unsqueeze(0)
+                    )
+                    if P1_1 is not None:
+                        W1[:, i + 1 :] += w.unsqueeze(1).matmul(
+                            P1_1[i, i + 1 :].unsqueeze(0)
+                        )
+                    if P2_1 is not None:
+                        if w0 is None:
+                            raise AssertionError("internal error: missing original ResComp column")
+                        W1[:, i + 1 :] += (w0 - w).unsqueeze(1).matmul(
+                            P2_1[i, i + 1 :].unsqueeze(0)
+                        )
+            else:
+                W1[:, i:] -= err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
+                if P1_1 is not None:
+                    W1[:, i:] += w.unsqueeze(1).matmul(P1_1[i, i:].unsqueeze(0))
+                if P2_1 is not None:
+                    if w0 is None:
+                        raise AssertionError("internal error: missing original ResComp column")
+                    W1[:, i:] += (w0 - w).unsqueeze(1).matmul(P2_1[i, i:].unsqueeze(0))
             Err1[:, i] = err1
 
         Q[:, i1:i2] = Q1
         if i2 < columns:
             W_work[:, i2:] -= Err1.matmul(Hinv[i1:i2, i2:])
+            compensated_block = W1
+            if resolved_rescomp_mode == "allw":
+                compensated_block = _clamp_weight_block_to_quant_bounds(
+                    W1,
+                    quantizer=quantizer,
+                    scale_matrix=scale_matrix,
+                    zero_matrix=zero_matrix,
+                    col_start=i1,
+                    col_end=i2,
+                )
             if P1 is not None:
-                W_work[:, i2:] += W1.matmul(P1[i1:i2, i2:])
+                W_work[:, i2:] += compensated_block.matmul(P1[i1:i2, i2:])
             if P2 is not None:
                 if W_original is None:
                     raise AssertionError("internal error: missing original ResComp block")
-                W_work[:, i2:] += (W_original[:, i1:i2] - W1).matmul(P2[i1:i2, i2:])
+                W_work[:, i2:] += (W_original[:, i1:i2] - compensated_block).matmul(
+                    P2[i1:i2, i2:]
+                )
     return Q
+
+
+def _resolve_rescomp_update_mode(mode: str, bits: int) -> str:
+    value = str(mode or "auto").lower().replace("-", "_")
+    aliases = {
+        "reference": "auto",
+        "ref": "auto",
+        "rescomp": "auto",
+        "original": "org",
+        "gptaq": "org",
+        "all_w": "allw",
+    }
+    value = aliases.get(value, value)
+    if value == "auto":
+        return "org" if int(bits) == 2 else "allw"
+    if value not in {"org", "allw"}:
+        raise ValueError(f"Unsupported ResComp update mode: {mode!r}. Use auto, org, or allw.")
+    return value
+
+
+def _clamp_weight_block_to_quant_bounds(
+    W: torch.Tensor,
+    *,
+    quantizer: _WeightQuantizer,
+    scale_matrix: torch.Tensor,
+    zero_matrix: torch.Tensor,
+    col_start: int,
+    col_end: int,
+) -> torch.Tensor:
+    scale = _column_param_slice(scale_matrix, col_start, col_end)
+    maxq = quantizer.maxq.to(device=W.device, dtype=W.dtype)
+    if quantizer.sym:
+        lower = (-(maxq + 1) * scale).to(dtype=W.dtype)
+        upper = (maxq * scale).to(dtype=W.dtype)
+    else:
+        zero = _column_param_slice(zero_matrix, col_start, col_end)
+        lower = ((0 - zero) * scale).to(dtype=W.dtype)
+        upper = ((maxq - zero) * scale).to(dtype=W.dtype)
+    return torch.minimum(torch.maximum(W, lower), upper)
 
 
 def _asymmetric_calibration_matrices(
@@ -1407,6 +1497,12 @@ def _column_param(param_matrix: torch.Tensor, col_idx: int) -> torch.Tensor:
     if param_matrix.shape[1] == 1:
         return param_matrix[:, 0]
     return param_matrix[:, col_idx]
+
+
+def _column_param_slice(param_matrix: torch.Tensor, col_start: int, col_end: int) -> torch.Tensor:
+    if param_matrix.shape[1] == 1:
+        return param_matrix[:, :1].expand(-1, col_end - col_start)
+    return param_matrix[:, col_start:col_end]
 
 
 def _capture_decoder_inputs(

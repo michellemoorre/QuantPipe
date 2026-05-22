@@ -312,7 +312,58 @@ def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
     assert torch.isfinite(quantized).all()
     assert meta["asymmetric_calibration"]["variant"] == "gptaq_rescomp"
     assert meta["asymmetric_calibration"]["rescomp_enabled"] is True
+    assert meta["asymmetric_calibration"]["rescomp_mode"] == "allw"
     assert meta["asymmetric_calibration"]["p2_norm"] > 0
+
+
+def test_rescomp_update_matches_reference_allw_loop() -> None:
+    torch.manual_seed(7)
+    W = torch.randn(3, 8, dtype=torch.float32)
+    A = torch.randn(8, 8, dtype=torch.float32)
+    H = A @ A.T + 0.5 * torch.eye(8, dtype=torch.float32)
+    drift = 0.03 * torch.randn(8, 8, dtype=torch.float32)
+
+    quantizer = gptq_module._WeightQuantizer()
+    quantizer.configure(bits=3, sym=True, mse=True, weight_groupsize=4)
+    quantizer.find_params(W)
+    Hinv = gptq_module._inverse_hessian_cholesky(H, damp=0.02)
+    gptaq_p1, rescomp_p2 = gptq_module._asymmetric_calibration_matrices(
+        hessian=H,
+        hessian_inverse_chol=Hinv,
+        drift_cross=drift,
+        alpha=0.25,
+        rescomp_alpha=0.25,
+        rescomp=True,
+    )
+
+    actual = gptq_module._gptq_quantize_with_params(
+        W,
+        quantizer=quantizer,
+        hessian_inverse_chol=Hinv,
+        blocksize=5,
+        gptaq_p1=gptaq_p1,
+        rescomp_p2=rescomp_p2,
+        original_weight=W,
+        rescomp_mode="allw",
+    )
+
+    expected = _reference_rescomp_quantize(
+        W,
+        quantizer=quantizer,
+        hessian_inverse_chol=Hinv,
+        p=gptaq_p1,
+        r=rescomp_p2,
+        original_weight=W,
+        blocksize=5,
+        mode="allw",
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+def test_rescomp_auto_mode_matches_reference_policy() -> None:
+    assert gptq_module._resolve_rescomp_update_mode("auto", 2) == "org"
+    assert gptq_module._resolve_rescomp_update_mode("auto", 3) == "allw"
+    assert gptq_module._resolve_rescomp_update_mode("reference", 4) == "allw"
 
 
 def _reference_gptaq_quantize(
@@ -365,6 +416,87 @@ def _reference_gptaq_quantize(
             W_work[:, i2:] -= (
                 Err1.matmul(hessian_inverse_chol[i1:i2, i2:])
                 - W1.matmul(p[i1:i2, i2:])
+            )
+    return Q
+
+
+def _reference_rescomp_quantize(
+    W: torch.Tensor,
+    *,
+    quantizer: gptq_module._WeightQuantizer,
+    hessian_inverse_chol: torch.Tensor,
+    p: torch.Tensor,
+    r: torch.Tensor,
+    original_weight: torch.Tensor,
+    blocksize: int,
+    mode: str,
+) -> torch.Tensor:
+    columns = W.shape[1]
+    row_count = W.shape[0]
+    scale_matrix = gptq_module._rowwise_param_matrix(quantizer.scale, row_count, W.device)
+    zero_matrix = gptq_module._rowwise_param_matrix(quantizer.zero, row_count, W.device)
+    maxq = quantizer.maxq.to(W.device)
+
+    Q = torch.zeros_like(W)
+    W_work = W.clone()
+    for i1 in range(0, columns, blocksize):
+        i2 = min(i1 + blocksize, columns)
+        count = i2 - i1
+        W1 = W_work[:, i1:i2].clone()
+        W_org1 = original_weight[:, i1:i2].clone()
+        Q1 = torch.zeros_like(W1)
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = hessian_inverse_chol[i1:i2, i1:i2]
+        P1 = p[i1:i2, i1:i2]
+        R1 = r[i1:i2, i1:i2]
+
+        for i in range(count):
+            col_idx = i1 + i
+            w = W1[:, i].clone()
+            d = Hinv1[i, i].clamp_min(1.0e-12)
+            q = gptq_module._quantize_column_with_params(
+                quantizer,
+                w,
+                col_idx,
+                scale_matrix,
+                zero_matrix,
+                maxq,
+            )
+            Q1[:, i] = q
+            err1 = (w - q) / d
+            if mode == "allw":
+                if i + 1 < count:
+                    W1[:, i + 1 :] -= (
+                        err1.unsqueeze(1).matmul(Hinv1[i, i + 1 :].unsqueeze(0))
+                        - w.unsqueeze(1).matmul(P1[i, i + 1 :].unsqueeze(0))
+                        - (W_org1[:, i] - w)
+                        .unsqueeze(1)
+                        .matmul(R1[i, i + 1 :].unsqueeze(0))
+                    )
+            else:
+                W1[:, i:] -= (
+                    err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
+                    - w.unsqueeze(1).matmul(P1[i, i:].unsqueeze(0))
+                    - (W_org1[:, i] - w).unsqueeze(1).matmul(R1[i, i:].unsqueeze(0))
+                )
+            Err1[:, i] = err1
+
+        Q[:, i1:i2] = Q1
+        if i2 < columns:
+            compensated = W1
+            if mode == "allw":
+                compensated = gptq_module._clamp_weight_block_to_quant_bounds(
+                    W1,
+                    quantizer=quantizer,
+                    scale_matrix=scale_matrix,
+                    zero_matrix=zero_matrix,
+                    col_start=i1,
+                    col_end=i2,
+                )
+            W_work[:, i2:] -= (
+                Err1.matmul(hessian_inverse_chol[i1:i2, i2:])
+                - compensated.matmul(p[i1:i2, i2:])
+                - (W_org1 - compensated).matmul(r[i1:i2, i2:])
             )
     return Q
 
