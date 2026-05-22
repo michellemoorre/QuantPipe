@@ -11,6 +11,7 @@ LAYER_IDS_VALUE="${LAYER_IDS:-0,1,2,3}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-false}"
 W_BITS_VALUE="${W_BITS:-3}"
 W_GROUPSIZE_VALUE="${W_GROUPSIZE:-32}"
+GPTQ_MSE_VALUE="${GPTQ_MSE:-${GPTQ_W_CLIP:-false}}"
 GPTQ_K_PARAM_QUANT_VALUE="${GPTQ_K_PARAM_QUANT:-true}"
 GPTQ_OBR_ORDER_VALUE="${GPTQ_OBR_ORDER:-false}"
 GPTQ_OBR_ORDER_ALPHA_VALUE="${GPTQ_OBR_ORDER_ALPHA:-0.5}"
@@ -33,7 +34,7 @@ QUANTIZE_TOKEN_EMBED_VALUE="${QUANTIZE_TOKEN_EMBED:-false}"
 MATERIALIZE_VALUE="${MATERIALIZE:-false}"
 USE_PLE_AQLM_VALUE="${USE_PLE_AQLM:-true}"
 
-python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$GPTQ_GAUGE_VALUE" "$GPTQ_GAUGE_BETA_VALUE" "$GPTQ_GAUGE_CLIP_VALUE" "$GPTQ_GAUGE_NORMALIZE_VALUE" "$GPTQ_GAUGE_GROUPSIZE_VALUE" "$GPTQ_GAUGE_PERM_KIND_VALUE" "$GPTQ_GAUGE_NORM_MODE_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" "$USE_PLE_AQLM_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$GPTQ_GAUGE_VALUE" "$GPTQ_GAUGE_BETA_VALUE" "$GPTQ_GAUGE_CLIP_VALUE" "$GPTQ_GAUGE_NORMALIZE_VALUE" "$GPTQ_GAUGE_GROUPSIZE_VALUE" "$GPTQ_GAUGE_PERM_KIND_VALUE" "$GPTQ_GAUGE_NORM_MODE_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" "$USE_PLE_AQLM_VALUE" "$GPTQ_MSE_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -66,6 +67,7 @@ gptq_gauge_norm_mode = sys.argv[24].strip()
 quantize_token_embed = sys.argv[25].strip().lower() in {"1", "true", "yes", "y"}
 materialize = sys.argv[26].strip().lower() in {"1", "true", "yes", "y"}
 use_ple_aqlm = sys.argv[27].strip().lower() in {"1", "true", "yes", "y"}
+gptq_mse = sys.argv[28].strip().lower() in {"1", "true", "yes", "y"}
 
 if not layer_ids:
     raise SystemExit("LAYER_IDS must contain at least one layer index")
@@ -93,6 +95,8 @@ layer_tag = "l" + "-".join(str(layer_id) for layer_id in layer_ids)
 w_tag = f"w{w_bits}gs{w_groupsize}"
 if gptq_k_param_quant:
     w_tag += "_kparams"
+if gptq_mse:
+    w_tag += "_mseclip"
 if gptq_obr_order:
     w_tag += f"_obrorder_a{gptq_obr_order_alpha:g}_{gptq_obr_order_direction}"
 if gptq_obr_quant_correction:
@@ -343,7 +347,7 @@ quantize:
     gptq:
       blocksize: 128
       percdamp: 0.01
-      mse: false
+      mse: {str(gptq_mse).lower()}
       hessian_device: module
       cache_device: cpu
       rtn_row_chunk_size: 128
