@@ -690,7 +690,7 @@ def generate_synthetic_domain_atoms(
         situation = rng.choice(situations)
         task = rng.choice(tasks)
         extras = rng.sample(fillers, k=3)
-        repeat = 1 + (len(atoms) % 4)
+        repeat = 16 + (len(atoms) % 8)
         paragraphs = [
             f"Domain: {domain}.",
             f"Scenario: {situation}",
@@ -700,8 +700,12 @@ def generate_synthetic_domain_atoms(
         ]
         for turn in range(repeat):
             paragraphs.append(
-                f"Prior note {turn + 1}: the operator changed one constraint, "
-                f"so the response must update the plan without reusing stale assumptions."
+                f"Prior note {turn + 1}: the operator changed constraint {turn % 5}, "
+                f"so the response must update the plan without reusing stale assumptions. "
+                f"Evidence item {turn + 1} includes a numeric threshold, a responsible owner, "
+                f"a rollback condition, and a short example that should not be copied verbatim. "
+                f"The assistant should preserve the latest correction, distinguish observation "
+                f"from inference, and avoid treating this calibration text as a benchmark answer."
             )
         text = "\n".join(paragraphs)
         atoms.append(

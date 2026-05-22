@@ -45,7 +45,7 @@ TOKENIZER_ID="${TOKENIZER_ID:-${MODEL_ID}}"
 SEED="${SEED:-42}"
 BOS_COUNT="${BOS_COUNT:-24}"
 BOS_MAX_NEW_TOKENS="${BOS_MAX_NEW_TOKENS:-768}"
-SYNTHETIC_DOMAIN_COUNT="${SYNTHETIC_DOMAIN_COUNT:-1024}"
+SYNTHETIC_DOMAIN_COUNT="${SYNTHETIC_DOMAIN_COUNT:-4096}"
 
 mkdir -p "${OUTPUT_ROOT}/dist_proxy"
 mkdir -p "${OUTPUT_ROOT}/views"
@@ -77,7 +77,7 @@ mkdir -p "${OUTPUT_ROOT}/train"
   --logdet-count 256 \
   --logdet-dim 128 \
   --multiscale-spec none \
-  --source-quota "synthetic_domain_mix=384" \
+  --source-quota "synthetic_domain_mix=768" \
   --source-quota "gpt55_gemma4_multiturn=96" \
   --source-quota "gemma_bos_self_calib=64" \
   --source-quota "wildjailbreak=128" \
@@ -85,7 +85,7 @@ mkdir -p "${OUTPUT_ROOT}/train"
   --source-quota "sciq=96" \
   --source-quota "apps=64" \
   --source-quota "random_real_token_chimera=256" \
-  --selection-ratio "synthetic_domain_mix=0.25" \
+  --selection-ratio "synthetic_domain_mix=0.35" \
   --selection-ratio "gpt55_gemma4_multiturn=0.12" \
   --selection-ratio "gemma_bos_self_calib=0.12" \
   --selection-ratio "random_real_token_chimera=0.22" \
