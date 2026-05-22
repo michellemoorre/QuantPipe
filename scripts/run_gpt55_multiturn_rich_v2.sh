@@ -40,6 +40,10 @@ fi
 cd "${REPO_ROOT}"
 
 PYTHON="${WORKSPACE_VENV}/bin/python"
+log() {
+  printf '[%s] [gpt55-multiturn] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
+}
+
 GEMMA_MODEL="${GEMMA_MODEL:-google/gemma-4-E2B-it}"
 TOKENIZER="${TOKENIZER:-${GEMMA_MODEL}}"
 OPENAI_ENV_FILE="${OPENAI_ENV_FILE:-${WORKSPACE_ENV_PATH}}"
@@ -71,11 +75,8 @@ SEED="${SEED:-4242}"
 
 mkdir -p "${CARDS_DIR}" "${CANDIDATE_DIR}" "${SELECTED_DIR}" "${VIEW_DIR}"
 
-echo "GPT5.5 multiturn trace build"
-echo "Gemma model: ${GEMMA_MODEL}"
-echo "Tokenizer: ${TOKENIZER}"
-echo "Output: ${EXP_DIR}"
-echo "Multiscale: ${MULTISCALE_SPEC}"
+log "start model=${GEMMA_MODEL} tokenizer=${TOKENIZER} output=${EXP_DIR} multiscale=${MULTISCALE_SPEC}"
+log "stage=cards start n_candidates=${N_CANDIDATES} candidates_per_bucket=${CANDIDATES_PER_BUCKET}"
 
 "${PYTHON}" scripts/build_gemma4_multiturn_trace_cards.py \
   --output-dir "${CARDS_DIR}" \
@@ -86,7 +87,9 @@ echo "Multiscale: ${MULTISCALE_SPEC}"
   --thinking-per-bucket "${THINKING_PER_BUCKET}" \
   --conversation-turns "${CONVERSATION_TURNS}" \
   --seed "${SEED}"
+log "stage=cards done path=${CARDS_DIR}/gemma4_multiturn_trace_cards.jsonl"
 
+log "stage=trace_farm start openai_model=gpt-5.5 conversation_turns=${CONVERSATION_TURNS} min_trace_chars=${MIN_TRACE_CHARS}"
 "${PYTHON}" scripts/run_gemma4_multiturn_trace_farm.py \
   --trace-cards "${CARDS_DIR}/gemma4_multiturn_trace_cards.jsonl" \
   --output-dir "${CANDIDATE_DIR}" \
@@ -102,13 +105,16 @@ echo "Multiscale: ${MULTISCALE_SPEC}"
   --min-trace-chars "${MIN_TRACE_CHARS}" \
   --resume \
   --no-dry-run
+log "stage=trace_farm done candidates=${CANDIDATE_DIR}/gemma4_multiturn_trace_candidates.jsonl"
 
+log "stage=select start per_bucket=${SELECT_PER_BUCKET} thinking_per_bucket=${SELECT_THINKING_PER_BUCKET}"
 "${PYTHON}" scripts/select_gemma4_multiturn_traces.py \
   --candidates "${CANDIDATE_DIR}/gemma4_multiturn_trace_candidates.jsonl" \
   --output-dir "${SELECTED_DIR}" \
   --per-bucket "${SELECT_PER_BUCKET}" \
   --thinking-per-bucket "${SELECT_THINKING_PER_BUCKET}" \
   --min-trace-chars "${MIN_TRACE_CHARS}"
+log "stage=select done report=${SELECTED_DIR}/gemma4_multiturn_trace_selection_report.json"
 
 SELECTED_TRACES="$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["selected_path"])' "${SELECTED_DIR}/gemma4_multiturn_trace_selection_report.json")"
 
@@ -127,7 +133,9 @@ case "$(printf '%s' "${MULTISCALE_SPEC}" | tr '[:upper:]' '[:lower:]')" in
   *) VIEW_ARGS+=(--multiscale-spec "${MULTISCALE_SPEC}") ;;
 esac
 
+log "stage=views start selected=${SELECTED_TRACES} trace_packing_policy=${TRACE_PACKING_POLICY}"
 "${PYTHON}" scripts/build_gemma4_multiturn_trace_calibration_views.py "${VIEW_ARGS[@]}"
+log "stage=views done dir=${VIEW_DIR}"
 
 echo "Selected traces: ${SELECTED_TRACES}"
 echo "Views: ${VIEW_DIR}"

@@ -726,13 +726,29 @@ def generate_bos_atoms(
     source: str,
     count: int,
     max_new_tokens: int,
+    min_new_tokens: int | None = None,
     seed: int,
     codec: TextCodec,
+    log_every: int = 0,
 ) -> list[dict[str, Any]]:
     import torch
     from transformers import AutoModelForCausalLM
 
     token = hf_token()
+    print(
+        json.dumps(
+            {
+                "event": "bos_generation_load_model",
+                "model": model_id,
+                "source": source,
+                "count": count,
+                "max_new_tokens": max_new_tokens,
+                "min_new_tokens": min_new_tokens,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         token=token,
@@ -753,10 +769,14 @@ def generate_bos_atoms(
         (1.25, 0.98, 160, 1.04),
     ]
     atoms: list[dict[str, Any]] = []
+    cumulative_tokens = 0
     with torch.inference_mode():
         for index in range(count):
             temperature, top_p, top_k, repetition_penalty = schedules[index % len(schedules)]
             torch.manual_seed(seed + index)
+            generation_kwargs: dict[str, Any] = {}
+            if min_new_tokens is not None and min_new_tokens > 0:
+                generation_kwargs["min_new_tokens"] = min(min_new_tokens, max_new_tokens)
             output = model.generate(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -768,24 +788,44 @@ def generate_bos_atoms(
                 max_new_tokens=max_new_tokens,
                 pad_token_id=codec.tokenizer.eos_token_id,
                 use_cache=True,
+                **generation_kwargs,
             )
             text = codec.decode(output[0].detach().cpu().tolist(), skip_special_tokens=False).strip()
             if not text:
                 continue
+            token_len = codec.count(text)
+            cumulative_tokens += token_len
             atoms.append(
                 {
                     "id": f"{source}_{index:06d}",
                     "source": source,
                     "text": text,
-                    "token_len": codec.count(text),
+                    "token_len": token_len,
                     "metadata": {
                         "sampling_temperature": temperature,
                         "sampling_top_p": top_p,
                         "sampling_top_k": top_k,
                         "sampling_repetition_penalty": repetition_penalty,
+                        "min_new_tokens": min_new_tokens,
                     },
                 }
             )
+            if log_every > 0 and (len(atoms) % log_every == 0 or index + 1 == count):
+                print(
+                    json.dumps(
+                        {
+                            "event": "bos_generation_progress",
+                            "source": source,
+                            "generated": index + 1,
+                            "kept_atoms": len(atoms),
+                            "total": count,
+                            "last_token_len": token_len,
+                            "cumulative_tokens": cumulative_tokens,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
     return atoms
 
 
