@@ -16,7 +16,7 @@ REQUIRED_MODULES = (
 )
 
 
-def _version(distribution: str) -> str {
+def _version(distribution: str) -> str:
     try:
         return importlib.metadata.version(distribution)
     except importlib.metadata.PackageNotFoundError:
