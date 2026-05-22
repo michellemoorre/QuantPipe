@@ -19,6 +19,7 @@ def main() -> int:
     views_dir = args.output_root / "views"
     dist_proxy_dir = args.output_root / "dist_proxy"
     train_dir = args.output_root / "train"
+    sources_dir = args.output_root / "sources"
     payload: dict[str, Any] = {
         "schema": "gemma4_e2b_data_v2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -54,6 +55,28 @@ def main() -> int:
                 "report_md": "calibration_view_report.md",
             },
         ),
+        "sources": {
+            "bos_self_calib": _path_map(
+                sources_dir / "bos_self_calib",
+                {
+                    "views": "B0_gemma_bos_self_calib_5120.jsonl",
+                    "atoms": "gemma_bos_self_calib_atoms.jsonl",
+                    "report_json": "bos_self_calibration_report.json",
+                    "report_md": "bos_self_calibration_report.md",
+                },
+            ),
+            "gpt55_multiturn": _path_map(
+                sources_dir / "gpt55_multiturn",
+                {
+                    "cards": "cards/gemma4_multiturn_trace_cards.jsonl",
+                    "candidates": "candidates/gemma4_multiturn_trace_candidates.jsonl",
+                    "selection_report": "selected/gemma4_multiturn_trace_selection_report.json",
+                    "views": "views/M0_gpt55_gemma4_multiturn_trace_only_5120.jsonl",
+                    "report_json": "views/gemma4_multiturn_trace_calibration_view_report.json",
+                    "report_md": "views/gemma4_multiturn_trace_calibration_view_report.md",
+                },
+            ),
+        },
         "train": _path_map(
             train_dir,
             {

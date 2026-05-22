@@ -40,17 +40,20 @@ fi
 cd "${REPO_ROOT}"
 
 PYTHON="${WORKSPACE_VENV}/bin/python"
-EXP_DIR="${EXP_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gpt55_gemma4_multiturn/v2_rich}"
+GEMMA_MODEL="${GEMMA_MODEL:-google/gemma-4-E2B-it}"
+TOKENIZER="${TOKENIZER:-${GEMMA_MODEL}}"
+OPENAI_ENV_FILE="${OPENAI_ENV_FILE:-${WORKSPACE_ENV_PATH}}"
+EXP_DIR="${EXP_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gpt55_gemma4_multiturn/e2b_v3_rich}"
 CARDS_DIR="${CARDS_DIR:-${EXP_DIR}/cards}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-${EXP_DIR}/candidates}"
 SELECTED_DIR="${SELECTED_DIR:-${EXP_DIR}/selected}"
 VIEW_DIR="${VIEW_DIR:-${EXP_DIR}/views}"
 BASE_VIEW_FILE="${BASE_VIEW_FILE:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/views_smoke/A4_merged_source_balanced_5120.jsonl}"
 
-N_CANDIDATES="${N_CANDIDATES:-72}"
-CANDIDATES_PER_BUCKET="${CANDIDATES_PER_BUCKET:-6}"
+N_CANDIDATES="${N_CANDIDATES:-96}"
+CANDIDATES_PER_BUCKET="${CANDIDATES_PER_BUCKET:-8}"
 THINKING_PER_BUCKET="${THINKING_PER_BUCKET:-2}"
-SELECT_PER_BUCKET="${SELECT_PER_BUCKET:-5}"
+SELECT_PER_BUCKET="${SELECT_PER_BUCKET:-6}"
 SELECT_THINKING_PER_BUCKET="${SELECT_THINKING_PER_BUCKET:-1}"
 CONVERSATION_TURNS="${CONVERSATION_TURNS:-3}"
 OPENAI_MAX_OUTPUT_TOKENS="${OPENAI_MAX_OUTPUT_TOKENS:-1600}"
@@ -63,10 +66,16 @@ MIN_TRACE_CHARS="${MIN_TRACE_CHARS:-4500}"
 CTX_LEN="${CTX_LEN:-5120}"
 MIXED_TOTAL_WINDOWS="${MIXED_TOTAL_WINDOWS:-64}"
 TRACE_PACKING_POLICY="${TRACE_PACKING_POLICY:-unpacked}"
-MULTISCALE_SPEC="${MULTISCALE_SPEC:-1024:64,2048:32,5120:32}"
+MULTISCALE_SPEC="${MULTISCALE_SPEC:-none}"
 SEED="${SEED:-4242}"
 
 mkdir -p "${CARDS_DIR}" "${CANDIDATE_DIR}" "${SELECTED_DIR}" "${VIEW_DIR}"
+
+echo "GPT5.5 multiturn trace build"
+echo "Gemma model: ${GEMMA_MODEL}"
+echo "Tokenizer: ${TOKENIZER}"
+echo "Output: ${EXP_DIR}"
+echo "Multiscale: ${MULTISCALE_SPEC}"
 
 "${PYTHON}" scripts/build_gemma4_multiturn_trace_cards.py \
   --output-dir "${CARDS_DIR}" \
@@ -81,6 +90,8 @@ mkdir -p "${CARDS_DIR}" "${CANDIDATE_DIR}" "${SELECTED_DIR}" "${VIEW_DIR}"
 "${PYTHON}" scripts/run_gemma4_multiturn_trace_farm.py \
   --trace-cards "${CARDS_DIR}/gemma4_multiturn_trace_cards.jsonl" \
   --output-dir "${CANDIDATE_DIR}" \
+  --env-file "${OPENAI_ENV_FILE}" \
+  --gemma-model "${GEMMA_MODEL}" \
   --openai-max-output-tokens "${OPENAI_MAX_OUTPUT_TOKENS}" \
   --gemma-max-new-tokens "${GEMMA_MAX_NEW_TOKENS}" \
   --gemma-temperature "${GEMMA_TEMPERATURE}" \
@@ -101,14 +112,22 @@ mkdir -p "${CARDS_DIR}" "${CANDIDATE_DIR}" "${SELECTED_DIR}" "${VIEW_DIR}"
 
 SELECTED_TRACES="$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["selected_path"])' "${SELECTED_DIR}/gemma4_multiturn_trace_selection_report.json")"
 
-"${PYTHON}" scripts/build_gemma4_multiturn_trace_calibration_views.py \
-  --selected-traces "${SELECTED_TRACES}" \
-  --output-dir "${VIEW_DIR}" \
-  --base-view-file "${BASE_VIEW_FILE}" \
-  --ctx-len "${CTX_LEN}" \
-  --mixed-total-windows "${MIXED_TOTAL_WINDOWS}" \
-  --trace-packing-policy "${TRACE_PACKING_POLICY}" \
-  --multiscale-spec "${MULTISCALE_SPEC}"
+VIEW_ARGS=(
+  --selected-traces "${SELECTED_TRACES}"
+  --output-dir "${VIEW_DIR}"
+  --base-view-file "${BASE_VIEW_FILE}"
+  --tokenizer "${TOKENIZER}"
+  --ctx-len "${CTX_LEN}"
+  --mixed-total-windows "${MIXED_TOTAL_WINDOWS}"
+  --trace-packing-policy "${TRACE_PACKING_POLICY}"
+)
+
+case "$(printf '%s' "${MULTISCALE_SPEC}" | tr '[:upper:]' '[:lower:]')" in
+  ""|"none"|"off"|"false"|"0") ;;
+  *) VIEW_ARGS+=(--multiscale-spec "${MULTISCALE_SPEC}") ;;
+esac
+
+"${PYTHON}" scripts/build_gemma4_multiturn_trace_calibration_views.py "${VIEW_ARGS[@]}"
 
 echo "Selected traces: ${SELECTED_TRACES}"
 echo "Views: ${VIEW_DIR}"
