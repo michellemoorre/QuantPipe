@@ -1592,7 +1592,14 @@ def _apply_obr_quant_correction(
                 mse=mse,
                 k_cfg=k_cfg,
             )
-            candidates.append((sign, corrected))
+            retain_cols = split_info["retain_columns"]
+            if retain_cols.numel() == 0:
+                candidate = current
+            else:
+                candidate = current.clone()
+                candidate[:, retain_cols] = corrected[:, retain_cols]
+            del corrected
+            candidates.append((sign, candidate))
             evict_groups_total += split_info["evict_groups"]
             retain_groups_total += split_info["retain_groups"]
             del target
@@ -1639,6 +1646,7 @@ def _apply_obr_quant_correction(
             "chosen_signs": chosen_signs,
             "objective_before": initial_objective,
             "objective_after": objective_before,
+            "preserve_evict_groups": True,
             "relative_objective": objective_before / max(initial_objective, 1.0e-30),
         }
     )
@@ -1657,13 +1665,14 @@ def _build_obr_quant_correction_target(
     damp: float,
     selection: str,
     sign: str,
-) -> tuple[torch.Tensor, dict[str, int]]:
+) -> tuple[torch.Tensor, dict[str, Any]]:
     target = W.clone()
     columns = int(W.shape[1])
     device = W.device
     hdiag = torch.diag(hessian).clamp_min(0).to(device=device, dtype=torch.float32)
     evict_groups_total = 0
     retain_groups_total = 0
+    retain_column_chunks: list[torch.Tensor] = []
     for start in range(0, columns, superblock_size):
         end = start + superblock_size
         groups = superblock_size // group_size
@@ -1688,6 +1697,7 @@ def _build_obr_quant_correction_target(
         retain_cols = _expand_group_columns(retain_local, group_size=group_size, offset=start)
         if evict_cols.numel() == 0 or retain_cols.numel() == 0:
             continue
+        retain_column_chunks.append(retain_cols)
 
         e_evict = W[:, evict_cols] - quantized[:, evict_cols]
         h_er = hessian[evict_cols][:, retain_cols]
@@ -1703,9 +1713,14 @@ def _build_obr_quant_correction_target(
         target[:, retain_cols] = W[:, retain_cols] + float(beta) * delta
         evict_groups_total += int(evict_local.numel())
         retain_groups_total += int(retain_local.numel())
+    if retain_column_chunks:
+        retain_columns = torch.cat(retain_column_chunks, dim=0)
+    else:
+        retain_columns = torch.empty(0, device=device, dtype=torch.long)
     return target, {
         "evict_groups": evict_groups_total,
         "retain_groups": retain_groups_total,
+        "retain_columns": retain_columns,
     }
 
 
