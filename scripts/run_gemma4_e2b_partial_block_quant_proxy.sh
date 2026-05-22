@@ -24,8 +24,9 @@ GPTQ_OBR_SELECTION_VALUE="${GPTQ_OBR_SELECTION:-hessian_error}"
 GPTQ_OBR_SIGN_VALUE="${GPTQ_OBR_SIGN:-auto}"
 QUANTIZE_TOKEN_EMBED_VALUE="${QUANTIZE_TOKEN_EMBED:-false}"
 MATERIALIZE_VALUE="${MATERIALIZE:-false}"
+USE_PLE_AQLM_VALUE="${USE_PLE_AQLM:-true}"
 
-python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" "$USE_PLE_AQLM_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -50,6 +51,7 @@ gptq_obr_selection = sys.argv[16].strip()
 gptq_obr_sign = sys.argv[17].strip()
 quantize_token_embed = sys.argv[18].strip().lower() in {"1", "true", "yes", "y"}
 materialize = sys.argv[19].strip().lower() in {"1", "true", "yes", "y"}
+use_ple_aqlm = sys.argv[20].strip().lower() in {"1", "true", "yes", "y"}
 
 if not layer_ids:
     raise SystemExit("LAYER_IDS must contain at least one layer index")
@@ -84,7 +86,8 @@ if gptq_obr_quant_correction:
 
 item = variant_configs[variant]
 tag = item["tag"]
-run_name = f"gemma4_e2b_partial_{layer_tag}_ple_aqlm_robust_rho025_{tag}_{w_tag}_dist_proxy"
+ple_tag = "ple_aqlm_robust_rho025" if use_ple_aqlm else "bf16_ple"
+run_name = f"gemma4_e2b_partial_{layer_tag}_{ple_tag}_{tag}_{w_tag}_dist_proxy"
 quant_step = f"{tag}_{w_tag}"
 path = out_dir / f"{run_name}.yaml"
 
@@ -109,54 +112,14 @@ materialize:
     save_model_state: true
 """
 
-obr_order_block = ""
-if gptq_obr_order:
-    obr_order_block = f"""      obr_quant_order:
-        enabled: true
-        alpha: {gptq_obr_order_alpha}
-        selection: {gptq_obr_order_selection}
-        direction: {gptq_obr_order_direction}
-"""
-
-obr_quant_correction_block = ""
-if gptq_obr_quant_correction:
-    obr_quant_correction_block = f"""      obr_quant_correction:
-        enabled: true
-        alpha: {gptq_obr_alpha}
-        beta: {gptq_obr_beta}
-        sweeps: {gptq_obr_sweeps}
-        selection: {gptq_obr_selection}
-        sign: {gptq_obr_sign}
-        accept_only_improved: true
-"""
-
-path.write_text(
-    f"""run:
-  name: {run_name}
-  seed: 123
-
-pipeline:
-  - step: load
-    name: load_model
-    use: gemma4_e2b_it_bf16
-  - step: ple_aqlm_coding
+ple_pipeline_step = ""
+ple_config = ""
+if use_ple_aqlm:
+    ple_pipeline_step = """  - step: ple_aqlm_coding
     name: ple_aqlm_robust_rho025_g8_k128_m1
     use: ple_aqlm_robust_rho025_g8_k128_m1
-  - step: quantize
-    name: {quant_step}
-    use: {quant_step}
-{materialize_step}  - step: eval
-    name: eval_dist_proxy
-    use: dist_proxy_light
-
-load:
-  gemma4_e2b_it_bf16:
-    kind: hf_causal_lm
-    hf_id: google/gemma-4-E2B-it
-    dtype: bfloat16
-    device: cuda
-    processor: auto
-
+"""
+    ple_config = f"""
 ple_aqlm_coding:
   ple_aqlm_robust_rho025_g8_k128_m1:
     target: model.language_model.embed_tokens_per_layer
@@ -203,6 +166,53 @@ ple_aqlm_coding:
     reconstruction_sample_tokens: 2048
     save_payload: {str(save_payload).lower()}
     verbose: false
+"""
+
+obr_order_block = ""
+if gptq_obr_order:
+    obr_order_block = f"""      obr_quant_order:
+        enabled: true
+        alpha: {gptq_obr_order_alpha}
+        selection: {gptq_obr_order_selection}
+        direction: {gptq_obr_order_direction}
+"""
+
+obr_quant_correction_block = ""
+if gptq_obr_quant_correction:
+    obr_quant_correction_block = f"""      obr_quant_correction:
+        enabled: true
+        alpha: {gptq_obr_alpha}
+        beta: {gptq_obr_beta}
+        sweeps: {gptq_obr_sweeps}
+        selection: {gptq_obr_selection}
+        sign: {gptq_obr_sign}
+        accept_only_improved: true
+"""
+
+path.write_text(
+    f"""run:
+  name: {run_name}
+  seed: 123
+
+pipeline:
+  - step: load
+    name: load_model
+    use: gemma4_e2b_it_bf16
+{ple_pipeline_step}  - step: quantize
+    name: {quant_step}
+    use: {quant_step}
+{materialize_step}  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+
+load:
+  gemma4_e2b_it_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+{ple_config}
 
 quantize:
   {quant_step}:
