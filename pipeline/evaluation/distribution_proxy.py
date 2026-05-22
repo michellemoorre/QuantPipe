@@ -549,7 +549,10 @@ def _resolve_record_input_ids(
         rendered = template_owner.apply_chat_template(messages, **kwargs)
     except TypeError:
         kwargs.pop("enable_thinking", None)
-        rendered = template_owner.apply_chat_template(messages, **kwargs)
+        try:
+            rendered = template_owner.apply_chat_template(messages, **kwargs)
+        except TypeError:
+            rendered = template_owner.apply_chat_template(_multimodal_text_messages(messages), **kwargs)
     if isinstance(rendered, Mapping):
         rendered = rendered.get("input_ids")
     if hasattr(rendered, "tolist"):
@@ -561,6 +564,19 @@ def _resolve_record_input_ids(
     if not isinstance(rendered, list) or not all(isinstance(item, int) for item in rendered):
         raise ValueError(f"Prompt record {line_number} rendered input_ids are not list[int].")
     return rendered
+
+
+def _multimodal_text_messages(messages: Any) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            converted.append({"role": "user", "content": [{"type": "text", "text": str(message)}]})
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        converted.append({**dict(message), "content": content})
+    return converted
 
 
 def _validate_baked_input_ids_compatibility(

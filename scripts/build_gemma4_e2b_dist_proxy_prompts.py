@@ -104,7 +104,9 @@ def _load_tokenizer(tokenizer_id: str, revision: str | None) -> tuple[Any, Any]:
     tokenizer = getattr(processor, "tokenizer", None) if processor is not None else None
     if tokenizer is None:
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, revision=revision)
-    return tokenizer, processor if processor is not None and hasattr(processor, "apply_chat_template") else tokenizer
+    # Text-only proxy packs should use the tokenizer chat path. Gemma4 AutoProcessor
+    # expects multimodal content objects and rejects plain string message content.
+    return tokenizer, tokenizer
 
 
 def _profile_quotas() -> dict[str, dict[str, int]]:
@@ -339,7 +341,10 @@ def _encode_messages(template_owner: Any, messages: list[dict[str, str]]) -> lis
         input_ids = template_owner.apply_chat_template(messages, **kwargs)
     except TypeError:
         kwargs.pop("enable_thinking", None)
-        input_ids = template_owner.apply_chat_template(messages, **kwargs)
+        try:
+            input_ids = template_owner.apply_chat_template(messages, **kwargs)
+        except TypeError:
+            input_ids = template_owner.apply_chat_template(_multimodal_text_messages(messages), **kwargs)
     if isinstance(input_ids, Mapping):
         input_ids = input_ids.get("input_ids")
     if hasattr(input_ids, "tolist"):
@@ -351,6 +356,16 @@ def _encode_messages(template_owner: Any, messages: list[dict[str, str]]) -> lis
     if not isinstance(input_ids, list) or not all(isinstance(item, int) for item in input_ids):
         raise ValueError("Chat template did not produce list[int].")
     return input_ids
+
+
+def _multimodal_text_messages(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content", "")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        converted.append({**message, "content": content})
+    return converted
 
 
 def _select_records(records: list[dict[str, Any]], *, quotas: dict[str, int]) -> list[dict[str, Any]]:
