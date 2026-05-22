@@ -209,6 +209,73 @@ def test_quantize_weight_gptq_accepts_gptaq_variant() -> None:
     assert meta["asymmetric_calibration"]["p1_norm"] > 0
 
 
+def test_gptaq_update_matches_reference_loop() -> None:
+    W = torch.tensor(
+        [
+            [-1.20, -0.35, 0.20, 0.95, 1.45, -1.80, 0.65],
+            [0.10, 0.25, 0.35, 0.45, -0.55, -0.70, 0.85],
+            [1.15, -0.15, -0.45, 0.75, -0.95, 0.55, 0.05],
+        ],
+        dtype=torch.float32,
+    )
+    H = torch.tensor(
+        [
+            [2.30, 0.12, -0.04, 0.07, 0.02, 0.00, 0.01],
+            [0.12, 1.90, 0.09, -0.03, 0.05, 0.02, 0.00],
+            [-0.04, 0.09, 2.10, 0.11, -0.02, 0.03, 0.04],
+            [0.07, -0.03, 0.11, 2.40, 0.10, -0.05, 0.02],
+            [0.02, 0.05, -0.02, 0.10, 1.80, 0.08, -0.03],
+            [0.00, 0.02, 0.03, -0.05, 0.08, 2.20, 0.06],
+            [0.01, 0.00, 0.04, 0.02, -0.03, 0.06, 2.00],
+        ],
+        dtype=torch.float32,
+    )
+    drift = torch.tensor(
+        [
+            [0.00, 0.05, -0.02, 0.01, 0.00, 0.03, -0.01],
+            [0.02, -0.01, 0.03, 0.00, -0.04, 0.01, 0.02],
+            [-0.03, 0.02, 0.00, 0.04, 0.01, -0.02, 0.00],
+            [0.01, 0.00, -0.02, 0.02, 0.03, 0.00, -0.01],
+            [0.00, -0.02, 0.01, 0.03, -0.01, 0.04, 0.02],
+            [0.04, 0.01, 0.00, -0.03, 0.02, 0.00, 0.01],
+            [-0.01, 0.03, 0.02, 0.00, -0.02, 0.01, 0.00],
+        ],
+        dtype=torch.float32,
+    )
+
+    quantizer = gptq_module._WeightQuantizer()
+    quantizer.configure(bits=3, sym=True, mse=True, weight_groupsize=-1)
+    quantizer.find_params(W)
+    Hinv = gptq_module._inverse_hessian_cholesky(H, damp=0.02)
+    gptaq_p1, _ = gptq_module._asymmetric_calibration_matrices(
+        hessian=H,
+        hessian_inverse_chol=Hinv,
+        drift_cross=drift,
+        alpha=0.25,
+        rescomp_alpha=0.25,
+        rescomp=False,
+    )
+
+    actual = gptq_module._gptq_quantize_with_params(
+        W,
+        quantizer=quantizer,
+        hessian_inverse_chol=Hinv,
+        blocksize=3,
+        gptaq_p1=gptaq_p1,
+    )
+
+    reference_p = 0.25 * ((drift @ Hinv.T).triu(diagonal=1)) @ Hinv
+    torch.testing.assert_close(gptaq_p1, reference_p)
+    expected = _reference_gptaq_quantize(
+        W,
+        quantizer=quantizer,
+        hessian_inverse_chol=Hinv,
+        p=reference_p,
+        blocksize=3,
+    )
+    torch.testing.assert_close(actual, expected)
+
+
 def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
     weight = torch.tensor(
         [
@@ -246,6 +313,60 @@ def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
     assert meta["asymmetric_calibration"]["variant"] == "gptaq_rescomp"
     assert meta["asymmetric_calibration"]["rescomp_enabled"] is True
     assert meta["asymmetric_calibration"]["p2_norm"] > 0
+
+
+def _reference_gptaq_quantize(
+    W: torch.Tensor,
+    *,
+    quantizer: gptq_module._WeightQuantizer,
+    hessian_inverse_chol: torch.Tensor,
+    p: torch.Tensor,
+    blocksize: int,
+) -> torch.Tensor:
+    columns = W.shape[1]
+    row_count = W.shape[0]
+    scale_matrix = gptq_module._rowwise_param_matrix(quantizer.scale, row_count, W.device)
+    zero_matrix = gptq_module._rowwise_param_matrix(quantizer.zero, row_count, W.device)
+    maxq = quantizer.maxq.to(W.device)
+
+    Q = torch.zeros_like(W)
+    W_work = W.clone()
+    for i1 in range(0, columns, blocksize):
+        i2 = min(i1 + blocksize, columns)
+        count = i2 - i1
+        W1 = W_work[:, i1:i2].clone()
+        Q1 = torch.zeros_like(W1)
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = hessian_inverse_chol[i1:i2, i1:i2]
+        P1 = p[i1:i2, i1:i2]
+
+        for i in range(count):
+            col_idx = i1 + i
+            w = W1[:, i].clone()
+            d = Hinv1[i, i].clamp_min(1.0e-12)
+            q = gptq_module._quantize_column_with_params(
+                quantizer,
+                w,
+                col_idx,
+                scale_matrix,
+                zero_matrix,
+                maxq,
+            )
+            Q1[:, i] = q
+            err1 = (w - q) / d
+            W1[:, i:] -= (
+                err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
+                - w.unsqueeze(1).matmul(P1[i, i:].unsqueeze(0))
+            )
+            Err1[:, i] = err1
+
+        Q[:, i1:i2] = Q1
+        if i2 < columns:
+            W_work[:, i2:] -= (
+                Err1.matmul(hessian_inverse_chol[i1:i2, i2:])
+                - W1.matmul(p[i1:i2, i2:])
+            )
+    return Q
 
 
 def test_hessian_aggregation_modes_are_distinct() -> None:
