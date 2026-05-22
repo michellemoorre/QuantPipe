@@ -73,8 +73,8 @@ if not layer_ids:
     raise SystemExit("LAYER_IDS must contain at least one layer index")
 if any(layer_id < 0 or layer_id >= 35 for layer_id in layer_ids):
     raise SystemExit(f"LAYER_IDS must be within [0, 34], got {layer_ids}")
-if w_bits < 2 or w_bits > 8:
-    raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
+if (w_bits < 2 or w_bits > 8) and w_bits != 16:
+    raise SystemExit(f"W_BITS must be in [2, 8] or exactly 16, got {w_bits}")
 if w_groupsize <= 0:
     raise SystemExit(f"W_GROUPSIZE must be positive, got {w_groupsize}")
 
