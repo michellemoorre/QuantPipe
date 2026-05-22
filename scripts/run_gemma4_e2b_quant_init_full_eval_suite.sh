@@ -14,9 +14,15 @@ SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 W_BITS_VALUE="${W_BITS:-3}"
 W_GROUPSIZE_VALUE="${W_GROUPSIZE:-64}"
 GPTQ_K_PARAM_QUANT_VALUE="${GPTQ_K_PARAM_QUANT:-false}"
+GPTQ_OBR_QUANT_CORRECTION_VALUE="${GPTQ_OBR_QUANT_CORRECTION:-false}"
+GPTQ_OBR_ALPHA_VALUE="${GPTQ_OBR_ALPHA:-0.5}"
+GPTQ_OBR_BETA_VALUE="${GPTQ_OBR_BETA:-0.5}"
+GPTQ_OBR_SWEEPS_VALUE="${GPTQ_OBR_SWEEPS:-1}"
+GPTQ_OBR_SELECTION_VALUE="${GPTQ_OBR_SELECTION:-hessian_error}"
+GPTQ_OBR_SIGN_VALUE="${GPTQ_OBR_SIGN:-auto}"
 INCLUDE_LM_EVAL_VALUE="${INCLUDE_LM_EVAL:-true}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -33,6 +39,12 @@ w_bits = int(sys.argv[7])
 include_lm_eval = sys.argv[8].strip().lower() in {"1", "true", "yes", "y"}
 w_groupsize = int(sys.argv[9])
 gptq_k_param_quant = sys.argv[10].strip().lower() in {"1", "true", "yes", "y"}
+gptq_obr_quant_correction = sys.argv[11].strip().lower() in {"1", "true", "yes", "y"}
+gptq_obr_alpha = float(sys.argv[12])
+gptq_obr_beta = float(sys.argv[13])
+gptq_obr_sweeps = int(sys.argv[14])
+gptq_obr_selection = sys.argv[15].strip()
+gptq_obr_sign = sys.argv[16].strip()
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 if w_groupsize <= 0:
@@ -40,6 +52,8 @@ if w_groupsize <= 0:
 w_tag = f"w{w_bits}gs{w_groupsize}"
 if gptq_k_param_quant:
     w_tag += "_kparams"
+if gptq_obr_quant_correction:
+    w_tag += f"_obrcorr_a{gptq_obr_alpha:g}_b{gptq_obr_beta:g}_s{gptq_obr_sweeps}"
 
 variant_configs = {
     "gptq": {
@@ -154,6 +168,20 @@ def eval_config_block() -> str:
     if include_lm_eval:
         text += lm_eval_full()
     return text
+
+
+def obr_quant_correction_block() -> str:
+    if not gptq_obr_quant_correction:
+        return ""
+    return f"""      obr_quant_correction:
+        enabled: true
+        alpha: {gptq_obr_alpha}
+        beta: {gptq_obr_beta}
+        sweeps: {gptq_obr_sweeps}
+        selection: {gptq_obr_selection}
+        sign: {gptq_obr_sign}
+        accept_only_improved: true
+"""
 
 
 def ple_aqlm_block() -> str:
@@ -301,7 +329,7 @@ quantize:
       rtn_row_chunk_size: 128
       sequential_groups: true
       fallback_rtn_backend: llama_k
-{item["gptq_extra"]}    k_quant:
+{item["gptq_extra"]}{obr_quant_correction_block()}    k_quant:
       weight_mode: llama
       n_steps: 16
       scale_quantization: true
@@ -406,7 +434,7 @@ eval:
 (out_dir / "run_order.txt").write_text("\n".join(str(path) for path in paths) + "\n", encoding="utf-8")
 (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 eval_label = "full-eval" if include_lm_eval else "dist-proxy-only"
-print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits}, W_GROUPSIZE={w_groupsize}, GPTQ_K_PARAM_QUANT={gptq_k_param_quant} ({w_tag})")
+print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits}, W_GROUPSIZE={w_groupsize}, GPTQ_K_PARAM_QUANT={gptq_k_param_quant}, GPTQ_OBR_QUANT_CORRECTION={gptq_obr_quant_correction} ({w_tag})")
 for row in manifest:
     print(f"{row['kind']}: {row['run_name']} -> {row['config_path']}")
 PY

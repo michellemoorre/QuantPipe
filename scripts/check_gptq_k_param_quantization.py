@@ -90,10 +90,52 @@ def _check_full_gptq_metadata_path() -> None:
     assert info["groups_per_super"] == 8
 
 
+def _check_obr_quant_correction_path() -> None:
+    torch.manual_seed(17)
+    weight = torch.randn(4, 256, dtype=torch.float16)
+    hessian = torch.eye(weight.shape[1], dtype=torch.float32)
+    hessian[0, 32] = 0.15
+    hessian[32, 0] = 0.15
+
+    quantized, meta = quantize_weight_gptq(
+        weight,
+        hessian=hessian,
+        samples=1,
+        module_config={
+            "weights_scheme": {"type": "int", "n_bit": 3, "symmetric": False},
+            "weights_granularity": {"type": "block", "axis": 0, "block_size": 32},
+        },
+        blocksize=64,
+        percdamp=0.01,
+        mse=False,
+        k_cfg={
+            "gptq_scale_quantization": True,
+            "scale_quantization": True,
+            "superblock_size": 256,
+        },
+        obr_quant_cfg=gptq_module._OBRQuantCorrectionConfig(
+            enabled=True,
+            alpha=0.5,
+            beta=0.5,
+            sweeps=1,
+            sign="auto",
+        ),
+    )
+
+    assert quantized.shape == weight.shape
+    assert torch.isfinite(quantized).all()
+    info = meta["obr_quant_correction"]
+    assert info["enabled"] is True
+    assert info["applied"] is True
+    assert info["attempted_sweeps"] == 1
+    assert info["relative_objective"] <= 1.0 + 1.0e-6
+
+
 def main() -> None:
     _check_affine_zero_offset_rounding()
     _check_k_param_quantization_applies()
     _check_full_gptq_metadata_path()
+    _check_obr_quant_correction_path()
     print("GPTQ k-param quantization smoke passed")
 
 

@@ -93,6 +93,18 @@ class _AsymmetricCalibrationConfig:
 
 
 @dataclass(frozen=True)
+class _OBRQuantCorrectionConfig:
+    enabled: bool = False
+    alpha: float = 0.5
+    beta: float = 0.5
+    sweeps: int = 1
+    superblock_size: int = 0
+    selection: str = "hessian_error"
+    sign: str = "auto"
+    accept_only_improved: bool = True
+
+
+@dataclass(frozen=True)
 class _LayerInputSample:
     hidden_state: torch.Tensor
     args_tail: tuple[Any, ...]
@@ -353,9 +365,17 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
             f" + gptaq(alpha={asym_cfg.alpha:g})"
             f" + rescomp(alpha={asym_cfg.rescomp_alpha:g})"
         )
+    obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
+    obr_quant_text = ""
+    if obr_quant_cfg.enabled:
+        obr_quant_text = (
+            f" + obr-quant(alpha={obr_quant_cfg.alpha:g},"
+            f" beta={obr_quant_cfg.beta:g}, sweeps={obr_quant_cfg.sweeps})"
+        )
     return (
         f"{bit_text}  |  GPTQ materialized layerwise "
-        f"{group_text}{act_order_text}{qep_text}{asym_text}{rtn_text}{fallback_text}"
+        f"{group_text}{act_order_text}{qep_text}{asym_text}"
+        f"{obr_quant_text}{rtn_text}{fallback_text}"
     )
 
 
@@ -440,6 +460,7 @@ def run_gptq_quantization(
     fallback_rtn_backend = _resolve_fallback_rtn_backend(gptq_cfg)
     qep_cfg = _resolve_qep_config(gptq_cfg)
     asym_cfg = _resolve_asymmetric_calibration_config(gptq_cfg)
+    obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
     records: list[dict[str, Any]] = []
@@ -617,6 +638,16 @@ def run_gptq_quantization(
                     else "none",
                     "reference_layer_forwards": 0,
                 },
+                "obr_quant_correction": {
+                    "enabled": obr_quant_cfg.enabled,
+                    "alpha": obr_quant_cfg.alpha,
+                    "beta": obr_quant_cfg.beta,
+                    "sweeps": obr_quant_cfg.sweeps,
+                    "superblock_size": obr_quant_cfg.superblock_size,
+                    "selection": obr_quant_cfg.selection,
+                    "sign": obr_quant_cfg.sign,
+                    "accept_only_improved": obr_quant_cfg.accept_only_improved,
+                },
                 "calibration_mode": "decoder_layer_cache",
                 "initial_decoder_input_captures": initial_capture_count,
                 "hessian_layer_forwards": 0,
@@ -716,6 +747,7 @@ def run_gptq_quantization(
                             act_order=act_order,
                             qep_cfg=qep_cfg,
                             asym_cfg=asym_cfg,
+                            obr_quant_cfg=obr_quant_cfg,
                             rtn_backend=rtn_backend,
                             k_cfg=k_cfg,
                         )
@@ -796,6 +828,16 @@ def run_gptq_quantization(
                 else "none",
                 "reference_layer_forwards": reference_forward_count if asym_cfg.enabled else 0,
             },
+            "obr_quant_correction": {
+                "enabled": obr_quant_cfg.enabled,
+                "alpha": obr_quant_cfg.alpha,
+                "beta": obr_quant_cfg.beta,
+                "sweeps": obr_quant_cfg.sweeps,
+                "superblock_size": obr_quant_cfg.superblock_size,
+                "selection": obr_quant_cfg.selection,
+                "sign": obr_quant_cfg.sign,
+                "accept_only_improved": obr_quant_cfg.accept_only_improved,
+            },
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
@@ -842,11 +884,13 @@ def quantize_weight_gptq(
     act_order: bool = False,
     qep_cfg: _QEPConfig | None = None,
     asym_cfg: _AsymmetricCalibrationConfig | None = None,
+    obr_quant_cfg: _OBRQuantCorrectionConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     qep_cfg = qep_cfg or _QEPConfig()
     asym_cfg = asym_cfg or _AsymmetricCalibrationConfig()
+    obr_quant_cfg = obr_quant_cfg or _OBRQuantCorrectionConfig()
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
     symmetric = bool(weights_scheme.get("symmetric", True))
@@ -872,6 +916,11 @@ def quantize_weight_gptq(
                 "rescomp_enabled": False,
                 "rescomp_alpha": asym_cfg.rescomp_alpha,
                 "rescomp_mode": "none",
+            },
+            "obr_quant_correction": {
+                "enabled": obr_quant_cfg.enabled,
+                "applied": False,
+                "reason": "bits>=16",
             },
         }
 
@@ -1008,6 +1057,18 @@ def quantize_weight_gptq(
         original_weight=W_original if rescomp_p2 is not None else None,
         rescomp_mode=asym_cfg.rescomp_mode,
     )
+    quantized, obr_quant_info = _apply_obr_quant_correction(
+        W,
+        quantized,
+        hessian=H,
+        n_bit=n_bit,
+        symmetric=symmetric,
+        block_size=block_size,
+        mse=mse,
+        damp=damp,
+        k_cfg=k_cfg or {},
+        config=obr_quant_cfg,
+    )
     if inverse_perm is not None:
         quantized = quantized[:, inverse_perm].contiguous()
     resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
@@ -1031,6 +1092,7 @@ def quantize_weight_gptq(
         "qep": qep_info,
         "asymmetric_calibration": asym_info,
         "gptq_param_quantization": param_quant_info,
+        "obr_quant_correction": obr_quant_info,
     }
 
 
@@ -1163,6 +1225,72 @@ def _resolve_asymmetric_calibration_config(gptq_cfg: dict[str, Any]) -> _Asymmet
         alpha=alpha,
         rescomp_alpha=rescomp_alpha,
         rescomp_mode=str(gptq_cfg.get("rescomp_mode", cfg.get("rescomp_mode", "auto"))),
+    )
+
+
+def _resolve_obr_quant_correction_config(gptq_cfg: dict[str, Any]) -> _OBRQuantCorrectionConfig:
+    raw = gptq_cfg.get("obr_quant_correction", gptq_cfg.get("obr_quant", {}))
+    if isinstance(raw, bool):
+        cfg: dict[str, Any] = {"enabled": raw}
+    else:
+        cfg = dict(raw or {})
+    enabled = bool(cfg.get("enabled", False))
+    alpha = float(cfg.get("alpha", cfg.get("evict_fraction", cfg.get("hard_fraction", 0.5))))
+    beta = float(cfg.get("beta", cfg.get("strength", 0.5)))
+    sweeps = int(cfg.get("sweeps", cfg.get("iters", 1)))
+    superblock_size = int(cfg.get("superblock_size", cfg.get("window_size", 0)) or 0)
+    selection = str(cfg.get("selection", cfg.get("score", "hessian_error"))).lower()
+    sign = str(cfg.get("sign", "auto")).lower()
+    accept_only_improved = bool(cfg.get("accept_only_improved", cfg.get("safe", True)))
+
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"gptq.obr_quant_correction.alpha must be in (0, 1), got {alpha}.")
+    if beta < 0.0:
+        raise ValueError(f"gptq.obr_quant_correction.beta must be non-negative, got {beta}.")
+    if sweeps < 0:
+        raise ValueError(f"gptq.obr_quant_correction.sweeps must be non-negative, got {sweeps}.")
+    if superblock_size < 0:
+        raise ValueError(
+            "gptq.obr_quant_correction.superblock_size must be non-negative, "
+            f"got {superblock_size}."
+        )
+    selection_aliases = {
+        "error": "hessian_error",
+        "weighted_error": "hessian_error",
+        "hessian": "hessian_error",
+        "mse": "mse",
+        "first": "first",
+    }
+    selection = selection_aliases.get(selection, selection)
+    if selection not in {"hessian_error", "mse", "first"}:
+        raise ValueError(
+            "Unsupported gptq.obr_quant_correction.selection: "
+            f"{selection!r}. Use hessian_error, mse, or first."
+        )
+    sign_aliases = {
+        "paper": "negative",
+        "-": "negative",
+        "-1": "negative",
+        "minus": "negative",
+        "+": "positive",
+        "+1": "positive",
+        "plus": "positive",
+    }
+    sign = sign_aliases.get(sign, sign)
+    if sign not in {"auto", "positive", "negative"}:
+        raise ValueError(
+            f"Unsupported gptq.obr_quant_correction.sign: {sign!r}. "
+            "Use auto, positive, or negative."
+        )
+    return _OBRQuantCorrectionConfig(
+        enabled=enabled,
+        alpha=alpha,
+        beta=beta,
+        sweeps=sweeps,
+        superblock_size=superblock_size,
+        selection=selection,
+        sign=sign,
+        accept_only_improved=accept_only_improved,
     )
 
 
@@ -1362,6 +1490,285 @@ def _make_quantizer(
     )
     quantizer.find_params(weight)
     return quantizer
+
+
+def _apply_obr_quant_correction(
+    W: torch.Tensor,
+    quantized: torch.Tensor,
+    *,
+    hessian: torch.Tensor,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    mse: bool,
+    damp: float,
+    k_cfg: dict[str, Any],
+    config: _OBRQuantCorrectionConfig,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    info: dict[str, Any] = {
+        "enabled": config.enabled,
+        "applied": False,
+        "alpha": config.alpha,
+        "beta": config.beta,
+        "sweeps": config.sweeps,
+        "selection": config.selection,
+        "sign": config.sign,
+        "accept_only_improved": config.accept_only_improved,
+    }
+    if not config.enabled:
+        return quantized, info
+    if n_bit >= 16:
+        info["reason"] = "bits>=16"
+        return quantized, info
+    if block_size <= 0:
+        info["reason"] = "ungrouped_quantization"
+        return quantized, info
+    columns = int(W.shape[1])
+    if columns % block_size != 0:
+        raise ValueError(
+            "OBR quant correction requires in_features divisible by group size, "
+            f"got {columns}/{block_size}."
+        )
+    superblock_size = int(
+        config.superblock_size
+        or k_cfg.get("superblock_size", 256)
+        or 256
+    )
+    if superblock_size <= 0:
+        raise ValueError(
+            f"gptq.obr_quant_correction.superblock_size must be positive, got {superblock_size}."
+        )
+    if superblock_size % block_size != 0:
+        raise ValueError(
+            "OBR quant correction superblock_size must be divisible by group size, "
+            f"got {superblock_size}/{block_size}."
+        )
+    if columns % superblock_size != 0:
+        raise ValueError(
+            "OBR quant correction requires in_features divisible by superblock size, "
+            f"got {columns}/{superblock_size}."
+        )
+    groups_per_super = superblock_size // block_size
+    if groups_per_super < 2:
+        info["reason"] = "groups_per_super<2"
+        return quantized, info
+    if config.sweeps <= 0 or config.beta == 0.0:
+        info["reason"] = "zero_sweeps_or_beta"
+        return quantized, info
+
+    H = hessian.to(device=W.device, dtype=torch.float32)
+    W_ref = W.to(dtype=torch.float32)
+    current = quantized.to(device=W.device, dtype=torch.float32)
+    initial_objective = _hessian_weight_error_objective(W_ref, current, H)
+    objective_before = initial_objective
+    accepted_sweeps = 0
+    attempted_sweeps = 0
+    chosen_signs: list[str] = []
+    evict_groups_total = 0
+    retain_groups_total = 0
+
+    for _sweep in range(int(config.sweeps)):
+        attempted_sweeps += 1
+        candidates: list[tuple[str, torch.Tensor]] = []
+        signs = ("positive", "negative") if config.sign == "auto" else (config.sign,)
+        for sign in signs:
+            target, split_info = _build_obr_quant_correction_target(
+                W_ref,
+                current,
+                hessian=H,
+                group_size=block_size,
+                superblock_size=superblock_size,
+                alpha=config.alpha,
+                beta=config.beta,
+                damp=damp,
+                selection=config.selection,
+                sign=sign,
+            )
+            corrected = _requantize_weight_with_gptq_format(
+                target,
+                n_bit=n_bit,
+                symmetric=symmetric,
+                block_size=block_size,
+                mse=mse,
+                k_cfg=k_cfg,
+            )
+            candidates.append((sign, corrected))
+            evict_groups_total += split_info["evict_groups"]
+            retain_groups_total += split_info["retain_groups"]
+            del target
+
+        best_sign = "none"
+        best = current
+        best_objective = objective_before
+        for sign, candidate in candidates:
+            objective = _hessian_weight_error_objective(W_ref, candidate, H)
+            if objective < best_objective:
+                best_sign = sign
+                best = candidate
+                best_objective = objective
+            else:
+                del candidate
+
+        if best is current:
+            if config.accept_only_improved:
+                break
+            # Keep the first candidate even if it does not improve the proxy
+            # when explicitly requested for ablation purposes.
+            best_sign, best = candidates[0]
+            best_objective = _hessian_weight_error_objective(W_ref, best, H)
+        else:
+            for sign, candidate in candidates:
+                if candidate is not best:
+                    del candidate
+
+        current = best
+        objective_before = best_objective
+        accepted_sweeps += 1
+        chosen_signs.append(best_sign)
+
+    info.update(
+        {
+            "applied": True,
+            "accepted_sweeps": accepted_sweeps,
+            "attempted_sweeps": attempted_sweeps,
+            "superblock_size": superblock_size,
+            "group_size": block_size,
+            "groups_per_super": groups_per_super,
+            "evict_groups_total": evict_groups_total,
+            "retain_groups_total": retain_groups_total,
+            "chosen_signs": chosen_signs,
+            "objective_before": initial_objective,
+            "objective_after": objective_before,
+            "relative_objective": objective_before / max(initial_objective, 1.0e-30),
+        }
+    )
+    return current.to(dtype=quantized.dtype), info
+
+
+def _build_obr_quant_correction_target(
+    W: torch.Tensor,
+    quantized: torch.Tensor,
+    *,
+    hessian: torch.Tensor,
+    group_size: int,
+    superblock_size: int,
+    alpha: float,
+    beta: float,
+    damp: float,
+    selection: str,
+    sign: str,
+) -> tuple[torch.Tensor, dict[str, int]]:
+    target = W.clone()
+    columns = int(W.shape[1])
+    device = W.device
+    hdiag = torch.diag(hessian).clamp_min(0).to(device=device, dtype=torch.float32)
+    evict_groups_total = 0
+    retain_groups_total = 0
+    for start in range(0, columns, superblock_size):
+        end = start + superblock_size
+        groups = superblock_size // group_size
+        evict_count = int(round(float(alpha) * groups))
+        evict_count = min(max(evict_count, 1), groups - 1)
+        group_ids = torch.arange(groups, device=device)
+        if selection == "first":
+            evict_local = group_ids[:evict_count]
+        else:
+            group_scores = _obr_quant_group_scores(
+                W[:, start:end],
+                quantized[:, start:end],
+                hdiag[start:end],
+                group_size=group_size,
+                selection=selection,
+            )
+            evict_local = torch.topk(group_scores, k=evict_count, largest=True).indices
+        retain_mask = torch.ones(groups, device=device, dtype=torch.bool)
+        retain_mask[evict_local] = False
+        retain_local = group_ids[retain_mask]
+        evict_cols = _expand_group_columns(evict_local, group_size=group_size, offset=start)
+        retain_cols = _expand_group_columns(retain_local, group_size=group_size, offset=start)
+        if evict_cols.numel() == 0 or retain_cols.numel() == 0:
+            continue
+
+        e_evict = W[:, evict_cols] - quantized[:, evict_cols]
+        h_er = hessian[evict_cols][:, retain_cols]
+        h_rr = hessian[retain_cols][:, retain_cols].clone()
+        local_damp = float(damp)
+        if local_damp <= 0.0:
+            local_damp = float(torch.diag(h_rr).mean().item()) * 1.0e-4
+        correction_rhs = e_evict.matmul(h_er)
+        chol = _cholesky_with_damp(h_rr, local_damp)
+        delta = torch.cholesky_solve(correction_rhs.t(), chol).t()
+        if sign == "negative":
+            delta.neg_()
+        target[:, retain_cols] = W[:, retain_cols] + float(beta) * delta
+        evict_groups_total += int(evict_local.numel())
+        retain_groups_total += int(retain_local.numel())
+    return target, {
+        "evict_groups": evict_groups_total,
+        "retain_groups": retain_groups_total,
+    }
+
+
+def _obr_quant_group_scores(
+    W: torch.Tensor,
+    quantized: torch.Tensor,
+    hdiag: torch.Tensor,
+    *,
+    group_size: int,
+    selection: str,
+) -> torch.Tensor:
+    rows, columns = W.shape
+    groups = columns // group_size
+    err2 = (W - quantized).square().reshape(rows, groups, group_size)
+    if selection == "hessian_error":
+        weights = hdiag.reshape(groups, group_size).clamp_min(1.0e-12)
+        return (err2 * weights.unsqueeze(0)).sum(dim=(0, 2))
+    if selection == "mse":
+        return err2.sum(dim=(0, 2))
+    raise ValueError(f"Unsupported OBR quant correction selection: {selection!r}.")
+
+
+def _expand_group_columns(
+    groups: torch.Tensor,
+    *,
+    group_size: int,
+    offset: int,
+) -> torch.Tensor:
+    if groups.numel() == 0:
+        return torch.empty(0, device=groups.device, dtype=torch.long)
+    local = groups.to(dtype=torch.long).unsqueeze(1) * int(group_size)
+    local = local + torch.arange(group_size, device=groups.device, dtype=torch.long).unsqueeze(0)
+    return local.reshape(-1) + int(offset)
+
+
+def _requantize_weight_with_gptq_format(
+    target: torch.Tensor,
+    *,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    mse: bool,
+    k_cfg: dict[str, Any],
+) -> torch.Tensor:
+    quantizer = _make_quantizer(
+        weight=target,
+        n_bit=n_bit,
+        symmetric=symmetric,
+        block_size=block_size,
+        mse=mse,
+    )
+    _apply_gptq_k_param_quantization(quantizer, target, k_cfg=k_cfg)
+    return quantizer.fake_quantize(target)
+
+
+def _hessian_weight_error_objective(
+    W: torch.Tensor,
+    quantized: torch.Tensor,
+    hessian: torch.Tensor,
+) -> float:
+    err = (W - quantized).to(dtype=torch.float32)
+    value = err.matmul(hessian.to(device=err.device, dtype=torch.float32)).mul(err).sum()
+    return float(value.clamp_min(0.0).item())
 
 
 def _gptq_quantize_with_params(
