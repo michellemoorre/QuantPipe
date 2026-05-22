@@ -88,6 +88,12 @@ def main() -> int:
     parser.add_argument("--bos-count", type=int, default=0)
     parser.add_argument("--bos-max-new-tokens", type=int, default=1536)
     parser.add_argument("--chimera-count", type=int, default=192)
+    parser.add_argument(
+        "--synthetic-domain-count",
+        type=int,
+        default=0,
+        help="Add deterministic non-benchmark domain-mix atoms as a fallback/base source.",
+    )
     parser.add_argument("--multiscale-spec", default="5120:32,2048:64,1024:128")
     parser.add_argument("--separator", default="\n\n")
     args = parser.parse_args()
@@ -128,6 +134,16 @@ def main() -> int:
             failures.append({"source": source, "dataset": dataset, "error": str(exc)})
             if not args.allow_source_failures:
                 raise
+
+    if args.synthetic_domain_count > 0:
+        atoms.extend(
+            generate_synthetic_domain_atoms(
+                source="synthetic_domain_mix",
+                count=args.synthetic_domain_count,
+                seed=args.seed,
+                codec=codec,
+            )
+        )
 
     if args.bos_count > 0:
         atoms.extend(
@@ -225,26 +241,27 @@ def main() -> int:
             )
         )
 
-        ms_variant_id = variant_id.replace("_5120", "_joint_multiscale")
-        ms_views = build_multiscale_from_views(
-            selected,
-            view_prefix=ms_variant_id,
-            scales=scales,
-            codec=codec,
-            separator=args.separator,
-        )
-        ms_file = f"{ms_variant_id}.jsonl"
-        write_views(args.output_dir / ms_file, ms_views)
-        variants.append(
-            make_variant(
-                ms_variant_id,
-                ms_variant_id.lower(),
-                ms_file,
-                f"Joint multiscale repack of {variant_id}.",
-                ms_views,
-                view_policy="joint_multiscale_explicit",
+        if scales:
+            ms_variant_id = variant_id.replace("_5120", "_joint_multiscale")
+            ms_views = build_multiscale_from_views(
+                selected,
+                view_prefix=ms_variant_id,
+                scales=scales,
+                codec=codec,
+                separator=args.separator,
             )
-        )
+            ms_file = f"{ms_variant_id}.jsonl"
+            write_views(args.output_dir / ms_file, ms_views)
+            variants.append(
+                make_variant(
+                    ms_variant_id,
+                    ms_variant_id.lower(),
+                    ms_file,
+                    f"Joint multiscale repack of {variant_id}.",
+                    ms_views,
+                    view_policy="joint_multiscale_explicit",
+                )
+            )
 
     manifest_path = args.output_dir / "variant_manifest.json"
     manifest_path.write_text(json.dumps({"variants": variants}, indent=2) + "\n", encoding="utf-8")
@@ -365,14 +382,14 @@ def parse_counts(raw: str) -> list[int]:
 
 
 def parse_scales(raw: str) -> list[tuple[int, int]]:
+    if not raw.strip() or raw.strip().lower() in {"none", "off", "false", "0"}:
+        return []
     scales: list[tuple[int, int]] = []
     for chunk in raw.split(","):
         if not chunk.strip():
             continue
         ctx_len, count = chunk.split(":", 1)
         scales.append((int(ctx_len), int(count)))
-    if not scales:
-        raise ValueError("--multiscale-spec must define at least one scale.")
     return scales
 
 
@@ -542,6 +559,161 @@ def extract_strings(value: Any) -> list[str]:
         for child in value[:32]:
             strings.extend(extract_strings(child))
     return strings
+
+
+def generate_synthetic_domain_atoms(
+    *,
+    source: str,
+    count: int,
+    seed: int,
+    codec: TextCodec,
+) -> list[dict[str, Any]]:
+    rng = random.Random(seed + 703)
+    domains = [
+        (
+            "web_operations",
+            [
+                "A small logistics team is revising its weekly dispatch checklist.",
+                "The city library is migrating patron notifications to a new system.",
+                "A community clinic is preparing a plain-language policy update.",
+                "A workshop organizer is comparing venues, budgets, and accessibility constraints.",
+            ],
+            [
+                "Summarize the situation, list risks, and give a concrete next step.",
+                "Write a concise implementation note with acceptance criteria.",
+                "Explain the tradeoffs in a practical, non-marketing tone.",
+                "Draft a structured update for a manager who has limited time.",
+            ],
+        ),
+        (
+            "instruction_tool",
+            [
+                "A user wants to book a flight while respecting baggage and refund policies.",
+                "An API client must call search, validate arguments, and produce a final answer.",
+                "A support assistant needs to resolve a billing issue without exposing private data.",
+                "A retail workflow has inventory, returns, and customer preference constraints.",
+            ],
+            [
+                "Create a tool-use plan with required fields and fallback behavior.",
+                "Identify the missing parameters before calling any external action.",
+                "Write a policy-compliant response and explain which action is blocked.",
+                "Convert the request into a JSON tool call followed by a short user-facing reply.",
+            ],
+        ),
+        (
+            "code",
+            [
+                "A Python service streams large JSONL files and computes aggregate statistics.",
+                "A TypeScript UI caches search results and invalidates stale entries.",
+                "A SQL migration needs to backfill a nullable column in batches.",
+                "A CUDA kernel benchmark reports high memory bandwidth but low occupancy.",
+            ],
+            [
+                "Describe the bug risk, propose a test, and show pseudocode.",
+                "Explain the algorithmic complexity and memory tradeoff.",
+                "Write a minimal implementation sketch and a regression test.",
+                "Review the design for failure modes and observability gaps.",
+            ],
+        ),
+        (
+            "math_science",
+            [
+                "A physics lab fits a noisy exponential decay curve with limited samples.",
+                "A chemistry class compares reaction rates under two catalysts.",
+                "A probability problem asks for conditional odds after observing a rare event.",
+                "A biology team designs a small ablation study with paired measurements.",
+            ],
+            [
+                "Solve step by step, name assumptions, and give the final numeric form.",
+                "Explain the conceptual model and the likely source of error.",
+                "State a simple experiment that would falsify the hypothesis.",
+                "Translate the problem into equations before answering.",
+            ],
+        ),
+        (
+            "mcq_reasoning",
+            [
+                "A policy has three exceptions and one hidden dependency.",
+                "A table of five measurements contains one inconsistent row.",
+                "A planning problem asks which action must happen before all others.",
+                "A reading-comprehension question has ten answer choices and two distractors.",
+            ],
+            [
+                "Construct a multiple-choice question with ten options and explain the answer.",
+                "Give a compact chain of reasoning and reject the most tempting wrong option.",
+                "Write the prompt in exam style, then provide the answer key.",
+                "Make the alternatives close enough that shallow keyword matching fails.",
+            ],
+        ),
+        (
+            "multilingual",
+            [
+                "Un equipo remoto necesita coordinar una entrega crítica.",
+                "Une équipe de recherche compare deux protocoles d'évaluation.",
+                "Ein kleines Unternehmen plant eine sichere Datenmigration.",
+                "Un gruppo di studenti prepara una presentazione tecnica.",
+            ],
+            [
+                "Answer in the same language and include a brief checklist.",
+                "Summarize the constraints, then provide a cautious recommendation.",
+                "Write two short paragraphs and avoid idioms.",
+                "Extract the action items and deadlines.",
+            ],
+        ),
+        (
+            "long_multiturn",
+            [
+                "Meeting transcript segment with changing priorities and unresolved owners.",
+                "Multi-turn design review covering metrics, data splits, and deployment risk.",
+                "Extended customer support dialogue with corrections and policy constraints.",
+                "Research log describing failed experiments, hypotheses, and next actions.",
+            ],
+            [
+                "Preserve all constraints and produce a final decision memo.",
+                "Identify contradictions between early and late turns.",
+                "Write a follow-up message that references the latest user correction.",
+                "Create a chronological summary and mark uncertain assumptions.",
+            ],
+        ),
+    ]
+    fillers = [
+        "Include edge cases, exact dates where relevant, and short evidence snippets.",
+        "Do not overfit to one example; separate observation from inference.",
+        "Keep the answer operational, with clear criteria for when to stop.",
+        "Mention any missing information that would materially change the decision.",
+        "Prefer deterministic behavior and make rollback easy.",
+        "Avoid relying on hidden global state or undocumented defaults.",
+    ]
+    atoms: list[dict[str, Any]] = []
+    while len(atoms) < count:
+        domain, situations, tasks = domains[len(atoms) % len(domains)]
+        situation = rng.choice(situations)
+        task = rng.choice(tasks)
+        extras = rng.sample(fillers, k=3)
+        repeat = 1 + (len(atoms) % 4)
+        paragraphs = [
+            f"Domain: {domain}.",
+            f"Scenario: {situation}",
+            f"Task: {task}",
+            "Requirements:",
+            *(f"- {item}" for item in extras),
+        ]
+        for turn in range(repeat):
+            paragraphs.append(
+                f"Prior note {turn + 1}: the operator changed one constraint, "
+                f"so the response must update the plan without reusing stale assumptions."
+            )
+        text = "\n".join(paragraphs)
+        atoms.append(
+            {
+                "id": f"{source}_{len(atoms):06d}",
+                "source": source,
+                "text": text,
+                "token_len": codec.count(text),
+                "metadata": {"synthetic_domain": domain},
+            }
+        )
+    return atoms
 
 
 def generate_bos_atoms(

@@ -17,6 +17,7 @@ LCP_THRESHOLDS = (1, 4, 8, 16, 32, 64)
 MARGIN_THRESHOLDS = (0.5, 1.0, 2.0)
 EPS = 1e-30
 DEFAULT_PROMPT_DIR = "/workspace/misc/gemma4_dist_proxy"
+DEFAULT_E2B_PROMPT_DIR = "/workspace/logs/calibration-data/gemma4_e2b_data_v2/dist_proxy"
 DEFAULT_TEACHER_CACHE_DIR = f"{DEFAULT_PROMPT_DIR}/teacher_cache"
 TEACHER_CACHE_SCHEMA_VERSION = 1
 DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
@@ -43,6 +44,27 @@ DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
         "path_length": 64,
         "top_k": 64,
         "compute_lcp": False,
+    },
+    "e2b_smoke": {
+        "prompt_dir": DEFAULT_E2B_PROMPT_DIR,
+        "prompt_set": "smoke",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": False,
+    },
+    "e2b_standard": {
+        "prompt_dir": DEFAULT_E2B_PROMPT_DIR,
+        "prompt_set": "standard",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": False,
+    },
+    "e2b_prod": {
+        "prompt_dir": DEFAULT_E2B_PROMPT_DIR,
+        "prompt_set": "prod",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": True,
     },
 }
 HEADLINE_PROXY_METRICS = (
@@ -276,7 +298,7 @@ def resolve_distribution_proxy_config(config: dict[str, Any]) -> dict[str, Any]:
             supported = ", ".join(sorted(DIST_PROXY_PROFILES))
             raise ValueError(f"Unsupported distribution_proxy profile: {profile_name}. Supported: {supported}")
         prompt_set = str(data_cfg.get("prompt_set") or profile["prompt_set"])
-        prompt_dir = str(data_cfg.get("prompt_dir") or DEFAULT_PROMPT_DIR)
+        prompt_dir = str(data_cfg.get("prompt_dir") or profile.get("prompt_dir") or DEFAULT_PROMPT_DIR)
         data_cfg.setdefault("prompt_file", f"{prompt_dir}/{prompt_set}.jsonl")
         data_cfg.setdefault("meta_file", f"{prompt_dir}/{prompt_set}.meta.json")
         data_cfg["prompt_set"] = prompt_set
@@ -427,6 +449,18 @@ def load_distribution_prompt_records(
     if not prompt_file.exists():
         raise FileNotFoundError(f"Distribution proxy prompt_file does not exist: {prompt_file}")
 
+    meta_file = data_cfg.get("meta_file")
+    meta: dict[str, Any] = {}
+    if meta_file is not None:
+        meta_path = Path(str(meta_file)).expanduser()
+        if not meta_path.is_absolute():
+            meta_path = Path.cwd() / meta_path
+        if meta_path.exists():
+            with meta_path.open("r", encoding="utf-8") as handle:
+                meta = json.load(handle)
+        else:
+            raise FileNotFoundError(f"Distribution proxy meta_file does not exist: {meta_path}")
+
     limit = data_cfg.get("limit")
     limit_int = int(limit) if limit is not None else None
     records: list[dict[str, Any]] = []
@@ -444,6 +478,8 @@ def load_distribution_prompt_records(
                 tokenizer=tokenizer,
                 processor=processor,
                 line_number=line_number,
+                data_cfg=data_cfg,
+                meta=meta,
             )
             records.append(record)
             if limit_int is not None and len(records) >= limit_int:
@@ -451,18 +487,6 @@ def load_distribution_prompt_records(
 
     if not records:
         raise ValueError(f"Distribution proxy prompt_file has no records: {prompt_file}")
-
-    meta_file = data_cfg.get("meta_file")
-    meta: dict[str, Any] = {}
-    if meta_file is not None:
-        meta_path = Path(str(meta_file)).expanduser()
-        if not meta_path.is_absolute():
-            meta_path = Path.cwd() / meta_path
-        if meta_path.exists():
-            with meta_path.open("r", encoding="utf-8") as handle:
-                meta = json.load(handle)
-        else:
-            raise FileNotFoundError(f"Distribution proxy meta_file does not exist: {meta_path}")
 
     slice_counts: dict[str, int] = {}
     for record in records:
@@ -485,9 +509,19 @@ def _resolve_record_input_ids(
     tokenizer: Any,
     processor: Any | None,
     line_number: int,
+    data_cfg: dict[str, Any],
+    meta: dict[str, Any],
 ) -> list[int]:
     input_ids = record.get("input_ids")
     if input_ids is not None:
+        _validate_baked_input_ids_compatibility(
+            record=record,
+            tokenizer=tokenizer,
+            processor=processor,
+            line_number=line_number,
+            data_cfg=data_cfg,
+            meta=meta,
+        )
         if not isinstance(input_ids, list) or not all(isinstance(item, int) for item in input_ids):
             raise ValueError(f"Prompt record {line_number} input_ids must be a list[int].")
         if len(input_ids) < 1:
@@ -503,11 +537,19 @@ def _resolve_record_input_ids(
             )
         messages = [{"role": "user", "content": prompt}]
     template_owner = processor if processor is not None and hasattr(processor, "apply_chat_template") else tokenizer
-    rendered = template_owner.apply_chat_template(
-        messages,
-        tokenize=True,
-        add_generation_prompt=True,
-    )
+    kwargs = {
+        "tokenize": True,
+        "add_generation_prompt": bool(record.get("add_generation_prompt", data_cfg.get("add_generation_prompt", True))),
+    }
+    if "enable_thinking" in record:
+        kwargs["enable_thinking"] = bool(record["enable_thinking"])
+    elif "enable_thinking" in data_cfg:
+        kwargs["enable_thinking"] = bool(data_cfg["enable_thinking"])
+    try:
+        rendered = template_owner.apply_chat_template(messages, **kwargs)
+    except TypeError:
+        kwargs.pop("enable_thinking", None)
+        rendered = template_owner.apply_chat_template(messages, **kwargs)
     if isinstance(rendered, Mapping):
         rendered = rendered.get("input_ids")
     if hasattr(rendered, "tolist"):
@@ -519,6 +561,91 @@ def _resolve_record_input_ids(
     if not isinstance(rendered, list) or not all(isinstance(item, int) for item in rendered):
         raise ValueError(f"Prompt record {line_number} rendered input_ids are not list[int].")
     return rendered
+
+
+def _validate_baked_input_ids_compatibility(
+    *,
+    record: dict[str, Any],
+    tokenizer: Any,
+    processor: Any | None,
+    line_number: int,
+    data_cfg: dict[str, Any],
+    meta: dict[str, Any],
+) -> None:
+    if bool(data_cfg.get("allow_legacy_input_ids", False)):
+        return
+
+    expected_ids = [
+        record.get("tokenizer_model_id"),
+        record.get("tokenizer_id"),
+        record.get("model_id"),
+        meta.get("tokenizer_model_id"),
+        meta.get("tokenizer_id"),
+        meta.get("model_id"),
+        meta.get("bf16_model_id"),
+    ]
+    current_ids = _current_tokenizer_ids(tokenizer=tokenizer, processor=processor)
+    expected = [str(item) for item in expected_ids if item]
+    if expected and current_ids:
+        expected_norm = {_normalize_model_id(item) for item in expected}
+        current_norm = {_normalize_model_id(item) for item in current_ids}
+        if expected_norm.isdisjoint(current_norm):
+            raise ValueError(
+                f"Prompt record {line_number} has baked input_ids for {sorted(expected_norm)}, "
+                f"but current tokenizer/model appears to be {sorted(current_norm)}. "
+                "Regenerate the prompt pack for this model or set "
+                "data.allow_legacy_input_ids=true explicitly."
+            )
+
+    expected_hash = (
+        record.get("tokenizer_chat_template_sha256")
+        or record.get("chat_template_sha256")
+        or meta.get("tokenizer_chat_template_sha256")
+        or meta.get("chat_template_sha256")
+    )
+    current_hash = _current_chat_template_hash(tokenizer=tokenizer, processor=processor)
+    if expected_hash and current_hash and str(expected_hash) != current_hash:
+        raise ValueError(
+            f"Prompt record {line_number} chat template hash mismatch: "
+            f"pack={expected_hash}, current={current_hash}. "
+            "Regenerate the prompt pack or set data.allow_legacy_input_ids=true explicitly."
+        )
+
+
+def _current_tokenizer_ids(*, tokenizer: Any, processor: Any | None) -> list[str]:
+    ids: list[str] = []
+    for owner in (processor, tokenizer, getattr(processor, "tokenizer", None) if processor is not None else None):
+        if owner is None:
+            continue
+        for attr in ("name_or_path", "_name_or_path"):
+            value = getattr(owner, attr, None)
+            if value:
+                ids.append(str(value))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in ids:
+        normalized = _normalize_model_id(item)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        deduped.append(item)
+    return deduped
+
+
+def _current_chat_template_hash(*, tokenizer: Any, processor: Any | None) -> str | None:
+    owners = [processor, tokenizer, getattr(processor, "tokenizer", None) if processor is not None else None]
+    for owner in owners:
+        if owner is None:
+            continue
+        template = getattr(owner, "chat_template", None)
+        if template is not None:
+            return hashlib.sha256(str(template).encode("utf-8")).hexdigest()
+    return None
+
+
+def _normalize_model_id(value: str) -> str:
+    value = str(value).strip().rstrip("/")
+    return value.split("models--")[-1].replace("--", "/")
 
 
 def _evaluate_prompt(

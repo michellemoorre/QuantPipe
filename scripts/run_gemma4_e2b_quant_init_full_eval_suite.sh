@@ -21,8 +21,13 @@ GPTQ_OBR_SWEEPS_VALUE="${GPTQ_OBR_SWEEPS:-1}"
 GPTQ_OBR_SELECTION_VALUE="${GPTQ_OBR_SELECTION:-hessian_error}"
 GPTQ_OBR_SIGN_VALUE="${GPTQ_OBR_SIGN:-auto}"
 INCLUDE_LM_EVAL_VALUE="${INCLUDE_LM_EVAL:-true}"
+CALIB_VIEW_FILE_VALUE="${CALIB_VIEW_FILE:-/workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl}"
+CALIB_N_SAMPLES_VALUE="${CALIB_N_SAMPLES:-256}"
+EVAL_PROFILE_VALUE="${EVAL_PROFILE:-light}"
+DIST_PROXY_PROMPT_DIR_VALUE="${DIST_PROXY_PROMPT_DIR:-}"
+PLE_OBJECTIVE_PROFILE_VALUE="${PLE_OBJECTIVE_PROFILE:-light}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -45,6 +50,11 @@ gptq_obr_beta = float(sys.argv[13])
 gptq_obr_sweeps = int(sys.argv[14])
 gptq_obr_selection = sys.argv[15].strip()
 gptq_obr_sign = sys.argv[16].strip()
+calib_view_file = sys.argv[17].strip()
+calib_n_samples = int(sys.argv[18])
+eval_profile = sys.argv[19].strip()
+dist_proxy_prompt_dir = sys.argv[20].strip()
+ple_objective_profile = sys.argv[21].strip()
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 if w_groupsize <= 0:
@@ -113,11 +123,25 @@ if unknown_unsloth:
     raise SystemExit(f"Unknown unsloth variants: {unknown_unsloth}")
 
 
+eval_key = f"dist_proxy_{eval_profile.replace('-', '_').replace('/', '_')}"
+
+
 def dist_proxy_eval() -> str:
-    return """  dist_proxy_light:
+    data_block = ""
+    teacher_cache_block = ""
+    if dist_proxy_prompt_dir:
+        data_block = f"""    data:
+      prompt_dir: {dist_proxy_prompt_dir}
+      enable_thinking: false
+"""
+        teacher_cache_block = f"""    teacher_cache:
+      enabled: true
+      dir: {dist_proxy_prompt_dir}/teacher_cache
+"""
+    return f"""  {eval_key}:
     method: distribution_proxy
-    profile: light
-    teacher:
+    profile: {eval_profile}
+{data_block}{teacher_cache_block}    teacher:
       hf_id: google/gemma-4-E2B-it
       dtype: bfloat16
       device: cuda
@@ -158,9 +182,9 @@ def lm_eval_full() -> str:
 
 
 def eval_pipeline_steps() -> str:
-    text = """  - step: eval
+    text = f"""  - step: eval
     name: eval_dist_proxy
-    use: dist_proxy_light
+    use: {eval_key}
 """
     if include_lm_eval:
         text += """  - step: eval
@@ -210,8 +234,8 @@ def ple_aqlm_block() -> str:
     kmeans_chunk: 4096
     assign_chunk: 4096
     row_weighting: calibration_view
-    row_weight_view_file: /workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl
-    row_weight_max_records: 256
+    row_weight_view_file: {calib_view_file}
+    row_weight_max_records: {calib_n_samples}
     row_weight_power: 1.0
     row_weight_clip: 30
     row_weight_smoothing: 0.0
@@ -227,8 +251,8 @@ def ple_aqlm_block() -> str:
     objective_weight_trace_normalize: true
     objective_weight_shard_eig_floor: 0.05
     objective_weight_shard_eig_ceil: 10
-    objective_weight_profile: light
-    objective_weight_max_records: 256
+    objective_weight_profile: {ple_objective_profile}
+    objective_weight_max_records: {calib_n_samples}
     objective_weight_max_batches: 8
     objective_weight_seq_len: 512
     objective_weight_batch_size: 1
@@ -347,13 +371,13 @@ quantize:
       gptq_scale_quantization: {str(gptq_k_param_quant).lower()}
       row_chunk_size: 128
     data:
-      dataset: text
+      dataset: json
       split: train
       data_files:
-        - https://gist.githubusercontent.com/bartowski1182/82ae9b520227f57d79ba04add13d0d0d/raw/calibration_datav5.txt
-      n_samples: 141
+        - {calib_view_file}
+      n_samples: {calib_n_samples}
       seq_len: 5120
-      sample_mode: joined_chunks
+      sample_mode: row_views
       format: plain
 
 materialize:
@@ -454,10 +478,6 @@ if [ "${RUN_SUITE_VALUE}" != "true" ]; then
   exit 0
 fi
 
-while IFS= read -r config; do
-  if [ "${FORCE_VALUE}" = "true" ]; then
-    bash scripts/run_thestage_pipeline.sh "$config" --force
-  else
-    bash scripts/run_thestage_pipeline.sh "$config"
-  fi
-done < "$OUT_DIR/run_order.txt"
+echo "RUN_SUITE=true is deprecated for this generator."
+echo "Queue each config in $OUT_DIR/run_order.txt as a separate TheStage task instead."
+exit 2
