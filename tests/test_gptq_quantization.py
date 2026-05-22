@@ -316,6 +316,51 @@ def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
     assert meta["asymmetric_calibration"]["p2_norm"] > 0
 
 
+def test_affine_quantizer_uses_round_after_zero_offset() -> None:
+    quantizer = gptq_module._WeightQuantizer()
+    quantizer.configure(bits=3, sym=False, weight_groupsize=-1)
+    quantizer.scale = torch.tensor([[0.25]], dtype=torch.float32)
+    quantizer.zero = torch.tensor([[0.4]], dtype=torch.float32)
+    x = torch.tensor([[0.05, 0.20, 0.45, 1.80]], dtype=torch.float32)
+
+    actual = quantizer.fake_quantize(x)
+    q = torch.round(x / quantizer.scale + quantizer.zero).clamp(0, quantizer.maxq)
+    expected = quantizer.scale * (q - quantizer.zero)
+
+    torch.testing.assert_close(actual, expected)
+
+
+def test_gptq_k_param_quantization_applies_llama_k_side_channels() -> None:
+    torch.manual_seed(11)
+    weight = torch.randn(3, 256, dtype=torch.float32)
+    quantizer = gptq_module._WeightQuantizer()
+    quantizer.configure(bits=3, sym=False, mse=False, weight_groupsize=32)
+    quantizer.find_params(weight)
+    scale_before = quantizer.scale.clone()
+    zero_before = quantizer.zero.clone()
+
+    info = gptq_module._apply_gptq_k_param_quantization(
+        quantizer,
+        weight,
+        k_cfg={
+            "gptq_scale_quantization": True,
+            "scale_quantization": True,
+            "superblock_size": 256,
+        },
+    )
+
+    assert info["applied"] is True
+    assert info["group_size"] == 32
+    assert info["groups_per_super"] == 8
+    assert quantizer.scale.shape == scale_before.shape
+    assert quantizer.zero.shape == zero_before.shape
+    assert torch.isfinite(quantizer.scale).all()
+    assert torch.isfinite(quantizer.zero).all()
+    assert not torch.equal(quantizer.scale, scale_before)
+    quantized = quantizer.fake_quantize(weight)
+    assert torch.isfinite(quantized).all()
+
+
 def test_rescomp_update_matches_reference_allw_loop() -> None:
     torch.manual_seed(7)
     W = torch.randn(3, 8, dtype=torch.float32)

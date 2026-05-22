@@ -9,7 +9,10 @@ from typing import Any
 import torch
 
 import pipeline.logging as log
-from pipeline.quantization.llama_k import quantize_weight_llama_k
+from pipeline.quantization.llama_k import (
+    quantize_llama_k_group_params,
+    quantize_weight_llama_k,
+)
 from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.qlip import (
     is_weights_only_config,
@@ -218,7 +221,7 @@ class _WeightQuantizer:
             return (scale * q).to(x_dtype)
         zero = self.zero.to(x.device)
         maxq = self.maxq.to(x.device)
-        q = torch.clamp(torch.round(x / scale) + zero, 0, maxq)
+        q = torch.clamp(torch.round(x / scale + zero), 0, maxq)
         return (scale * (q - zero)).to(x_dtype)
 
     def _find_params_groupwise(self, x: torch.Tensor) -> None:
@@ -990,6 +993,11 @@ def quantize_weight_gptq(
         block_size=block_size,
         mse=mse,
     )
+    param_quant_info = _apply_gptq_k_param_quantization(
+        quantizer,
+        W,
+        k_cfg=k_cfg or {},
+    )
     quantized = _gptq_quantize_with_params(
         W,
         quantizer=quantizer,
@@ -1022,6 +1030,7 @@ def quantize_weight_gptq(
         "rtn_backend": resolved_rtn_backend,
         "qep": qep_info,
         "asymmetric_calibration": asym_info,
+        "gptq_param_quantization": param_quant_info,
     }
 
 
@@ -1233,6 +1242,107 @@ def _llama_k_rtn_quantize_weight(
         row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
         weight_mode=str(k_cfg.get("weight_mode", "llama")),
     )
+
+
+def _apply_gptq_k_param_quantization(
+    quantizer: _WeightQuantizer,
+    weight: torch.Tensor,
+    *,
+    k_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    enabled = bool(
+        k_cfg.get(
+            "gptq_scale_quantization",
+            k_cfg.get("quantize_gptq_params", k_cfg.get("quantize_params", False)),
+        )
+    )
+    info: dict[str, Any] = {
+        "enabled": enabled,
+        "scale_quantization": bool(k_cfg.get("scale_quantization", True)),
+    }
+    if not enabled:
+        return info
+    if quantizer.bits >= 16:
+        info.update({"applied": False, "reason": "bits>=16"})
+        return info
+    if quantizer.weight_groupsize <= 0:
+        raise ValueError("GPTQ k-param quantization requires grouped weights.")
+    if not bool(k_cfg.get("scale_quantization", True)):
+        info.update({"applied": False, "reason": "scale_quantization=false"})
+        return info
+
+    rows = int(weight.shape[0])
+    columns = int(weight.shape[1])
+    group_size = int(quantizer.weight_groupsize)
+    superblock_size = int(k_cfg.get("superblock_size", 256) or 256)
+    if superblock_size <= 0:
+        raise ValueError(f"k_quant.superblock_size must be positive, got {superblock_size}.")
+    if superblock_size % group_size != 0:
+        raise ValueError(
+            "k_quant.superblock_size must be divisible by weight group size, got "
+            f"{superblock_size}/{group_size}."
+        )
+    if columns % superblock_size != 0:
+        raise ValueError(
+            "GPTQ k-param quantization requires in_features divisible by superblock size, got "
+            f"{columns}/{superblock_size}."
+        )
+
+    groups = columns // group_size
+    groups_per_super = superblock_size // group_size
+    scale_grouped = quantizer.scale.reshape(rows, groups, group_size)[:, :, 0].float()
+    weight_groups = (
+        weight.detach()
+        .to(device=scale_grouped.device, dtype=torch.float32)
+        .reshape(rows, groups, group_size)
+    )
+    side_weights = weight_groups.square().mean(dim=-1).sqrt().clamp_min(1.0e-12)
+
+    if quantizer.sym:
+        quantized_scales = quantize_llama_k_group_params(
+            scales=scale_grouped,
+            weights=side_weights,
+            groups_per_super=groups_per_super,
+        )
+        if not isinstance(quantized_scales, torch.Tensor):
+            raise AssertionError("internal error: symmetric scale quantization returned tuple")
+        quantizer.scale = quantized_scales.repeat_interleave(group_size, dim=1).to(
+            device=quantizer.scale.device,
+            dtype=quantizer.scale.dtype,
+        )
+    else:
+        zero_grouped = quantizer.zero.reshape(rows, groups, group_size)[:, :, 0].float()
+        mins = (scale_grouped * zero_grouped).clamp_min(0)
+        quantized = quantize_llama_k_group_params(
+            scales=scale_grouped,
+            mins=mins,
+            weights=side_weights,
+            groups_per_super=groups_per_super,
+        )
+        if not isinstance(quantized, tuple):
+            raise AssertionError("internal error: affine scale/min quantization returned tensor")
+        quantized_scales, quantized_mins = quantized
+        quantizer.scale = quantized_scales.repeat_interleave(group_size, dim=1).to(
+            device=quantizer.scale.device,
+            dtype=quantizer.scale.dtype,
+        )
+        quantizer.zero = (
+            quantized_mins / quantized_scales.clamp_min(1.0e-30)
+        ).repeat_interleave(group_size, dim=1).to(
+            device=quantizer.zero.device,
+            dtype=quantizer.zero.dtype,
+        )
+
+    info.update(
+        {
+            "applied": True,
+            "superblock_size": superblock_size,
+            "group_size": group_size,
+            "groups_per_super": groups_per_super,
+            "side_weighting": "group_rms",
+        }
+    )
+    return info
 
 
 def _make_quantizer(
@@ -1462,7 +1572,7 @@ def _quantize_column_with_params(
         q = torch.clamp(torch.round(w / scale), -(maxq + 1), maxq)
         return (scale * q).to(w.dtype)
     zero = _column_param(zero_matrix, col_idx)
-    q = torch.clamp(torch.round(w / scale) + zero, 0, maxq)
+    q = torch.clamp(torch.round(w / scale + zero), 0, maxq)
     return (scale * (q - zero)).to(w.dtype)
 
 

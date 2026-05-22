@@ -660,6 +660,48 @@ def quantize_weight_llama_k(
     return torch.cat(output_chunks, dim=0)
 
 
+def quantize_llama_k_group_params(
+    *,
+    scales: torch.Tensor,
+    mins: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
+    groups_per_super: int,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Quantize per-group scale/min side channels with llama-k style metadata.
+
+    ``scales`` and optional ``mins`` are shaped as ``[rows, groups]``. The
+    returned tensors are dequantized fp32/fp16-like values suitable for fake
+    quantization that matches the compressed side-channel precision.
+    """
+
+    if scales.ndim != 2:
+        raise ValueError(f"Expected 2D scales, got {tuple(scales.shape)}.")
+    if weights is None:
+        weights = torch.ones_like(scales)
+    else:
+        weights = weights.to(device=scales.device, dtype=scales.dtype)
+    if weights.shape != scales.shape:
+        raise ValueError(
+            "llama-k side-channel weights shape mismatch: "
+            f"{tuple(weights.shape)} vs {tuple(scales.shape)}."
+        )
+    if mins is None:
+        return _quantize_symmetric_scales(
+            scales=scales,
+            groups_per_super=groups_per_super,
+        )
+    if mins.shape != scales.shape:
+        raise ValueError(
+            f"llama-k side-channel mins shape mismatch: {tuple(mins.shape)} vs {tuple(scales.shape)}."
+        )
+    return _quantize_affine_scale_min(
+        scales=scales,
+        mins=mins.to(device=scales.device, dtype=scales.dtype),
+        weights=weights,
+        groups_per_super=groups_per_super,
+    )
+
+
 def _quantize_affine_blocks(
     matrix: torch.Tensor,
     *,

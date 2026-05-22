@@ -12,9 +12,11 @@ INCLUDE_UNSLOTH_TINY_VALUE="${INCLUDE_UNSLOTH_TINY:-true}"
 UNSLOTH_VARIANTS_VALUE="${UNSLOTH_VARIANTS:-ud_iq2_m,ud_iq3_xxs}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 W_BITS_VALUE="${W_BITS:-3}"
+W_GROUPSIZE_VALUE="${W_GROUPSIZE:-64}"
+GPTQ_K_PARAM_QUANT_VALUE="${GPTQ_K_PARAM_QUANT:-false}"
 INCLUDE_LM_EVAL_VALUE="${INCLUDE_LM_EVAL:-true}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -29,9 +31,15 @@ unsloth_variants = [item.strip() for item in sys.argv[5].split(",") if item.stri
 save_payload = sys.argv[6].strip().lower() in {"1", "true", "yes", "y"}
 w_bits = int(sys.argv[7])
 include_lm_eval = sys.argv[8].strip().lower() in {"1", "true", "yes", "y"}
+w_groupsize = int(sys.argv[9])
+gptq_k_param_quant = sys.argv[10].strip().lower() in {"1", "true", "yes", "y"}
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
-w_tag = f"w{w_bits}gs64"
+if w_groupsize <= 0:
+    raise SystemExit(f"W_GROUPSIZE must be positive, got {w_groupsize}")
+w_tag = f"w{w_bits}gs{w_groupsize}"
+if gptq_k_param_quant:
+    w_tag += "_kparams"
 
 variant_configs = {
     "gptq": {
@@ -283,7 +291,7 @@ quantize:
       granularity:
         type: block
         axis: 0
-        block_size: 64
+        block_size: {w_groupsize}
     gptq:
       blocksize: 128
       percdamp: 0.01
@@ -298,6 +306,7 @@ quantize:
       n_steps: 16
       scale_quantization: true
       superblock_size: 256
+      gptq_scale_quantization: {str(gptq_k_param_quant).lower()}
       row_chunk_size: 128
     data:
       dataset: text
@@ -397,7 +406,7 @@ eval:
 (out_dir / "run_order.txt").write_text("\n".join(str(path) for path in paths) + "\n", encoding="utf-8")
 (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 eval_label = "full-eval" if include_lm_eval else "dist-proxy-only"
-print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits} ({w_tag})")
+print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits}, W_GROUPSIZE={w_groupsize}, GPTQ_K_PARAM_QUANT={gptq_k_param_quant} ({w_tag})")
 for row in manifest:
     print(f"{row['kind']}: {row['run_name']} -> {row['config_path']}")
 PY
