@@ -1676,19 +1676,30 @@ def _apply_ffn_hidden_permutation_gauge(
         "down_norm_desc",
         "down_col_norm_balanced",
         "down_norm_balanced",
+        "profile_pc1",
+        "profile_pc1_balanced",
+        "down_profile_pc1",
+        "down_profile_pc1_balanced",
         "ffn_weight_norm_desc",
         "ffn_norm_desc",
         "ffn_weight_norm_balanced",
         "ffn_norm_balanced",
     }:
-        score_kind = "down_col_norm" if kind.startswith("down") else "ffn_weight_norm"
-        score = _ffn_hidden_permutation_score(
-            score_kind,
-            up=up,
-            gate=gate,
-            down=down,
-        )
-        order = torch.argsort(score, descending=True)
+        if "profile_pc1" in kind:
+            order = _ffn_down_profile_pc1_order(
+                down,
+                sample_rows=int(cfg.get("sample_rows", 512)),
+                seed=int(cfg.get("seed", 0)),
+            )
+        else:
+            score_kind = "down_col_norm" if kind.startswith("down") else "ffn_weight_norm"
+            score = _ffn_hidden_permutation_score(
+                score_kind,
+                up=up,
+                gate=gate,
+                down=down,
+            )
+            order = torch.argsort(score, descending=True)
         if kind.endswith("_balanced"):
             order = _balanced_order(
                 order,
@@ -2028,6 +2039,29 @@ def _ffn_hidden_permutation_score(
     up_score = up.weight.detach().float().pow(2).sum(dim=1)
     gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
     return down_score + 0.5 * (up_score + gate_score)
+
+
+def _ffn_down_profile_pc1_order(
+    down: torch.nn.Linear,
+    *,
+    sample_rows: int,
+    seed: int,
+) -> torch.Tensor:
+    weight = down.weight.detach().float()
+    rows = int(weight.shape[0])
+    sample = min(max(int(sample_rows), 1), rows)
+    if sample < rows:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(seed) + 17)
+        row_idx = torch.randperm(rows, generator=generator)[:sample].to(device=weight.device)
+        weight = weight.index_select(0, row_idx)
+    features = torch.log1p(weight.abs()).T.contiguous()
+    features = features - features.mean(dim=0, keepdim=True)
+    if features.shape[0] < 2 or features.shape[1] < 2:
+        return torch.arange(int(down.weight.shape[1]), dtype=torch.long, device=down.weight.device)
+    _, _, v = torch.pca_lowrank(features, q=1, center=False, niter=2)
+    score = features @ v[:, 0]
+    return torch.argsort(score, descending=False).to(device=down.weight.device)
 
 
 def _scale_summary(scale: torch.Tensor, *, prefix: str) -> dict[str, float]:
