@@ -11,6 +11,10 @@ The intended TheStage flow is:
 - run a pipeline config: `thestage project run -cid <container_id> -t "<title>" "bash scripts/run_thestage_pipeline.sh <config> --force"`
 - run other project commands in the container via `thestage project run`, not via local `uv run ...`
 
+Keep TheStage remote commands quote-simple. Prefer `bash scripts/... <config> --force` or `KEY=value bash scripts/...` over `bash -lc '...'`. If a command needs nested quotes, heredocs, JSON/YAML literals, Python one-liners with quotes, loops, or command substitutions, put that logic in a script or config file first and run the script/config through TheStage. Before important runs, inspect generated configs and treat quote errors like `unexpected EOF while looking for matching quote` as orchestration failures, not experiment results.
+
+For experiment batches, submit each independent config/run as its own queued TheStage task, usually with `-nl`. Do not wrap a sweep in one remote shell loop like `while read config; do bash scripts/run_thestage_pipeline.sh "$config"; done` inside a single `thestage project run`: one failure will stop the whole batch, hide unscheduled variants, and make result attribution ambiguous. Generate or inspect the config list first, then queue one task per variant with a title that identifies the variant and eval mode.
+
 `scripts/setup_thestage_container.sh` is a one-time container bootstrap. It sets up `/workspace/misc/.local/.env`, `/root/.env`, `/root/.ssh`, `/workspace/misc/.venv`, persistent caches, and clones `qlip-algorithms` from `develop` into `/workspace/misc/qlip-algorithms`. Do not reintroduce per-command bootstrap wrappers or shell hacks.
 
 For a fresh container, assemble the environment like this:

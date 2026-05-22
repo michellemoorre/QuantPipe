@@ -12,8 +12,9 @@ INCLUDE_UNSLOTH_TINY_VALUE="${INCLUDE_UNSLOTH_TINY:-true}"
 UNSLOTH_VARIANTS_VALUE="${UNSLOTH_VARIANTS:-ud_iq2_m,ud_iq3_xxs}"
 SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 W_BITS_VALUE="${W_BITS:-3}"
+INCLUDE_LM_EVAL_VALUE="${INCLUDE_LM_EVAL:-true}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -27,6 +28,7 @@ include_unsloth_tiny = sys.argv[4].strip().lower() in {"1", "true", "yes", "y"}
 unsloth_variants = [item.strip() for item in sys.argv[5].split(",") if item.strip()]
 save_payload = sys.argv[6].strip().lower() in {"1", "true", "yes", "y"}
 w_bits = int(sys.argv[7])
+include_lm_eval = sys.argv[8].strip().lower() in {"1", "true", "yes", "y"}
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 w_tag = f"w{w_bits}gs64"
@@ -123,6 +125,29 @@ def lm_eval_full() -> str:
 """
 
 
+def eval_pipeline_steps() -> str:
+    text = """  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_light
+"""
+    if include_lm_eval:
+        text += """  - step: eval
+    name: eval_ifeval
+    use: lm_eval_ifeval
+  - step: eval
+    name: eval_mmlu_pro
+    use: lm_eval_mmlu_pro
+"""
+    return text
+
+
+def eval_config_block() -> str:
+    text = dist_proxy_eval()
+    if include_lm_eval:
+        text += lm_eval_full()
+    return text
+
+
 def ple_aqlm_block() -> str:
     return f"""ple_aqlm_coding:
   ple_aqlm_robust_rho025_g8_k128_m1:
@@ -216,15 +241,7 @@ pipeline:
   - step: materialize
     name: save_checkpoint
     use: save_model_state
-  - step: eval
-    name: eval_dist_proxy
-    use: dist_proxy_light
-  - step: eval
-    name: eval_ifeval
-    use: lm_eval_ifeval
-  - step: eval
-    name: eval_mmlu_pro
-    use: lm_eval_mmlu_pro
+{eval_pipeline_steps()}
 
 load:
   gemma4_e2b_it_bf16:
@@ -297,7 +314,7 @@ materialize:
     save_model_state: true
 
 eval:
-{dist_proxy_eval()}{lm_eval_full()}""",
+{eval_config_block()}""",
         kind="ours_quant_init_full",
         tag=tag,
         run_name=run_name,
@@ -320,15 +337,7 @@ pipeline:
   - step: ple_aqlm_coding
     name: ple_aqlm_robust_rho025_g8_k128_m1
     use: ple_aqlm_robust_rho025_g8_k128_m1
-  - step: eval
-    name: eval_dist_proxy
-    use: dist_proxy_light
-  - step: eval
-    name: eval_ifeval
-    use: lm_eval_ifeval
-  - step: eval
-    name: eval_mmlu_pro
-    use: lm_eval_mmlu_pro
+{eval_pipeline_steps()}
 
 load:
   gemma4_e2b_it_bf16:
@@ -340,7 +349,7 @@ load:
 
 {ple_aqlm_block()}
 eval:
-{dist_proxy_eval()}{lm_eval_full()}""",
+{eval_config_block()}""",
         kind="ple_only_full",
         tag="ple_aqlm_robust_rho025",
         run_name=run_name,
@@ -363,15 +372,7 @@ pipeline:
   - step: load
     name: load_model
     use: {load_name}
-  - step: eval
-    name: eval_dist_proxy
-    use: dist_proxy_light
-  - step: eval
-    name: eval_ifeval
-    use: lm_eval_ifeval
-  - step: eval
-    name: eval_mmlu_pro
-    use: lm_eval_mmlu_pro
+{eval_pipeline_steps()}
 
 load:
   {load_name}:
@@ -386,7 +387,7 @@ load:
       strict: false
 
 eval:
-{dist_proxy_eval()}{lm_eval_full()}""",
+{eval_config_block()}""",
             kind="unsloth_tiny_full",
             tag=tag,
             run_name=run_name,
@@ -395,7 +396,8 @@ eval:
 
 (out_dir / "run_order.txt").write_text("\n".join(str(path) for path in paths) + "\n", encoding="utf-8")
 (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-print(f"Generated {len(paths)} full-eval configs in {out_dir} with W_BITS={w_bits} ({w_tag})")
+eval_label = "full-eval" if include_lm_eval else "dist-proxy-only"
+print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits} ({w_tag})")
 for row in manifest:
     print(f"{row['kind']}: {row['run_name']} -> {row['config_path']}")
 PY
