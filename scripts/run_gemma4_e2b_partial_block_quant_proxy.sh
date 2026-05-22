@@ -22,11 +22,18 @@ GPTQ_OBR_BETA_VALUE="${GPTQ_OBR_BETA:-0.5}"
 GPTQ_OBR_SWEEPS_VALUE="${GPTQ_OBR_SWEEPS:-1}"
 GPTQ_OBR_SELECTION_VALUE="${GPTQ_OBR_SELECTION:-hessian_error}"
 GPTQ_OBR_SIGN_VALUE="${GPTQ_OBR_SIGN:-auto}"
+GPTQ_GAUGE_VALUE="${GPTQ_GAUGE:-none}"
+GPTQ_GAUGE_BETA_VALUE="${GPTQ_GAUGE_BETA:-0.5}"
+GPTQ_GAUGE_CLIP_VALUE="${GPTQ_GAUGE_CLIP:-2.0}"
+GPTQ_GAUGE_NORMALIZE_VALUE="${GPTQ_GAUGE_NORMALIZE:-group_median}"
+GPTQ_GAUGE_GROUPSIZE_VALUE="${GPTQ_GAUGE_GROUPSIZE:-${W_GROUPSIZE_VALUE}}"
+GPTQ_GAUGE_PERM_KIND_VALUE="${GPTQ_GAUGE_PERM_KIND:-down_col_norm_balanced}"
+GPTQ_GAUGE_NORM_MODE_VALUE="${GPTQ_GAUGE_NORM_MODE:-reverse}"
 QUANTIZE_TOKEN_EMBED_VALUE="${QUANTIZE_TOKEN_EMBED:-false}"
 MATERIALIZE_VALUE="${MATERIALIZE:-false}"
 USE_PLE_AQLM_VALUE="${USE_PLE_AQLM:-true}"
 
-python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" "$USE_PLE_AQLM_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANT_VALUE" "$LAYER_IDS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_OBR_ORDER_VALUE" "$GPTQ_OBR_ORDER_ALPHA_VALUE" "$GPTQ_OBR_ORDER_SELECTION_VALUE" "$GPTQ_OBR_ORDER_DIRECTION_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$GPTQ_GAUGE_VALUE" "$GPTQ_GAUGE_BETA_VALUE" "$GPTQ_GAUGE_CLIP_VALUE" "$GPTQ_GAUGE_NORMALIZE_VALUE" "$GPTQ_GAUGE_GROUPSIZE_VALUE" "$GPTQ_GAUGE_PERM_KIND_VALUE" "$GPTQ_GAUGE_NORM_MODE_VALUE" "$QUANTIZE_TOKEN_EMBED_VALUE" "$MATERIALIZE_VALUE" "$USE_PLE_AQLM_VALUE" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -49,9 +56,16 @@ gptq_obr_beta = float(sys.argv[14])
 gptq_obr_sweeps = int(sys.argv[15])
 gptq_obr_selection = sys.argv[16].strip()
 gptq_obr_sign = sys.argv[17].strip()
-quantize_token_embed = sys.argv[18].strip().lower() in {"1", "true", "yes", "y"}
-materialize = sys.argv[19].strip().lower() in {"1", "true", "yes", "y"}
-use_ple_aqlm = sys.argv[20].strip().lower() in {"1", "true", "yes", "y"}
+gptq_gauge = sys.argv[18].strip().lower()
+gptq_gauge_beta = float(sys.argv[19])
+gptq_gauge_clip = float(sys.argv[20])
+gptq_gauge_normalize = sys.argv[21].strip()
+gptq_gauge_groupsize = int(sys.argv[22])
+gptq_gauge_perm_kind = sys.argv[23].strip()
+gptq_gauge_norm_mode = sys.argv[24].strip()
+quantize_token_embed = sys.argv[25].strip().lower() in {"1", "true", "yes", "y"}
+materialize = sys.argv[26].strip().lower() in {"1", "true", "yes", "y"}
+use_ple_aqlm = sys.argv[27].strip().lower() in {"1", "true", "yes", "y"}
 
 if not layer_ids:
     raise SystemExit("LAYER_IDS must contain at least one layer index")
@@ -83,6 +97,51 @@ if gptq_obr_order:
     w_tag += f"_obrorder_a{gptq_obr_order_alpha:g}_{gptq_obr_order_direction}"
 if gptq_obr_quant_correction:
     w_tag += f"_obrcorr_a{gptq_obr_alpha:g}_b{gptq_obr_beta:g}_s{gptq_obr_sweeps}"
+
+gauge_tokens = {
+    part.strip()
+    for item in gptq_gauge.replace("+", ",").split(",")
+    for part in [item.strip()]
+    if part.strip()
+}
+if gauge_tokens & {"", "none", "false", "0", "off"}:
+    gauge_tokens -= {"", "none", "false", "0", "off"}
+aliases = {
+    "ffn_perm_scale": {"ffn_perm", "ffn_scale"},
+    "ffn_all": {"ffn_perm", "ffn_scale"},
+    "reverse_sq_mlp": {"sq_mlp"},
+    "reverse_sq_attn": {"sq_attn"},
+    "reverse_sq_all": {"sq_all"},
+    "sq_mlp": {"sq_mlp"},
+    "sq_attn": {"sq_attn"},
+    "sq_all": {"sq_all"},
+}
+expanded_gauge_tokens = set()
+for token in gauge_tokens:
+    expanded_gauge_tokens.update(aliases.get(token, {token}))
+gauge_tokens = expanded_gauge_tokens
+unknown_gauge_tokens = gauge_tokens - {"ffn_perm", "ffn_scale", "sq_mlp", "sq_attn", "sq_all"}
+if unknown_gauge_tokens:
+    raise SystemExit(
+        "Unknown GPTQ_GAUGE tokens: "
+        + ", ".join(sorted(unknown_gauge_tokens))
+        + ". Use none, ffn_perm, ffn_scale, ffn_perm_scale, reverse_sq_mlp, "
+        + "reverse_sq_attn, reverse_sq_all, or comma/+ combinations."
+    )
+if gauge_tokens:
+    gauge_tag_parts = []
+    if "ffn_perm" in gauge_tokens:
+        gauge_tag_parts.append("ffnperm")
+    if "ffn_scale" in gauge_tokens:
+        gauge_tag_parts.append(f"ffnscale_b{gptq_gauge_beta:g}_c{gptq_gauge_clip:g}")
+    if "sq_all" in gauge_tokens:
+        gauge_tag_parts.append(f"rsqall_b{gptq_gauge_beta:g}_c{gptq_gauge_clip:g}")
+    else:
+        if "sq_mlp" in gauge_tokens:
+            gauge_tag_parts.append(f"rsqmlp_b{gptq_gauge_beta:g}_c{gptq_gauge_clip:g}")
+        if "sq_attn" in gauge_tokens:
+            gauge_tag_parts.append(f"rsqattn_b{gptq_gauge_beta:g}_c{gptq_gauge_clip:g}")
+    w_tag += "_gauge_" + "_".join(gauge_tag_parts)
 
 item = variant_configs[variant]
 tag = item["tag"]
@@ -189,6 +248,43 @@ if gptq_obr_quant_correction:
         accept_only_improved: true
 """
 
+gauge_block = ""
+if gauge_tokens:
+    gauge_sections = ""
+    if "ffn_perm" in gauge_tokens:
+        gauge_sections += f"""        ffn_hidden_permutation:
+          kind: {gptq_gauge_perm_kind}
+          block_size: {gptq_gauge_groupsize}
+"""
+    if "ffn_scale" in gauge_tokens:
+        gauge_sections += f"""        ffn_hidden_scale:
+          kind: down_col_norm
+          beta: {gptq_gauge_beta}
+          clip: {gptq_gauge_clip}
+          normalize: {gptq_gauge_normalize}
+          group_size: {gptq_gauge_groupsize}
+"""
+    if "sq_all" in gauge_tokens:
+        norm_sites = "all"
+    else:
+        norm_sites = ",".join(
+            site
+            for token, site in (("sq_attn", "attn"), ("sq_mlp", "mlp"))
+            if token in gauge_tokens
+        )
+    if norm_sites:
+        gauge_sections += f"""        norm_input_scale:
+          sites: {norm_sites}
+          mode: {gptq_gauge_norm_mode}
+          beta: {gptq_gauge_beta}
+          clip: {gptq_gauge_clip}
+          normalize: {gptq_gauge_normalize}
+          group_size: {gptq_gauge_groupsize}
+"""
+    gauge_block = f"""      gauge:
+        enabled: true
+{gauge_sections}"""
+
 path.write_text(
     f"""run:
   name: {run_name}
@@ -253,7 +349,7 @@ quantize:
       rtn_row_chunk_size: 128
       sequential_groups: true
       fallback_rtn_backend: llama_k
-{item["gptq_extra"]}{obr_order_block}{obr_quant_correction_block}    k_quant:
+{item["gptq_extra"]}{obr_order_block}{obr_quant_correction_block}{gauge_block}    k_quant:
       weight_mode: llama
       n_steps: 16
       scale_quantization: true

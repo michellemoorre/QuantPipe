@@ -114,6 +114,14 @@ class _OBRQuantOrderConfig:
 
 
 @dataclass(frozen=True)
+class _GPTQGaugeConfig:
+    enabled: bool = False
+    ffn_hidden_permutation: dict[str, Any] | None = None
+    ffn_hidden_scale: dict[str, Any] | None = None
+    norm_input_scale: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class _LayerInputSample:
     hidden_state: torch.Tensor
     args_tail: tuple[Any, ...]
@@ -388,10 +396,30 @@ def describe_gptq_quantization(config: dict[str, Any]) -> str:
             f" + obr-quant(alpha={obr_quant_cfg.alpha:g},"
             f" beta={obr_quant_cfg.beta:g}, sweeps={obr_quant_cfg.sweeps})"
         )
+    gauge_cfg = _resolve_gptq_gauge_config(gptq_cfg)
+    gauge_text = ""
+    if gauge_cfg.enabled:
+        parts: list[str] = []
+        if gauge_cfg.ffn_hidden_permutation is not None:
+            parts.append(
+                "ffn-perm="
+                + str(gauge_cfg.ffn_hidden_permutation.get("kind", "down_col_norm_balanced"))
+            )
+        if gauge_cfg.ffn_hidden_scale is not None:
+            parts.append(
+                "ffn-scale="
+                + str(gauge_cfg.ffn_hidden_scale.get("kind", "down_col_norm"))
+            )
+        if gauge_cfg.norm_input_scale is not None:
+            parts.append(
+                "norm-scale="
+                + str(gauge_cfg.norm_input_scale.get("sites", "all"))
+            )
+        gauge_text = " + gauge(" + ",".join(parts) + ")"
     return (
         f"{bit_text}  |  GPTQ materialized layerwise "
         f"{group_text}{act_order_text}{qep_text}{asym_text}"
-        f"{obr_order_text}{obr_quant_text}{rtn_text}{fallback_text}"
+        f"{obr_order_text}{obr_quant_text}{gauge_text}{rtn_text}{fallback_text}"
     )
 
 
@@ -478,10 +506,12 @@ def run_gptq_quantization(
     asym_cfg = _resolve_asymmetric_calibration_config(gptq_cfg)
     obr_order_cfg = _resolve_obr_quant_order_config(gptq_cfg)
     obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
+    gauge_cfg = _resolve_gptq_gauge_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
 
     records: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    gauge_records: list[dict[str, Any]] = []
     total_params = 0
 
     layer_owned_names = {
@@ -672,6 +702,7 @@ def run_gptq_quantization(
                     "sign": obr_quant_cfg.sign,
                     "accept_only_improved": obr_quant_cfg.accept_only_improved,
                 },
+                "gauge": _gptq_gauge_meta(gauge_cfg, gauge_records),
                 "calibration_mode": "decoder_layer_cache",
                 "initial_decoder_input_captures": initial_capture_count,
                 "hessian_layer_forwards": 0,
@@ -715,6 +746,21 @@ def run_gptq_quantization(
             if name.startswith(layer_prefix + ".")
         }
         if layer_linears:
+            down_name = f"{layer_prefix}.mlp.down_proj"
+            default_gauge_group_size = blocksize
+            if down_name in config_by_name:
+                default_gauge_group_size = _resolve_block_size(
+                    config_by_name[down_name]["weights_granularity"]
+                )
+            gauge_info = _apply_gptq_gauge_to_layer(
+                _layer,
+                layer_index=layer_index,
+                layer_prefix=layer_prefix,
+                config=gauge_cfg,
+                default_group_size=default_gauge_group_size,
+            )
+            if gauge_info.get("applied"):
+                gauge_records.append(gauge_info)
             reference_layer = _make_reference_layer(
                 _layer,
                 qep_cfg=qep_cfg,
@@ -870,6 +916,7 @@ def run_gptq_quantization(
                 "sign": obr_quant_cfg.sign,
                 "accept_only_improved": obr_quant_cfg.accept_only_improved,
             },
+            "gauge": _gptq_gauge_meta(gauge_cfg, gauge_records),
             "calibration_mode": "decoder_layer_cache",
             "initial_decoder_input_captures": initial_capture_count,
             "hessian_layer_forwards": hessian_forward_count,
@@ -1408,6 +1455,70 @@ def _resolve_obr_quant_order_config(gptq_cfg: dict[str, Any]) -> _OBRQuantOrderC
     )
 
 
+def _resolve_gptq_gauge_config(gptq_cfg: dict[str, Any]) -> _GPTQGaugeConfig:
+    raw = gptq_cfg.get("gauge", gptq_cfg.get("pre_quant_gauge", {}))
+    if isinstance(raw, bool):
+        cfg: dict[str, Any] = {"enabled": raw}
+    else:
+        cfg = dict(raw or {})
+    enabled = bool(cfg.get("enabled", False))
+    if not enabled:
+        return _GPTQGaugeConfig(enabled=False)
+
+    ffn_perm = _resolve_optional_gauge_section(
+        cfg,
+        "ffn_hidden_permutation",
+        aliases=("ffn_permutation", "permutation", "perm"),
+    )
+    ffn_scale = _resolve_optional_gauge_section(
+        cfg,
+        "ffn_hidden_scale",
+        aliases=("d_transform", "ffn_scale", "hidden_scale"),
+    )
+    norm_scale = _resolve_optional_gauge_section(
+        cfg,
+        "norm_input_scale",
+        aliases=("reverse_smoothquant", "smoothquant", "norm_scale"),
+    )
+
+    if ffn_perm is None and ffn_scale is None and norm_scale is None:
+        raise ValueError(
+            "gptq.gauge.enabled=true requires at least one of "
+            "ffn_hidden_permutation, ffn_hidden_scale, or norm_input_scale."
+        )
+    return _GPTQGaugeConfig(
+        enabled=True,
+        ffn_hidden_permutation=ffn_perm,
+        ffn_hidden_scale=ffn_scale,
+        norm_input_scale=norm_scale,
+    )
+
+
+def _resolve_optional_gauge_section(
+    cfg: dict[str, Any],
+    name: str,
+    *,
+    aliases: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
+    keys = (name, *aliases)
+    for key in keys:
+        if key not in cfg:
+            continue
+        raw = cfg.get(key)
+        if raw is None or raw is False:
+            return None
+        if raw is True:
+            return {"enabled": True}
+        if not isinstance(raw, dict):
+            raise ValueError(f"gptq.gauge.{key} must be a mapping, true, false, or omitted.")
+        section = dict(raw)
+        if section.get("enabled", True) is False:
+            return None
+        section["enabled"] = True
+        return section
+    return None
+
+
 def _resolve_fisher_weight_config(
     gptq_cfg: dict[str, Any],
     *,
@@ -1456,6 +1567,509 @@ def _llama_k_rtn_meta(k_cfg: dict[str, Any]) -> dict[str, Any]:
         ),
         "row_chunk_size": int(k_cfg.get("row_chunk_size", 128)),
     }
+
+
+def _gptq_gauge_meta(
+    config: _GPTQGaugeConfig,
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "enabled": config.enabled,
+        "applied_layers": len(records),
+        "ffn_hidden_permutation": _compact_gauge_section(config.ffn_hidden_permutation),
+        "ffn_hidden_scale": _compact_gauge_section(config.ffn_hidden_scale),
+        "norm_input_scale": _compact_gauge_section(config.norm_input_scale),
+        "layers": records,
+    }
+
+
+def _compact_gauge_section(section: dict[str, Any] | None) -> dict[str, Any] | None:
+    if section is None:
+        return None
+    compact: dict[str, Any] = {"enabled": True}
+    for key in (
+        "kind",
+        "mode",
+        "sites",
+        "beta",
+        "clip",
+        "normalize",
+        "group_size",
+        "seed",
+        "block_size",
+    ):
+        if key in section:
+            compact[key] = section[key]
+    return compact
+
+
+def _apply_gptq_gauge_to_layer(
+    layer: torch.nn.Module,
+    *,
+    layer_index: int,
+    layer_prefix: str,
+    config: _GPTQGaugeConfig,
+    default_group_size: int,
+) -> dict[str, Any]:
+    if not config.enabled:
+        return {"enabled": False, "applied": False}
+
+    started: dict[str, Any] = {
+        "enabled": True,
+        "applied": False,
+        "layer_index": int(layer_index),
+        "layer_prefix": layer_prefix,
+    }
+
+    norm_info = _apply_norm_input_scale_gauge(
+        layer,
+        config.norm_input_scale,
+        default_group_size=default_group_size,
+    )
+    if norm_info.get("applied"):
+        started["norm_input_scale"] = norm_info
+        started["applied"] = True
+
+    perm_info = _apply_ffn_hidden_permutation_gauge(layer, config.ffn_hidden_permutation)
+    if perm_info.get("applied"):
+        started["ffn_hidden_permutation"] = perm_info
+        started["applied"] = True
+
+    scale_info = _apply_ffn_hidden_scale_gauge(
+        layer,
+        config.ffn_hidden_scale,
+        default_group_size=default_group_size,
+    )
+    if scale_info.get("applied"):
+        started["ffn_hidden_scale"] = scale_info
+        started["applied"] = True
+
+    return started
+
+
+def _apply_ffn_hidden_permutation_gauge(
+    layer: torch.nn.Module,
+    cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if cfg is None:
+        return {"enabled": False, "applied": False}
+    up = _get_layer_linear(layer, "mlp.up_proj")
+    gate = _get_layer_linear(layer, "mlp.gate_proj")
+    down = _get_layer_linear(layer, "mlp.down_proj")
+    if up is None or gate is None or down is None:
+        return {"enabled": True, "applied": False, "reason": "missing_ffn_modules"}
+    _validate_ffn_gauge_shapes(up=up, gate=gate, down=down)
+
+    kind = str(cfg.get("kind", "down_col_norm_balanced")).lower()
+    size = int(down.weight.shape[1])
+    device = down.weight.device
+    if kind == "identity":
+        return {"enabled": True, "applied": False, "kind": kind, "reason": "identity"}
+    if kind == "reverse":
+        perm = torch.arange(size - 1, -1, -1, dtype=torch.long, device=device)
+    elif kind == "random":
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(cfg.get("seed", 0)))
+        perm = torch.randperm(size, generator=generator).to(device=device)
+    elif kind in {
+        "down_col_norm_desc",
+        "down_norm_desc",
+        "down_col_norm_balanced",
+        "down_norm_balanced",
+        "ffn_weight_norm_desc",
+        "ffn_norm_desc",
+        "ffn_weight_norm_balanced",
+        "ffn_norm_balanced",
+    }:
+        score_kind = "down_col_norm" if kind.startswith("down") else "ffn_weight_norm"
+        score = _ffn_hidden_permutation_score(
+            score_kind,
+            up=up,
+            gate=gate,
+            down=down,
+        )
+        order = torch.argsort(score, descending=True)
+        if kind.endswith("_balanced"):
+            order = _balanced_order(
+                order,
+                block_size=int(cfg.get("block_size", cfg.get("group_size", 64))),
+            )
+        perm = order.to(device=device)
+    else:
+        raise ValueError(f"Unsupported gptq.gauge.ffn_hidden_permutation.kind: {kind!r}")
+
+    with torch.no_grad():
+        up.weight.copy_(up.weight.index_select(0, perm.to(device=up.weight.device)))
+        gate.weight.copy_(gate.weight.index_select(0, perm.to(device=gate.weight.device)))
+        down.weight.copy_(down.weight.index_select(1, perm.to(device=down.weight.device)))
+        if getattr(up, "bias", None) is not None:
+            up.bias.copy_(up.bias.index_select(0, perm.to(device=up.bias.device)))
+        if getattr(gate, "bias", None) is not None:
+            gate.bias.copy_(gate.bias.index_select(0, perm.to(device=gate.bias.device)))
+
+    return {
+        "enabled": True,
+        "applied": True,
+        "kind": kind,
+        "perm_first16": [int(x) for x in perm.detach().cpu()[:16].tolist()],
+    }
+
+
+def _apply_ffn_hidden_scale_gauge(
+    layer: torch.nn.Module,
+    cfg: dict[str, Any] | None,
+    *,
+    default_group_size: int,
+) -> dict[str, Any]:
+    if cfg is None:
+        return {"enabled": False, "applied": False}
+    up = _get_layer_linear(layer, "mlp.up_proj")
+    down = _get_layer_linear(layer, "mlp.down_proj")
+    gate = _get_layer_linear(layer, "mlp.gate_proj")
+    if up is None or down is None or gate is None:
+        return {"enabled": True, "applied": False, "reason": "missing_ffn_modules"}
+    _validate_ffn_gauge_shapes(up=up, gate=gate, down=down)
+
+    kind = str(cfg.get("kind", cfg.get("score", "down_col_norm"))).lower()
+    beta = float(cfg.get("beta", 0.5))
+    clip = float(cfg.get("clip", cfg.get("max", 2.0)))
+    group_size = int(cfg.get("group_size", default_group_size))
+    normalize = str(cfg.get("normalize", cfg.get("norm", "group_median"))).lower()
+    if clip <= 1.0:
+        raise ValueError(f"gptq.gauge.ffn_hidden_scale.clip must be > 1, got {clip}.")
+    if group_size <= 0:
+        raise ValueError(
+            f"gptq.gauge.ffn_hidden_scale.group_size must be positive, got {group_size}."
+        )
+
+    if kind in {"down_col_norm", "down_norm", "column_norm", "col_norm", "l2"}:
+        score = down.weight.detach().float().pow(2).sum(dim=0).sqrt()
+    elif kind in {"ffn_weight_norm", "ffn_norm"}:
+        down_score = down.weight.detach().float().pow(2).sum(dim=0)
+        up_score = up.weight.detach().float().pow(2).sum(dim=1)
+        gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
+        score = (down_score + 0.5 * (up_score + gate_score)).clamp_min(0.0).sqrt()
+    else:
+        raise ValueError(f"Unsupported gptq.gauge.ffn_hidden_scale.kind: {kind!r}")
+
+    scale = _score_to_scale(
+        score,
+        beta=beta,
+        clip=clip,
+        normalize=normalize,
+        group_size=group_size,
+        exponent_sign=1.0,
+    )
+    with torch.no_grad():
+        up_scale = scale.to(device=up.weight.device, dtype=up.weight.dtype)
+        down_scale = scale.to(device=down.weight.device, dtype=down.weight.dtype)
+        up.weight.mul_(up_scale[:, None])
+        if getattr(up, "bias", None) is not None:
+            up.bias.mul_(up_scale.to(device=up.bias.device, dtype=up.bias.dtype))
+        down.weight.div_(down_scale[None, :])
+    return {
+        "enabled": True,
+        "applied": True,
+        "kind": kind,
+        "beta": beta,
+        "clip": clip,
+        "normalize": normalize,
+        "group_size": group_size,
+        **_scale_summary(scale, prefix="scale"),
+    }
+
+
+def _apply_norm_input_scale_gauge(
+    layer: torch.nn.Module,
+    cfg: dict[str, Any] | None,
+    *,
+    default_group_size: int,
+) -> dict[str, Any]:
+    if cfg is None:
+        return {"enabled": False, "applied": False}
+    raw_sites = cfg.get("sites", "all")
+    if isinstance(raw_sites, str):
+        sites = {part.strip().lower() for part in raw_sites.split(",") if part.strip()}
+    else:
+        sites = {str(part).strip().lower() for part in raw_sites}
+    if not sites or "all" in sites:
+        sites = {"attn", "mlp"}
+    mode = str(cfg.get("mode", cfg.get("direction", "reverse"))).lower()
+    mode_aliases = {
+        "reverse_smoothquant": "reverse",
+        "reverse_sq": "reverse",
+        "weight_easy": "reverse",
+        "smoothquant": "smooth",
+        "sq": "smooth",
+        "activation_easy": "smooth",
+    }
+    mode = mode_aliases.get(mode, mode)
+    if mode not in {"reverse", "smooth"}:
+        raise ValueError(
+            f"Unsupported gptq.gauge.norm_input_scale.mode: {mode!r}. "
+            "Use reverse or smooth."
+        )
+    beta = float(cfg.get("beta", 0.5))
+    clip = float(cfg.get("clip", cfg.get("max", 2.0)))
+    group_size = int(cfg.get("group_size", default_group_size))
+    normalize = str(cfg.get("normalize", cfg.get("norm", "group_median"))).lower()
+    if clip <= 1.0:
+        raise ValueError(f"gptq.gauge.norm_input_scale.clip must be > 1, got {clip}.")
+    if group_size <= 0:
+        raise ValueError(
+            f"gptq.gauge.norm_input_scale.group_size must be positive, got {group_size}."
+        )
+
+    site_defs = {
+        "attn": [
+            ("input_layernorm", ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]),
+        ],
+        "mlp": [
+            ("post_attention_layernorm", ["mlp.gate_proj", "mlp.up_proj"]),
+            ("pre_feedforward_layernorm", ["mlp.gate_proj", "mlp.up_proj"]),
+        ],
+    }
+    unknown = sites - set(site_defs)
+    if unknown:
+        raise ValueError(
+            "Unsupported gptq.gauge.norm_input_scale.sites entries: "
+            + ", ".join(sorted(unknown))
+        )
+
+    exponent_sign = -1.0 if mode == "reverse" else 1.0
+    records: list[dict[str, Any]] = []
+    for site in sorted(sites):
+        applied_for_site = False
+        for norm_name, linear_names in site_defs[site]:
+            norm = _get_layer_module(layer, norm_name)
+            linears = [_get_layer_linear(layer, name) for name in linear_names]
+            if norm is None or any(linear is None for linear in linears):
+                continue
+            linear_list = [linear for linear in linears if linear is not None]
+            scale = _build_norm_consumer_scale(
+                norm=norm,
+                linears=linear_list,
+                beta=beta,
+                clip=clip,
+                normalize=normalize,
+                group_size=group_size,
+                exponent_sign=exponent_sign,
+            )
+            _apply_norm_consumer_scale(norm=norm, linears=linear_list, scale=scale)
+            records.append(
+                {
+                    "site": site,
+                    "norm": norm_name,
+                    "linears": list(linear_names),
+                    "mode": mode,
+                    "beta": beta,
+                    "clip": clip,
+                    "normalize": normalize,
+                    "group_size": group_size,
+                    **_scale_summary(scale, prefix="scale"),
+                }
+            )
+            applied_for_site = True
+            break
+        if not applied_for_site:
+            records.append({"site": site, "applied": False, "reason": "missing_modules"})
+
+    return {
+        "enabled": True,
+        "applied": any(record.get("reason") is None for record in records),
+        "sites": records,
+    }
+
+
+def _build_norm_consumer_scale(
+    *,
+    norm: torch.nn.Module,
+    linears: list[torch.nn.Linear],
+    beta: float,
+    clip: float,
+    normalize: str,
+    group_size: int,
+    exponent_sign: float,
+) -> torch.Tensor:
+    norm_weight = getattr(norm, "weight", None)
+    if not isinstance(norm_weight, torch.Tensor):
+        raise ValueError(f"{type(norm).__name__} has no tensor weight for norm gauge.")
+    hidden = int(norm_weight.numel())
+    score = torch.zeros(hidden, device=norm_weight.device, dtype=torch.float32)
+    for linear in linears:
+        if int(linear.weight.shape[1]) != hidden:
+            raise ValueError(
+                "norm_input_scale consumer dimension mismatch: "
+                f"norm={hidden}, linear={tuple(linear.weight.shape)}"
+            )
+        score.add_(linear.weight.detach().float().pow(2).sum(dim=0).to(device=score.device))
+    return _score_to_scale(
+        score.sqrt(),
+        beta=beta,
+        clip=clip,
+        normalize=normalize,
+        group_size=group_size,
+        exponent_sign=exponent_sign,
+    )
+
+
+def _apply_norm_consumer_scale(
+    *,
+    norm: torch.nn.Module,
+    linears: list[torch.nn.Linear],
+    scale: torch.Tensor,
+) -> None:
+    with torch.no_grad():
+        norm_weight = getattr(norm, "weight", None)
+        if not isinstance(norm_weight, torch.Tensor):
+            raise ValueError(f"{type(norm).__name__} has no tensor weight for norm gauge.")
+        norm_scale = scale.to(device=norm_weight.device, dtype=norm_weight.dtype)
+        norm_weight.div_(norm_scale)
+        norm_bias = getattr(norm, "bias", None)
+        if isinstance(norm_bias, torch.Tensor):
+            norm_bias.div_(norm_scale.to(device=norm_bias.device, dtype=norm_bias.dtype))
+        for linear in linears:
+            linear_scale = scale.to(device=linear.weight.device, dtype=linear.weight.dtype)
+            linear.weight.mul_(linear_scale.reshape(1, -1))
+
+
+def _score_to_scale(
+    score: torch.Tensor,
+    *,
+    beta: float,
+    clip: float,
+    normalize: str,
+    group_size: int,
+    exponent_sign: float,
+) -> torch.Tensor:
+    score = score.detach().float().clamp_min(1.0e-12)
+    reference = _scale_reference(
+        score,
+        normalize=normalize,
+        group_size=group_size,
+    ).clamp_min(1.0e-12)
+    exponent = float(exponent_sign) * float(beta)
+    return (score / reference).pow(exponent).clamp(1.0 / float(clip), float(clip))
+
+
+def _scale_reference(
+    score: torch.Tensor,
+    *,
+    normalize: str,
+    group_size: int,
+) -> torch.Tensor:
+    mode = normalize.lower()
+    aliases = {
+        "median": "global_median",
+        "global": "global_median",
+        "group": "group_median",
+        "local": "group_median",
+        "g": "group_median",
+        "g64": "group_median",
+        "group64": "group_median",
+    }
+    mode = aliases.get(mode, mode)
+    if mode == "global_median":
+        return score.median().expand_as(score)
+    if mode == "global_mean":
+        return score.mean().expand_as(score)
+    if mode in {"group_median", "local_median"}:
+        return _blockwise_reference(score, block_size=group_size, reducer="median")
+    if mode in {"group_mean", "local_mean"}:
+        return _blockwise_reference(score, block_size=group_size, reducer="mean")
+    raise ValueError(
+        f"Unsupported gauge scale normalize mode: {normalize!r}. "
+        "Use global_median, global_mean, group_median, or group_mean."
+    )
+
+
+def _blockwise_reference(
+    score: torch.Tensor,
+    *,
+    block_size: int,
+    reducer: str,
+) -> torch.Tensor:
+    reference = torch.empty_like(score)
+    width = max(int(block_size), 1)
+    for start in range(0, int(score.numel()), width):
+        end = min(int(score.numel()), start + width)
+        block = score[start:end]
+        if reducer == "median":
+            value = block.median()
+        elif reducer == "mean":
+            value = block.mean()
+        else:
+            raise ValueError(f"Unsupported blockwise reducer: {reducer!r}")
+        reference[start:end] = value
+    return reference
+
+
+def _balanced_order(order: torch.Tensor, *, block_size: int) -> torch.Tensor:
+    block_size = max(1, int(block_size))
+    size = int(order.numel())
+    block_count = int(math.ceil(size / block_size))
+    buckets: list[list[int]] = [[] for _ in range(block_count)]
+    for rank, index in enumerate(order.detach().cpu().tolist()):
+        buckets[rank % block_count].append(int(index))
+    flattened = [index for bucket in buckets for index in bucket]
+    return torch.tensor(flattened[:size], dtype=torch.long, device=order.device)
+
+
+def _ffn_hidden_permutation_score(
+    kind: str,
+    *,
+    up: torch.nn.Linear,
+    gate: torch.nn.Linear,
+    down: torch.nn.Linear,
+) -> torch.Tensor:
+    down_score = down.weight.detach().float().pow(2).sum(dim=0)
+    if kind == "down_col_norm":
+        return down_score
+    up_score = up.weight.detach().float().pow(2).sum(dim=1)
+    gate_score = gate.weight.detach().float().pow(2).sum(dim=1)
+    return down_score + 0.5 * (up_score + gate_score)
+
+
+def _scale_summary(scale: torch.Tensor, *, prefix: str) -> dict[str, float]:
+    scale = scale.detach().float()
+    quantiles = torch.quantile(
+        scale,
+        torch.tensor([0.05, 0.50, 0.95], dtype=scale.dtype, device=scale.device),
+    )
+    return {
+        f"{prefix}_min": float(scale.min().item()),
+        f"{prefix}_p05": float(quantiles[0].item()),
+        f"{prefix}_p50": float(quantiles[1].item()),
+        f"{prefix}_p95": float(quantiles[2].item()),
+        f"{prefix}_max": float(scale.max().item()),
+        f"{prefix}_mean": float(scale.mean().item()),
+    }
+
+
+def _get_layer_module(layer: torch.nn.Module, relative_name: str) -> torch.nn.Module | None:
+    try:
+        module = get_named_module(layer, relative_name)
+    except AttributeError:
+        return None
+    return module if isinstance(module, torch.nn.Module) else None
+
+
+def _get_layer_linear(layer: torch.nn.Module, relative_name: str) -> torch.nn.Linear | None:
+    module = _get_layer_module(layer, relative_name)
+    return module if isinstance(module, torch.nn.Linear) else None
+
+
+def _validate_ffn_gauge_shapes(
+    *,
+    up: torch.nn.Linear,
+    gate: torch.nn.Linear,
+    down: torch.nn.Linear,
+) -> None:
+    intermediate = int(up.weight.shape[0])
+    if int(gate.weight.shape[0]) != intermediate:
+        raise ValueError("FFN gauge requires matching gate/up output dimensions.")
+    if int(down.weight.shape[1]) != intermediate:
+        raise ValueError("FFN gauge requires down input dimension to match gate/up output.")
 
 
 def _llama_k_rtn_quantize_weight(
