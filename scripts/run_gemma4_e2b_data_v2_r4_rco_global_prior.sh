@@ -18,9 +18,9 @@ fi
 
 RCO_ROOT="${DATA_ROOT}/rco"
 RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_k3budget_data_r4}"
-RUN_DIR="${RUNS_ROOT}/${RUN_NAME}"
+ARTIFACT_DIR="${RCO_ROOT}/artifacts/${RUN_NAME}"
 CONFIG_DIR="${RCO_ROOT}/configs"
-mkdir -p "${RCO_ROOT}" "${RUN_DIR}/steps/rco_materialize/hybrid_checkpoint" "${CONFIG_DIR}"
+mkdir -p "${RCO_ROOT}" "${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint" "${CONFIG_DIR}"
 
 W2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w2gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w2_samepipe"
 K2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k2_sideq4_gs32"
@@ -35,9 +35,9 @@ W4_CHECKPOINT="${W4_CHECKPOINT:-${RUNS_ROOT}/${W4_RUN}/steps/save_checkpoint/hyb
 TEMPLATE_CHECKPOINT="${TEMPLATE_CHECKPOINT:-${RUNS_ROOT}/${TEMPLATE_RUN}/steps/save_release_text_core/hybrid_checkpoint/hybrid_checkpoint.gguf}"
 
 OPTION_DB="${RCO_ROOT}/gemma4_e2b_r4_w2_k2_k3_w4_option_db.json"
-ASSIGNMENT_JSON="${RUN_DIR}/steps/rco_search/assignment.json"
-MATERIALIZED_CHECKPOINT="${RUN_DIR}/steps/rco_materialize/hybrid_checkpoint/hybrid_checkpoint.gguf"
-MATERIALIZE_SUMMARY="${RUN_DIR}/steps/rco_materialize/summary.json"
+ASSIGNMENT_JSON="${ARTIFACT_DIR}/rco_search/assignment.json"
+MATERIALIZED_CHECKPOINT="${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint/hybrid_checkpoint.gguf"
+MATERIALIZE_SUMMARY="${ARTIFACT_DIR}/rco_materialize/summary.json"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
 "${PYTHON_BIN}" scripts/build_gemma4_e2b_rco_option_db.py \
