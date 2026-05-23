@@ -86,6 +86,43 @@ def validate_gptq_payload_roundtrip() -> None:
     _assert_close(recovered, quantized)
 
 
+def validate_asymmetric_side_q_roundtrip() -> None:
+    codes = torch.tensor(
+        [[[0, 1, 2, 3], [4, 5, 6, 7], [1, 3, 5, 7], [0, 2, 4, 6]]],
+        dtype=torch.uint8,
+    )
+    scale_q = torch.tensor([[[4, 8], [12, 15]]], dtype=torch.uint8)
+    min_q = torch.tensor([[[1, 2], [3, 4]]], dtype=torch.uint8)
+    scale_d = torch.tensor([[0.125, 0.25]], dtype=torch.bfloat16)
+    min_d = torch.tensor([[0.5, 0.75]], dtype=torch.bfloat16)
+    scales = (scale_q.float() * scale_d.float().unsqueeze(-1)).reshape(1, 4)
+    mins = (min_q.float() * min_d.float().unsqueeze(-1)).reshape(1, 4)
+    payload = {
+        "format": "torsionquant_groupwise_weight_v1",
+        "shape": (1, 16),
+        "n_bit": 3,
+        "block_size": 4,
+        "symmetric": False,
+        "scale_quantization": True,
+        "superblock_size": 8,
+        "side_q_bits": 4,
+        "codes": codes,
+        "group_scales": scales,
+        "group_mins": mins,
+        "scale_q": scale_q,
+        "scale_d": scale_d,
+        "min_q": min_q,
+        "min_d": min_d,
+    }
+    compact = compact_packed_weight_payload(payload)
+    for redundant_key in ("codes", "group_scales", "group_mins", "scale_q", "min_q"):
+        if redundant_key in compact:
+            raise AssertionError(f"compact asymmetric payload kept redundant {redundant_key}")
+    recovered = dequantize_packed_weight(compact, dtype=torch.float32, device="cpu")
+    expected = (codes.float() * scales.unsqueeze(-1) - mins.unsqueeze(-1)).reshape(1, 16)
+    _assert_close(recovered, expected)
+
+
 def validate_hybrid_gguf_roundtrip() -> None:
     payload = {
         "format": HYBRID_CHECKPOINT_FORMAT,
@@ -118,6 +155,7 @@ def validate_hybrid_gguf_roundtrip() -> None:
 def main() -> None:
     validate_manual_compact_roundtrip()
     validate_gptq_payload_roundtrip()
+    validate_asymmetric_side_q_roundtrip()
     validate_hybrid_gguf_roundtrip()
     print("packed checkpoint validation passed")
 

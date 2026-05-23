@@ -65,13 +65,42 @@ def compact_packed_weight_payload(payload: dict[str, Any]) -> dict[str, Any]:
         compact["code_storage_dtype"] = storage_dtype
     if bool(compact.get("scale_quantization", False)) and "scale_q" in compact and "scale_d" in compact:
         compact.pop("group_scales", None)
+        if not bool(compact.get("symmetric", True)):
+            _compact_side_quant_tensor(compact, "scale_q")
         if not bool(compact.get("symmetric", True)) and "min_q" in compact and "min_d" in compact:
             compact.pop("group_mins", None)
+            _compact_side_quant_tensor(compact, "min_q")
     elif isinstance(compact.get("group_scales"), torch.Tensor):
         compact["group_scales"] = compact["group_scales"].to(torch.bfloat16).contiguous()
         if isinstance(compact.get("group_mins"), torch.Tensor):
             compact["group_mins"] = compact["group_mins"].to(torch.bfloat16).contiguous()
     return compact
+
+
+def _compact_side_quant_tensor(payload: dict[str, Any], key: str) -> None:
+    q = payload.get(key)
+    if not isinstance(q, torch.Tensor):
+        return
+    side_q_bits = payload.get("side_q_bits")
+    if side_q_bits is None:
+        return
+    side_q_bits = int(side_q_bits)
+    if side_q_bits >= 8:
+        payload[key] = q.to(torch.uint8).contiguous()
+        return
+    if side_q_bits not in {2, 3, 4}:
+        # Keep uncommon side precisions byte-aligned until the runtime needs them.
+        payload[key] = q.to(torch.uint8).contiguous()
+        return
+    packed, shape, storage_dtype = _pack_codes(
+        q.to(torch.uint8),
+        n_bit=side_q_bits,
+        symmetric=False,
+    )
+    payload.pop(key, None)
+    payload[f"{key}_packed"] = packed
+    payload[f"{key}_shape"] = shape
+    payload[f"{key}_storage_dtype"] = storage_dtype
 
 
 def make_hybrid_checkpoint_payload(
@@ -281,7 +310,7 @@ def _decode_group_scales(payload: dict[str, Any]) -> torch.Tensor:
     scales = payload.get("group_scales")
     if isinstance(scales, torch.Tensor):
         return scales
-    scale_q = payload.get("scale_q")
+    scale_q = _decode_side_quant_tensor(payload, "scale_q")
     scale_d = payload.get("scale_d")
     if not isinstance(scale_q, torch.Tensor) or not isinstance(scale_d, torch.Tensor):
         raise ValueError("Packed weight payload has neither group_scales nor scale_q/scale_d.")
@@ -298,7 +327,7 @@ def _decode_group_mins(payload: dict[str, Any]) -> torch.Tensor:
     mins = payload.get("group_mins")
     if isinstance(mins, torch.Tensor):
         return mins
-    min_q = payload.get("min_q")
+    min_q = _decode_side_quant_tensor(payload, "min_q")
     min_d = payload.get("min_d")
     if not isinstance(min_q, torch.Tensor) or not isinstance(min_d, torch.Tensor):
         raise ValueError("Asymmetric packed weight payload has neither group_mins nor min_q/min_d.")
@@ -309,6 +338,24 @@ def _decode_group_mins(payload: dict[str, Any]) -> torch.Tensor:
         min_q.float().reshape(rows, groups // groups_per_super, groups_per_super)
         * min_d.float().reshape(rows, groups // groups_per_super, 1)
     ).reshape(rows, groups)
+
+
+def _decode_side_quant_tensor(payload: dict[str, Any], key: str) -> torch.Tensor | None:
+    value = payload.get(key)
+    if isinstance(value, torch.Tensor):
+        return value
+    packed = payload.get(f"{key}_packed")
+    if not isinstance(packed, torch.Tensor):
+        return None
+    shape = tuple(int(value) for value in payload[f"{key}_shape"])
+    storage_dtype = str(payload.get(f"{key}_storage_dtype") or "uint8")
+    return _unpack_codes(
+        packed,
+        shape=shape,
+        n_bit=int(payload["side_q_bits"]),
+        symmetric=False,
+        storage_dtype=storage_dtype,
+    )
 
 
 def _groups_per_superblock(payload: dict[str, Any]) -> int:
