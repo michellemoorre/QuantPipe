@@ -380,6 +380,7 @@ def test_setup_trainable_r1_registers_rotation_without_baking_base_weights(tmp_p
         {"method": "rotate", "fuse_norms": True, "apply_r4": False},
         {"r1": {"mode": "hadamard"}},
         artifacts,
+        detached_lm_head_pre_fusion=False,
     )
 
     assert torch.allclose(model.model.layers[0].self_attn.q_proj.weight, q_proj_before)
@@ -472,6 +473,7 @@ def test_optimize_step_runs_with_runtime_magnitude_sparsity(tmp_path: Path, monk
         {"method": "rotate", "fuse_norms": True, "apply_r4": True},
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         transform_artifacts,
+        detached_lm_head_pre_fusion=False,
     )
     r1_before = model._sq_R1.detach().clone()
     sparsify_step(
@@ -520,6 +522,7 @@ def test_optimize_step_runs_with_runtime_sparsity_and_quantization_groups(
         {"method": "rotate", "fuse_norms": True, "apply_r4": True},
         {"r1": {"mode": "hadamard"}, "r2": {"enabled": True, "mode": "hadamard"}},
         transform_artifacts,
+        detached_lm_head_pre_fusion=False,
     )
     activate_optimization_runtime(context)
     model.lm_head.weight.requires_grad_(True)
