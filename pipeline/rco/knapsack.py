@@ -18,7 +18,10 @@ def solve_assignment_dp(
     if target_variable_bytes < 0:
         raise ValueError("target_variable_bytes must be non-negative")
 
-    target_units = math.ceil(target_variable_bytes / byte_granularity)
+    target_units = sum(
+        max(math.ceil(int(module["costs"][option]) / byte_granularity) for option in option_names)
+        for module in modules
+    )
     if target_units <= 0:
         raise ValueError(
             f"target_variable_bytes={target_variable_bytes} is too small for granularity={byte_granularity}"
