@@ -6,6 +6,11 @@ from typing import Any
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.quantization.packed_checkpoint import (
+    HYBRID_CHECKPOINT_FORMAT,
+    dequantize_packed_weight,
+)
+from pipeline.selectors import get_named_module
 
 
 def load_step(context: RunContext, config: dict[str, Any], artifacts: StepArtifacts) -> None:
@@ -218,6 +223,14 @@ def _maybe_load_checkpoint(
         raise RuntimeError("torch is required to load an external checkpoint.") from exc
 
     raw_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if isinstance(raw_checkpoint, dict) and raw_checkpoint.get("format") == HYBRID_CHECKPOINT_FORMAT:
+        return _apply_hybrid_checkpoint(
+            model=model,
+            checkpoint=raw_checkpoint,
+            checkpoint_path=checkpoint_path,
+            strict=bool(checkpoint_cfg.get("strict", False)),
+        )
+
     requested_key = checkpoint_cfg.get("key")
     state_dict, source_key = _extract_checkpoint_state_dict(
         raw_checkpoint,
@@ -246,6 +259,104 @@ def _maybe_load_checkpoint(
         "unexpected_key_count": len(unexpected_keys),
         "missing_keys_sample": missing_keys[:20],
         "unexpected_keys_sample": unexpected_keys[:20],
+    }
+
+
+def _apply_hybrid_checkpoint(
+    *,
+    model: Any,
+    checkpoint: dict[str, Any],
+    checkpoint_path: Path,
+    strict: bool,
+) -> dict[str, Any]:
+    import torch
+
+    dense_state = checkpoint.get("dense_state_dict") or {}
+    if not isinstance(dense_state, dict):
+        raise ValueError("Hybrid checkpoint dense_state_dict must be a mapping.")
+    incompatible = model.load_state_dict(dense_state, strict=False)
+    dense_missing = list(getattr(incompatible, "missing_keys", []))
+    dense_unexpected = list(getattr(incompatible, "unexpected_keys", []))
+
+    quantized_modules = checkpoint.get("quantized_modules") or {}
+    if not isinstance(quantized_modules, dict):
+        raise ValueError("Hybrid checkpoint quantized_modules must be a mapping.")
+    applied_quantized: list[str] = []
+    for module_name, payload in quantized_modules.items():
+        if not isinstance(payload, dict):
+            raise ValueError(f"Hybrid quantized module payload for {module_name!r} must be a mapping.")
+        module = get_named_module(model, str(module_name))
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            tensor = weight.data
+        elif isinstance(weight, torch.Tensor):
+            tensor = weight
+        else:
+            raise ValueError(f"Hybrid quantized module {module_name!r} does not expose a weight tensor.")
+        dequant = dequantize_packed_weight(payload, dtype=tensor.dtype, device=tensor.device)
+        if tuple(dequant.shape) != tuple(tensor.shape):
+            raise ValueError(
+                f"Hybrid quantized module {module_name!r} shape mismatch: "
+                f"{tuple(dequant.shape)} vs {tuple(tensor.shape)}."
+            )
+        tensor.copy_(dequant)
+        applied_quantized.append(str(module_name))
+
+    ple_payloads = checkpoint.get("ple_payloads") or {}
+    applied_ple: list[str] = []
+    if ple_payloads:
+        from experiments.ple_sparse_coding.clean_aqlm_codec import clean_aqlm_from_payload
+
+        for step_name, entry in ple_payloads.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"Hybrid PLE payload entry {step_name!r} must be a mapping.")
+            target = str(entry["target"])
+            owner, attr = _resolve_module_attr(model, target)
+            current = getattr(owner, attr)
+            current_weight = getattr(current, "weight", None)
+            dtype = current_weight.dtype if isinstance(current_weight, torch.Tensor) else torch.bfloat16
+            module = clean_aqlm_from_payload(entry["payload"], compute_dtype=dtype)
+            device = current_weight.device if isinstance(current_weight, torch.Tensor) else torch.device("cpu")
+            setattr(owner, attr, module.to(device))
+            applied_ple.append(target)
+
+    if "model.language_model.embed_tokens" in quantized_modules:
+        tie_weights = getattr(model, "tie_weights", None)
+        if callable(tie_weights):
+            tie_weights()
+
+    excluded = set(str(item) for item in (checkpoint.get("excluded_dense_state_keys") or []))
+    unresolved_missing = [key for key in dense_missing if key not in excluded]
+    if strict and unresolved_missing:
+        raise RuntimeError(
+            "Hybrid checkpoint strict load has unresolved missing keys: "
+            + ", ".join(unresolved_missing[:20])
+        )
+    if strict and dense_unexpected:
+        raise RuntimeError(
+            "Hybrid checkpoint strict load has unexpected dense keys: "
+            + ", ".join(dense_unexpected[:20])
+        )
+
+    return {
+        "applied": True,
+        "format": HYBRID_CHECKPOINT_FORMAT,
+        "path": str(checkpoint_path),
+        "resolved_path": str(checkpoint_path.resolve()),
+        "requested_key": None,
+        "source_key": "hybrid_checkpoint",
+        "strict": strict,
+        "stripped_prefix": None,
+        "loaded_key_count": len(dense_state) + len(applied_quantized) + len(applied_ple),
+        "dense_loaded_key_count": len(dense_state),
+        "quantized_module_count": len(applied_quantized),
+        "ple_payload_count": len(applied_ple),
+        "missing_key_count": len(unresolved_missing),
+        "unexpected_key_count": len(dense_unexpected),
+        "missing_keys_sample": unresolved_missing[:20],
+        "unexpected_keys_sample": dense_unexpected[:20],
+        "applied_quantized_modules": applied_quantized[:50],
+        "applied_ple_targets": applied_ple,
     }
 
 
@@ -289,6 +400,20 @@ def _extract_checkpoint_state_dict(
         "Could not find a tensor state_dict in checkpoint payload. "
         "Specify load.checkpoint.key if the weights are nested under a non-standard path."
     )
+
+
+def _resolve_module_attr(root: Any, qualified_name: str) -> tuple[Any, str]:
+    parts = [part for part in str(qualified_name).split(".") if part]
+    if not parts:
+        raise ValueError("checkpoint target cannot be empty")
+    owner_path = ".".join(parts[:-1])
+    attr = parts[-1]
+    if not owner_path:
+        return root, attr
+    modules = dict(root.named_modules())
+    if owner_path not in modules:
+        raise ValueError(f"Could not find module path {owner_path!r} for target {qualified_name!r}")
+    return modules[owner_path], attr
 
 
 def _looks_like_state_dict(candidate: Any) -> bool:

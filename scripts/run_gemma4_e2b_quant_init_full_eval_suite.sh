@@ -362,6 +362,7 @@ quantize:
       blocksize: 128
       percdamp: 0.01
       mse: {str(gptq_mse).lower()}
+      save_packed_checkpoint: true
       hessian_device: module
       cache_device: cpu
       rtn_row_chunk_size: 128
@@ -387,6 +388,7 @@ quantize:
 materialize:
   save_model_state:
     save_model_state: true
+    save_packed_checkpoint: true
 
 eval:
 {eval_config_block()}""",

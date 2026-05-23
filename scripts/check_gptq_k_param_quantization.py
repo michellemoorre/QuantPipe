@@ -62,7 +62,7 @@ def _check_full_gptq_metadata_path() -> None:
     weight = torch.randn(4, 256, dtype=torch.float16)
     hessian = torch.eye(weight.shape[1], dtype=torch.float32)
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         samples=1,
@@ -97,7 +97,7 @@ def _check_obr_quant_correction_path() -> None:
     hessian[0, 32] = 0.15
     hessian[32, 0] = 0.15
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         samples=1,
@@ -138,7 +138,7 @@ def _check_obr_quant_order_path() -> None:
     hessian[0, 32] = 0.15
     hessian[32, 0] = 0.15
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         samples=1,

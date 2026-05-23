@@ -4,6 +4,11 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.context import RunContext, StepArtifacts
+from pipeline.quantization.packed_checkpoint import (
+    make_hybrid_checkpoint_payload,
+    packed_module_state_key,
+    save_hybrid_checkpoint,
+)
 from pipeline.sparsity.magnitude import materialize_runtime_magnitude
 from pipeline.quantization.materialize import materialize_quantized_model
 from pipeline.transforms.rotations import materialize_rotate_runtime
@@ -138,6 +143,16 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
                 str(model_state_path),
             )
 
+    hybrid_meta = {"saved": False}
+    if bool(config.get("save_packed_checkpoint", config.get("save_hybrid_checkpoint", False))):
+        hybrid_meta = _save_hybrid_checkpoint_package(
+            context,
+            model=model,
+            output_dir=artifacts.step_dir / "hybrid_checkpoint",
+            exclude_tied_lm_head=bool(config.get("exclude_tied_lm_head", True)),
+        )
+        materialized_paths.append(hybrid_meta["path"])
+
     meta = {
         "step_kind": "materialize",
         "materialized_paths": materialized_paths,
@@ -146,6 +161,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         },
         "sparsity": sparsity_meta,
         "quantization": qlip_meta,
+        "hybrid_checkpoint": hybrid_meta,
         "config": dict(config),
     }
     context.write_json(artifacts.step_dir / "meta.json", meta)
@@ -158,6 +174,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         bool(qlip_meta.get("quantization_manager_removed"))
     )
     artifacts.metrics["sparsity_materialized"] = float(bool(sparsity_meta.get("materialized")))
+    artifacts.metrics["hybrid_checkpoint_saved"] = float(bool(hybrid_meta.get("saved")))
 
 
 def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
@@ -169,3 +186,79 @@ def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
         or rotate_runtime.get("R1") is not None
         or rotate_runtime.get("path") is not None
     )
+
+
+def _save_hybrid_checkpoint_package(
+    context: RunContext,
+    *,
+    model: Any,
+    output_dir: Path,
+    exclude_tied_lm_head: bool,
+) -> dict[str, Any]:
+    import torch
+
+    quantization_namespace = context.runtime_namespace("quantization")
+    packed_path = quantization_namespace.get("packed_quant_checkpoint_path")
+    if not packed_path:
+        raise RuntimeError(
+            "materialize.save_packed_checkpoint requires a previous quantize step with "
+            "gptq.save_packed_checkpoint=true."
+        )
+    packed_payload = torch.load(Path(str(packed_path)), map_location="cpu", weights_only=False)
+    if not isinstance(packed_payload, dict) or "modules" not in packed_payload:
+        raise ValueError(f"Invalid packed quant checkpoint payload: {packed_path}")
+    quantized_modules = dict(packed_payload["modules"])
+
+    ple_payloads: dict[str, Any] = {}
+    ple_targets: set[str] = set()
+    ple_namespace = context.runtime_namespace("ple_aqlm_coding")
+    for step_name, entry in list(ple_namespace.items()):
+        if not isinstance(entry, dict):
+            continue
+        payload_path = entry.get("payload_path")
+        target = entry.get("target")
+        if not payload_path or not target:
+            continue
+        ple_payloads[str(step_name)] = {
+            "target": str(target),
+            "payload": torch.load(Path(str(payload_path)), map_location="cpu", weights_only=False),
+        }
+        ple_targets.add(str(target))
+
+    exclude_state_keys = {
+        packed_module_state_key(name)
+        for name in quantized_modules
+    }
+    if exclude_tied_lm_head and "model.language_model.embed_tokens" in quantized_modules:
+        exclude_state_keys.add("lm_head.weight")
+    for target in ple_targets:
+        exclude_state_keys.add(f"{target}.weight")
+
+    payload = make_hybrid_checkpoint_payload(
+        model=model,
+        model_id=context.state.get("model_id"),
+        quantized_modules=quantized_modules,
+        ple_payloads=ple_payloads,
+        exclude_state_keys=exclude_state_keys,
+        metadata={
+            "source_run": context.run_name,
+            "packed_quant_checkpoint_path": str(packed_path),
+            "exclude_tied_lm_head": exclude_tied_lm_head,
+        },
+    )
+    output_path = output_dir / "hybrid_checkpoint.pt"
+    save_hybrid_checkpoint(output_path, payload)
+    context.record_runtime_value(
+        "quantization",
+        "hybrid_checkpoint_path",
+        str(output_path),
+    )
+    return {
+        "saved": True,
+        "path": str(output_path),
+        "format": payload["format"],
+        "quantized_module_count": len(quantized_modules),
+        "ple_payload_count": len(ple_payloads),
+        "dense_state_tensors": len(payload["dense_state_dict"]),
+        "excluded_dense_state_keys": sorted(exclude_state_keys),
+    }

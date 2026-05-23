@@ -153,7 +153,7 @@ def test_quantize_weight_gptq_preserves_shape_and_dtype() -> None:
     )
     hessian = torch.eye(weight.shape[1], dtype=torch.float32)
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         samples=1,
@@ -187,7 +187,7 @@ def test_quantize_weight_gptq_accepts_gptaq_variant() -> None:
     qep_cross = torch.zeros_like(hessian)
     qep_cross[0, 1] = 0.25
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         qep_cross=qep_cross,
@@ -289,7 +289,7 @@ def test_quantize_weight_gptq_accepts_rescomp_variant() -> None:
     hessian[1, 0] = 0.2
     qep_cross = torch.zeros_like(hessian)
 
-    quantized, meta = quantize_weight_gptq(
+    quantized, meta, _payload = quantize_weight_gptq(
         weight,
         hessian=hessian,
         qep_cross=qep_cross,

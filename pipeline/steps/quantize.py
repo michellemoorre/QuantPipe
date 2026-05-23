@@ -21,6 +21,7 @@ from pipeline.quantization.gptq import (
     describe_gptq_quantization,
     run_gptq_quantization,
 )
+from pipeline.quantization.packed_checkpoint import compact_packed_quant_checkpoint_payload
 from pipeline.quantization.spinquant_ptq import (
     describe_spinquant_ptq,
     run_spinquant_ptq,
@@ -277,6 +278,20 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         context.state["model"] = quantized_model
         quant_dir = artifacts.step_dir / "gptq"
         quant_dir.mkdir(parents=True, exist_ok=True)
+        packed_payload = quant_meta.pop("_packed_quant_checkpoint", None)
+        packed_checkpoint_path = None
+        if packed_payload is not None:
+            import torch
+
+            packed_payload = compact_packed_quant_checkpoint_payload(packed_payload)
+            packed_checkpoint_path = quant_dir / "packed_quant_checkpoint.pt"
+            torch.save(packed_payload, packed_checkpoint_path)
+            packed_modules = packed_payload.get("modules") if isinstance(packed_payload, dict) else None
+            quant_meta["packed_quant_checkpoint"] = {
+                "path": str(packed_checkpoint_path),
+                "format": packed_payload.get("format") if isinstance(packed_payload, dict) else None,
+                "module_count": len(packed_modules) if isinstance(packed_modules, dict) else None,
+            }
         context.write_json(quant_dir / "config.json", quant_meta)
         step_meta = {
             "step_kind": "quantize",
@@ -304,6 +319,7 @@ def quantize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 "gptq": quant_meta.get("gptq"),
                 "weight_schedule": quant_meta.get("weight_schedule"),
                 "artifacts_dir": quant_dir,
+                "packed_quant_checkpoint_path": str(packed_checkpoint_path) if packed_checkpoint_path is not None else None,
                 "state_path": None,
             },
         )

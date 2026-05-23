@@ -4,7 +4,8 @@ import math
 import os
 import random
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,6 +14,10 @@ import torch.nn.functional as F
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
+from pipeline.evaluation.distribution_proxy import (
+    resolve_distribution_proxy_config,
+    run_distribution_proxy_eval,
+)
 from pipeline.evaluation.perplexity import _model_supports_argument
 from pipeline.steps.load import (
     _describe_model_loader_class,
@@ -144,6 +149,11 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     log_every = int(config.get("log_every", 0) or 0)
     eval_every = int(config.get("eval_every", 0) or 0)
     eval_max_batches = int(config.get("eval_max_batches", 0) or 0)
+    checkpoint_every = int(config.get("checkpoint_every", config.get("save_every", 0)) or 0)
+    dist_proxy_eval_cfg, dist_proxy_every = _resolve_periodic_dist_proxy_eval(config)
+    if dist_proxy_every > 0 and checkpoint_every <= 0:
+        checkpoint_every = dist_proxy_every
+    checkpoint_records: list[dict[str, Any]] = []
     steps = 0
 
     for epoch in range(epochs):
@@ -193,6 +203,12 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 and eval_every
                 and (steps == 1 or steps % eval_every == 0)
             )
+            should_checkpoint = bool(checkpoint_every > 0 and steps % checkpoint_every == 0)
+            should_dist_proxy = bool(
+                dist_proxy_eval_cfg is not None
+                and dist_proxy_every > 0
+                and steps % dist_proxy_every == 0
+            )
             val_metrics = None
             if should_eval and validation_batches is not None and teacher_bundle is not None:
                 val_metrics = _evaluate_teacher_kl_batches(
@@ -204,7 +220,50 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                     temperature=teacher_bundle.temperature,
                     max_batches=eval_max_batches,
                 )
-            if should_log or val_metrics is not None:
+            checkpoint_meta = None
+            dist_proxy_metrics = None
+            if should_checkpoint or should_dist_proxy:
+                checkpoint_meta = _save_adapter_checkpoint(
+                    named_params,
+                    manager_param_groups,
+                    artifacts.step_dir / "checkpoints" / f"step_{steps:08d}",
+                    step=steps,
+                    epoch=epoch,
+                    batch_index=batch_index,
+                    loss=loss_value,
+                    kl=kl_value,
+                    regularizer=reg_value,
+                    lr=[
+                        float(group.get("lr", 0.0))
+                        for group in optimizer.param_groups
+                    ],
+                )
+                checkpoint_records.append(checkpoint_meta)
+            if should_dist_proxy:
+                if dist_proxy_eval_cfg is None:
+                    raise AssertionError("internal error: should_dist_proxy without config")
+                if checkpoint_meta is None:
+                    raise AssertionError("internal error: dist proxy checkpoint was not saved")
+                dist_proxy_metrics = _run_periodic_dist_proxy_eval(
+                    context,
+                    candidate_model=model,
+                    tokenizer=tokenizer,
+                    processor=context.state.get("processor"),
+                    device=device,
+                    config=dist_proxy_eval_cfg,
+                    output_dir=Path(checkpoint_meta["checkpoint_dir"]) / "dist_proxy",
+                    step=steps,
+                )
+                checkpoint_meta["dist_proxy"] = {
+                    "dir": str(Path(checkpoint_meta["checkpoint_dir"]) / "dist_proxy"),
+                    "metrics": dist_proxy_metrics,
+                }
+                with (Path(checkpoint_meta["checkpoint_dir"]) / "meta.json").open(
+                    "w",
+                    encoding="utf-8",
+                ) as handle:
+                    json.dump(checkpoint_meta, handle, indent=2, sort_keys=True)
+            if should_log or val_metrics is not None or checkpoint_meta is not None or dist_proxy_metrics is not None:
                 lr_values = [
                     float(group.get("lr", 0.0))
                     for group in optimizer.param_groups
@@ -220,6 +279,10 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 }
                 if val_metrics is not None:
                     row.update({f"val_{key}": value for key, value in val_metrics.items()})
+                if checkpoint_meta is not None:
+                    row["checkpoint"] = checkpoint_meta["adapter_state_path"]
+                if dist_proxy_metrics is not None:
+                    row.update({f"dist_proxy_{key}": value for key, value in dist_proxy_metrics.items()})
                 trace_rows.append(row)
                 with trace_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -229,12 +292,23 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                         f"  val_kl={val_metrics['kl_mean']:.6f}"
                         f"/{val_metrics['kl_p95']:.6f}"
                     )
+                dist_proxy_text = ""
+                if dist_proxy_metrics is not None:
+                    dist_proxy_text = (
+                        f"  dist_proxy_kl={dist_proxy_metrics['kl_mean']:.6f}"
+                        f"/{dist_proxy_metrics['kl_p95']:.6f}"
+                        f"  dist_proxy_top1={dist_proxy_metrics['top1_agree']:.6f}"
+                    )
+                checkpoint_text = ""
+                if checkpoint_meta is not None:
+                    checkpoint_text = f"  checkpoint={checkpoint_meta['adapter_state_path']}"
                 kl_text = f"  kl={kl_value:.6f}" if kl_value is not None else ""
                 reg_text = f"  reg={reg_value:.3e}" if reg_value is not None else ""
                 lr_text = f"  lr={row['lr']:.3e}" if row["lr"] is not None else ""
                 log.info(
                     f"optimize step {steps}/{max_steps or 'full'}:"
                     f" loss={loss_value:.6f}{kl_text}{reg_text}{lr_text}{val_text}"
+                    f"{dist_proxy_text}{checkpoint_text}"
                 )
         if max_steps and steps >= max_steps:
             break
@@ -244,7 +318,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         raise ValueError("optimize step completed zero optimizer steps.")
 
     checkpoint_path = artifacts.step_dir / "adapter_state.pt"
-    torch.save(_adapter_state_dict(named_params), checkpoint_path)
+    torch.save(_adapter_state_dict(named_params, manager_param_groups), checkpoint_path)
     optimize_meta = {
         "step_kind": "optimize",
         "optimizer": optimizer_cfg.get("name", "adamw"),
@@ -255,10 +329,15 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         "stiefel_parameters": sorted(stiefel_names),
         "manager_param_groups": list(config.get("manager_param_groups") or []),
         "checkpoint": str(checkpoint_path),
+        "periodic_checkpoints": checkpoint_records,
         "loss": loss_kind,
         "freeze_non_trainable": freeze_meta,
         "trace": str(trace_path),
+        "checkpoint_every": checkpoint_every,
+        "dist_proxy_every": dist_proxy_every,
     }
+    if dist_proxy_eval_cfg is not None:
+        optimize_meta["dist_proxy_eval"] = dist_proxy_eval_cfg
     if teacher_bundle is not None:
         optimize_meta["teacher"] = teacher_bundle.meta
     context.write_json(artifacts.step_dir / "optimize_meta.json", optimize_meta)
@@ -288,6 +367,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
     artifacts.metrics["trace_rows"] = float(len(trace_rows))
+    artifacts.metrics["periodic_checkpoints"] = float(len(checkpoint_records))
     if kl_losses:
         artifacts.metrics["kl_loss_initial"] = kl_losses[0]
         artifacts.metrics["kl_loss_final"] = kl_losses[-1]
@@ -542,8 +622,166 @@ def _build_l2_regularizer(
     return regularizer
 
 
-def _adapter_state_dict(named_params: list[tuple[str, torch.nn.Parameter]]) -> dict[str, torch.Tensor]:
-    return {name: param.detach().cpu() for name, param in named_params}
+def _adapter_state_dict(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]] | None = None,
+) -> dict[str, torch.Tensor]:
+    return {
+        name: param.detach().cpu()
+        for name, param in _checkpoint_named_params(named_params, manager_param_groups or [])
+    }
+
+
+def _save_adapter_checkpoint(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]],
+    checkpoint_dir: Path,
+    *,
+    step: int,
+    epoch: int,
+    batch_index: int,
+    loss: float,
+    kl: float | None,
+    regularizer: float | None,
+    lr: list[float],
+) -> dict[str, Any]:
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = checkpoint_dir / "adapter_state.pt"
+    checkpoint_params = _checkpoint_named_params(named_params, manager_param_groups)
+    torch.save({name: param.detach().cpu() for name, param in checkpoint_params}, checkpoint_path)
+    meta = {
+        "step_kind": "optimize_periodic_checkpoint",
+        "step": int(step),
+        "epoch": int(epoch),
+        "batch_index": int(batch_index),
+        "adapter_state_path": str(checkpoint_path),
+        "checkpoint_dir": str(checkpoint_dir),
+        "trainable_parameters": [name for name, _ in named_params],
+        "manager_trainable_parameters": [
+            name
+            for name, _ in _manager_checkpoint_named_params(manager_param_groups)
+        ],
+        "trainable_parameter_count": int(sum(param.numel() for _, param in checkpoint_params)),
+        "loss": float(loss),
+        "kl": float(kl) if kl is not None else None,
+        "regularizer": float(regularizer) if regularizer is not None else None,
+        "lr": [float(value) for value in lr],
+    }
+    with (checkpoint_dir / "meta.json").open("w", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=2, sort_keys=True)
+    return meta
+
+
+def _checkpoint_named_params(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]],
+) -> list[tuple[str, torch.nn.Parameter]]:
+    result = list(named_params)
+    seen = {id(param) for _, param in result}
+    for name, param in _manager_checkpoint_named_params(manager_param_groups):
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        result.append((name, param))
+    return result
+
+
+def _manager_checkpoint_named_params(
+    manager_param_groups: list[dict[str, Any]],
+) -> list[tuple[str, torch.nn.Parameter]]:
+    named: list[tuple[str, torch.nn.Parameter]] = []
+    for group_index, group in enumerate(manager_param_groups):
+        group_name = str(group.get("name") or group.get("namespace") or f"group_{group_index}")
+        raw_names = group.get("param_names") or group.get("names") or []
+        names = [str(name) for name in raw_names] if isinstance(raw_names, (list, tuple)) else []
+        for param_index, param in enumerate(group.get("params") or []):
+            if not isinstance(param, torch.nn.Parameter):
+                continue
+            name = names[param_index] if param_index < len(names) else f"{group_name}.param_{param_index}"
+            named.append((f"manager.{group_name}.{name}", param))
+    return named
+
+
+def _resolve_periodic_dist_proxy_eval(config: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+    raw = config.get("dist_proxy_eval", config.get("periodic_dist_proxy"))
+    if raw is None:
+        every = int(config.get("dist_proxy_every", 0) or 0)
+        if every <= 0:
+            return None, 0
+        raw = {"profile": config.get("dist_proxy_profile", "e2b_standard")}
+    if isinstance(raw, bool):
+        if not raw:
+            return None, 0
+        raw = {"profile": config.get("dist_proxy_profile", "e2b_standard")}
+    if not isinstance(raw, Mapping):
+        raise ValueError("optimize.dist_proxy_eval must be a mapping or boolean.")
+    raw_cfg = dict(raw)
+    every = int(
+        raw_cfg.pop(
+            "every",
+            raw_cfg.pop("eval_every", config.get("dist_proxy_every", 0)),
+        )
+        or 0
+    )
+    if every <= 0:
+        return None, 0
+    raw_cfg.pop("method", None)
+    raw_cfg.setdefault("profile", config.get("dist_proxy_profile", "e2b_standard"))
+    return resolve_distribution_proxy_config(raw_cfg), every
+
+
+def _run_periodic_dist_proxy_eval(
+    context: RunContext,
+    *,
+    candidate_model: Any,
+    tokenizer: Any,
+    processor: Any | None,
+    device: str,
+    config: dict[str, Any],
+    output_dir: Path,
+    step: int,
+) -> dict[str, float]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results = run_distribution_proxy_eval(
+        candidate_model=candidate_model,
+        tokenizer=tokenizer,
+        processor=processor,
+        config=config,
+        device=device,
+        seed=context.seed,
+    )
+    per_prompt_path = output_dir / "per_prompt_summary.jsonl"
+    with per_prompt_path.open("w", encoding="utf-8") as handle:
+        for item in results["per_prompt"]:
+            handle.write(json.dumps(item, sort_keys=True) + "\n")
+    context.write_json(output_dir / "data_snapshot.json", results["data_snapshot"])
+    context.write_json(output_dir / "dist_proxy_results.json", results["results"])
+    context.write_json(output_dir / "dist_proxy_by_slice.json", results["results"]["by_slice"])
+    context.write_json(output_dir / "metrics.json", results["metrics"])
+    context.write_json(
+        output_dir / "meta.json",
+        {
+            "step_kind": "optimize_periodic_dist_proxy",
+            "step": int(step),
+            "teacher": results["teacher"],
+            "profile": config.get("profile"),
+            "data": dict(config["data"]),
+            "generation": dict(config.get("generation") or {}),
+            "metrics_config": dict(config.get("metrics") or {}),
+            "results": results["results"]["overall"],
+            "per_prompt_summary": str(per_prompt_path),
+        },
+    )
+    overall = results["results"]["overall"]
+    return {
+        "kl_mean": float(overall.get("kl_mean", 0.0)),
+        "kl_p95": float(overall.get("kl_p95", 0.0)),
+        "top1_agree": float(overall.get("top1_agree", 0.0)),
+        "confident_flip_rate": float(overall.get("confident_flip_rate", 0.0)),
+        "bf16_path_nll_gap": float(overall.get("bf16_path_nll_gap", 0.0)),
+        "n_prompts": float(overall.get("n_prompts", 0.0)),
+        "n_positions": float(overall.get("n_positions", 0.0)),
+    }
 
 
 def _resolve_trainable_parameters(

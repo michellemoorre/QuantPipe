@@ -12,6 +12,7 @@ import pipeline.logging as log
 from pipeline.quantization.llama_k import (
     quantize_llama_k_group_params,
     quantize_weight_llama_k,
+    quantize_weight_llama_k_with_payload,
 )
 from pipeline.quantization.module_schedule import build_weight_scheduled_module_groups
 from pipeline.quantization.qlip import (
@@ -508,6 +509,8 @@ def run_gptq_quantization(
     obr_quant_cfg = _resolve_obr_quant_correction_config(gptq_cfg)
     gauge_cfg = _resolve_gptq_gauge_config(gptq_cfg)
     k_cfg = _resolve_k_quant_config(config, default_row_chunk_size=rtn_row_chunk_size)
+    capture_packed_checkpoint = _resolve_save_packed_checkpoint(config)
+    packed_modules: dict[str, Any] = {}
 
     records: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -533,14 +536,17 @@ def run_gptq_quantization(
             if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
                 skipped.append({"name": name, "reason": "missing_2d_weight"})
                 continue
-            quant_info = _rtn_quantize_weight_inplace(
+            quant_info, packed_payload = _rtn_quantize_weight_inplace(
                 weight=weight,
                 module_config=config_by_name[name],
                 mse=mse,
                 row_chunk_size=rtn_row_chunk_size,
                 rtn_backend=fallback_rtn_backend,
                 k_cfg=k_cfg,
+                capture_payload=capture_packed_checkpoint,
             )
+            if packed_payload is not None:
+                packed_modules[name] = packed_payload
             total_params += int(weight.numel())
             records.append(
                 {
@@ -805,7 +811,7 @@ def run_gptq_quantization(
                                 f"Reference calibration enabled but missing reference inputs for {name}."
                             )
                         weight = module.weight
-                        qweight, quant_info = quantize_weight_gptq(
+                        qweight, quant_info, packed_payload = quantize_weight_gptq(
                             weight,
                             hessian=stats.hessian,
                             qep_cross=stats.qep_cross,
@@ -821,7 +827,10 @@ def run_gptq_quantization(
                             obr_quant_cfg=obr_quant_cfg,
                             rtn_backend=rtn_backend,
                             k_cfg=k_cfg,
+                            capture_payload=capture_packed_checkpoint,
                         )
+                        if packed_payload is not None:
+                            packed_modules[name] = packed_payload
                         with torch.no_grad():
                             weight.copy_(qweight.to(device=weight.device, dtype=weight.dtype))
                         total_params += int(weight.numel())
@@ -947,6 +956,26 @@ def run_gptq_quantization(
         meta["selection_guard"] = selection_guard
     if rtn_backend == "llama_k" or fallback_rtn_backend == "llama_k":
         meta["gptq"]["llama_k_rtn"] = _llama_k_rtn_meta(k_cfg)
+    if capture_packed_checkpoint:
+        meta["packed_quant_checkpoint"] = {
+            "enabled": True,
+            "format": "torsionquant_packed_gptq_v1",
+            "module_count": len(packed_modules),
+        }
+        meta["_packed_quant_checkpoint"] = {
+            "format": "torsionquant_packed_gptq_v1",
+            "method": "gptq",
+            "weights": dict(meta["weights"]),
+            "gptq": {
+                "blocksize": blocksize,
+                "percdamp": percdamp,
+                "mse": mse,
+                "rtn_backend": rtn_backend,
+                "fallback_rtn_backend": fallback_rtn_backend,
+                "k_quant": dict(k_cfg),
+            },
+            "modules": packed_modules,
+        }
     return model, meta
 
 
@@ -967,7 +996,8 @@ def quantize_weight_gptq(
     obr_quant_cfg: _OBRQuantCorrectionConfig | None = None,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
-) -> tuple[torch.Tensor, dict[str, Any]]:
+    capture_payload: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any], dict[str, Any] | None]:
     qep_cfg = qep_cfg or _QEPConfig()
     asym_cfg = asym_cfg or _AsymmetricCalibrationConfig()
     obr_order_cfg = obr_order_cfg or _OBRQuantOrderConfig()
@@ -1008,7 +1038,7 @@ def quantize_weight_gptq(
                 "applied": False,
                 "reason": "bits>=16",
             },
-        }
+        }, None
 
     W_original = weight.detach().to(torch.float32).clone()
     W = W_original.clone()
@@ -1178,12 +1208,36 @@ def quantize_weight_gptq(
         quantized = quantized[:, inverse_perm].contiguous()
     resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
     if resolved_rtn_backend == "llama_k":
-        quantized = _llama_k_rtn_quantize_weight(
-            quantized,
-            n_bit=n_bit,
-            symmetric=symmetric,
-            block_size=block_size,
-            k_cfg=k_cfg or {},
+        if capture_payload:
+            quantized, packed_payload = _llama_k_rtn_quantize_weight_with_payload(
+                quantized,
+                n_bit=n_bit,
+                symmetric=symmetric,
+                block_size=block_size,
+                k_cfg=k_cfg or {},
+            )
+        else:
+            quantized = _llama_k_rtn_quantize_weight(
+                quantized,
+                n_bit=n_bit,
+                symmetric=symmetric,
+                block_size=block_size,
+                k_cfg=k_cfg or {},
+            )
+            packed_payload = None
+    else:
+        packed_payload = (
+            _packed_payload_from_quantizer(
+                quantized,
+                quantizer=quantizer,
+                n_bit=n_bit,
+                symmetric=symmetric,
+                block_size=block_size,
+                k_cfg=k_cfg or {},
+                column_order=column_order,
+            )
+            if capture_payload
+            else None
         )
     return quantized.to(dtype=weight.dtype), {
         "n_bit": n_bit,
@@ -1199,7 +1253,7 @@ def quantize_weight_gptq(
         "obr_quant_order": obr_order_info,
         "gptq_param_quantization": param_quant_info,
         "obr_quant_correction": obr_quant_info,
-    }
+    }, packed_payload
 
 
 def _rtn_quantize_weight_inplace(
@@ -1210,7 +1264,8 @@ def _rtn_quantize_weight_inplace(
     row_chunk_size: int,
     rtn_backend: str = "native",
     k_cfg: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    capture_payload: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     weights_scheme = module_config["weights_scheme"]
     n_bit = int(weights_scheme["n_bit"])
     symmetric = bool(weights_scheme.get("symmetric", True))
@@ -1219,17 +1274,28 @@ def _rtn_quantize_weight_inplace(
     if n_bit < 16:
         with torch.no_grad():
             resolved_rtn_backend = _resolve_rtn_backend({"rtn_backend": rtn_backend})
+            packed_payload = None
             if resolved_rtn_backend == "llama_k":
-                quantized = _llama_k_rtn_quantize_weight(
-                    weight.detach(),
-                    n_bit=n_bit,
-                    symmetric=symmetric,
-                    block_size=block_size,
-                    k_cfg=k_cfg or {},
-                )
+                if capture_payload:
+                    quantized, packed_payload = _llama_k_rtn_quantize_weight_with_payload(
+                        weight.detach(),
+                        n_bit=n_bit,
+                        symmetric=symmetric,
+                        block_size=block_size,
+                        k_cfg=k_cfg or {},
+                    )
+                else:
+                    quantized = _llama_k_rtn_quantize_weight(
+                        weight.detach(),
+                        n_bit=n_bit,
+                        symmetric=symmetric,
+                        block_size=block_size,
+                        k_cfg=k_cfg or {},
+                    )
                 weight.copy_(quantized.to(device=weight.device, dtype=weight.dtype))
                 del quantized
             else:
+                payload_chunks: list[dict[str, Any]] = []
                 for row_start in range(0, int(weight.shape[0]), resolved_row_chunk_size):
                     row_end = min(int(weight.shape[0]), row_start + resolved_row_chunk_size)
                     chunk = weight[row_start:row_end].detach().to(torch.float32)
@@ -1244,16 +1310,30 @@ def _rtn_quantize_weight_inplace(
                     weight[row_start:row_end].copy_(
                         quantized.to(device=weight.device, dtype=weight.dtype)
                     )
+                    if capture_payload:
+                        payload_chunks.append(
+                            _packed_payload_from_quantizer(
+                                quantized,
+                                quantizer=quantizer,
+                                n_bit=n_bit,
+                                symmetric=symmetric,
+                                block_size=block_size,
+                                k_cfg=k_cfg or {},
+                            )
+                        )
                     del chunk, quantized, quantizer
+                if capture_payload:
+                    packed_payload = _concat_row_chunk_payloads(payload_chunks)
     else:
         resolved_rtn_backend = "native"
+        packed_payload = None
     return {
         "n_bit": n_bit,
         "symmetric": symmetric,
         "block_size": block_size,
         "row_chunk_size": resolved_row_chunk_size,
         "rtn_backend": resolved_rtn_backend,
-    }
+    }, packed_payload
 
 
 def _resolve_rtn_backend(gptq_cfg: dict[str, Any]) -> str:
@@ -1553,6 +1633,18 @@ def _resolve_k_quant_config(config: dict[str, Any], *, default_row_chunk_size: i
     k_cfg = dict(config.get("k_quant") or gptq_cfg.get("k_quant") or {})
     k_cfg.setdefault("row_chunk_size", int(default_row_chunk_size))
     return k_cfg
+
+
+def _resolve_save_packed_checkpoint(config: dict[str, Any]) -> bool:
+    gptq_cfg = config.get("gptq") or {}
+    if "save_packed_checkpoint" in config:
+        return bool(config.get("save_packed_checkpoint"))
+    if "save_packed_checkpoint" in gptq_cfg:
+        return bool(gptq_cfg.get("save_packed_checkpoint"))
+    packed_cfg = config.get("packed_checkpoint", gptq_cfg.get("packed_checkpoint"))
+    if isinstance(packed_cfg, dict):
+        return bool(packed_cfg.get("enabled", True))
+    return bool(packed_cfg)
 
 
 def _llama_k_rtn_meta(k_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -2132,6 +2224,158 @@ def _llama_k_rtn_quantize_weight(
         row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
         weight_mode=str(k_cfg.get("weight_mode", "llama")),
     )
+
+
+def _llama_k_rtn_quantize_weight_with_payload(
+    weight: torch.Tensor,
+    *,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    k_cfg: dict[str, Any],
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    if n_bit >= 16:
+        return weight.detach().clone(), {}
+    return quantize_weight_llama_k_with_payload(
+        weight,
+        n_bit=n_bit,
+        block_size=block_size,
+        symmetric=symmetric,
+        importance=None,
+        n_steps=int(k_cfg.get("n_steps", 16)),
+        scale_quantization=bool(k_cfg.get("scale_quantization", True)),
+        superblock_size=(
+            int(k_cfg.get("superblock_size", 256) or 256)
+            if bool(k_cfg.get("scale_quantization", True))
+            else None
+        ),
+        row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
+        weight_mode=str(k_cfg.get("weight_mode", "llama")),
+    )
+
+
+def _packed_payload_from_quantizer(
+    quantized: torch.Tensor,
+    *,
+    quantizer: _WeightQuantizer,
+    n_bit: int,
+    symmetric: bool,
+    block_size: int,
+    k_cfg: dict[str, Any],
+    column_order: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    rows, columns = int(quantized.shape[0]), int(quantized.shape[1])
+    scale_matrix = _rowwise_param_matrix(quantizer.scale, rows, quantized.device).to(torch.float32)
+    zero_matrix = _rowwise_param_matrix(quantizer.zero, rows, quantized.device).to(torch.float32)
+    if column_order is not None:
+        natural_order = torch.arange(columns, device=column_order.device)
+        if not torch.equal(column_order, natural_order):
+            inverse_perm = torch.empty_like(column_order)
+            inverse_perm[column_order] = natural_order
+            scale_matrix = scale_matrix[:, inverse_perm].contiguous()
+            zero_matrix = zero_matrix[:, inverse_perm].contiguous()
+    if columns % block_size != 0:
+        raise ValueError(f"Packed GPTQ payload requires columns divisible by block size: {columns}/{block_size}")
+    groups = columns // block_size
+    scale_grouped = scale_matrix.reshape(rows, groups, block_size)[:, :, 0].detach().cpu().contiguous()
+    payload: dict[str, Any] = {
+        "format": "torsionquant_groupwise_weight_v1",
+        "shape": (rows, columns),
+        "n_bit": int(n_bit),
+        "block_size": int(block_size),
+        "symmetric": bool(symmetric),
+        "scale_quantization": bool(k_cfg.get("scale_quantization", True)),
+        "superblock_size": (
+            int(k_cfg.get("superblock_size", 256) or 256)
+            if bool(k_cfg.get("scale_quantization", True))
+            else int(block_size)
+        ),
+        "group_scales": scale_grouped,
+    }
+    qmax = int((1 << (int(n_bit) - 1)) - 1) if symmetric else int((1 << int(n_bit)) - 1)
+    if symmetric:
+        codes = torch.round(quantized.float() / scale_matrix.clamp_min(1.0e-30)).clamp(
+            -(qmax + 1),
+            qmax,
+        )
+        payload["codes"] = codes.reshape(rows, groups, block_size).to(torch.int8).detach().cpu().contiguous()
+    else:
+        zero_grouped = zero_matrix.reshape(rows, groups, block_size)[:, :, 0]
+        codes = torch.round(quantized.float() / scale_matrix.clamp_min(1.0e-30) + zero_matrix).clamp(
+            0,
+            qmax,
+        )
+        payload["codes"] = codes.reshape(rows, groups, block_size).to(torch.uint8).detach().cpu().contiguous()
+        payload["group_mins"] = (
+            scale_grouped.to(device=zero_grouped.device, dtype=zero_grouped.dtype) * zero_grouped
+        ).detach().cpu().contiguous()
+    if payload["scale_quantization"]:
+        payload.update(_decompose_superblock_side_channels(payload))
+    return payload
+
+
+def _decompose_superblock_side_channels(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
+    scales = payload["group_scales"].float()
+    rows, groups = int(scales.shape[0]), int(scales.shape[1])
+    groups_per_super = int(payload["superblock_size"]) // int(payload["block_size"])
+    if groups_per_super <= 0 or groups % groups_per_super != 0:
+        return {}
+    shaped = scales.reshape(rows, groups // groups_per_super, groups_per_super)
+    if bool(payload["symmetric"]):
+        abs_scales = shaped.abs()
+        max_idx = abs_scales.argmax(dim=-1, keepdim=True)
+        max_scale = shaped.gather(-1, max_idx)
+        active = max_scale.abs() > 1.0e-30
+        iscale = -128.0 / _clamp_abs_min(max_scale, 1.0e-30)
+        q = torch.round(iscale * shaped).clamp(-128, 127)
+        d = torch.where(active, 1.0 / _clamp_abs_min(iscale, 1.0e-30), torch.zeros_like(iscale))
+        return {
+            "scale_q": q.to(torch.int8).cpu().contiguous(),
+            "scale_d": d.squeeze(-1).to(torch.bfloat16).cpu().contiguous(),
+        }
+
+    mins = payload["group_mins"].float()
+    scale_q, scale_d = _make_superblock_qp(scales, groups_per_super=groups_per_super)
+    min_q, min_d = _make_superblock_qp(mins, groups_per_super=groups_per_super)
+    return {
+        "scale_q": scale_q.to(torch.uint8).cpu().contiguous(),
+        "scale_d": scale_d.to(torch.bfloat16).cpu().contiguous(),
+        "min_q": min_q.to(torch.uint8).cpu().contiguous(),
+        "min_d": min_d.to(torch.bfloat16).cpu().contiguous(),
+    }
+
+
+def _make_superblock_qp(values: torch.Tensor, *, groups_per_super: int) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, groups = int(values.shape[0]), int(values.shape[1])
+    shaped = values.reshape(rows, groups // groups_per_super, groups_per_super)
+    max_x = shaped.amax(dim=-1, keepdim=True)
+    active = max_x > 1.0e-30
+    iscale = torch.where(active, 63.0 / max_x.clamp_min(1.0e-30), torch.zeros_like(max_x))
+    q = torch.round(iscale * shaped).clamp(0, 63)
+    sum_lx = (shaped * q).sum(dim=-1)
+    sum_l2 = q.square().sum(dim=-1)
+    d = torch.where(sum_l2 > 1.0e-30, sum_lx / sum_l2.clamp_min(1.0e-30), torch.zeros_like(sum_l2))
+    return q, d
+
+
+def _clamp_abs_min(tensor: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.where(
+        tensor >= 0,
+        tensor.clamp_min(eps),
+        tensor.clamp_max(-eps),
+    )
+
+
+def _concat_row_chunk_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not payloads:
+        return None
+    first = dict(payloads[0])
+    tensor_keys = [key for key, value in first.items() if isinstance(value, torch.Tensor)]
+    for key in tensor_keys:
+        first[key] = torch.cat([payload[key] for payload in payloads], dim=0).contiguous()
+    rows = sum(int(payload["shape"][0]) for payload in payloads)
+    first["shape"] = (rows, int(first["shape"][1]))
+    return first
 
 
 def _apply_gptq_k_param_quantization(
