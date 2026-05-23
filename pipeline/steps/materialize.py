@@ -5,6 +5,8 @@ from typing import Any
 
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.quantization.packed_checkpoint import (
+    HYBRID_CHECKPOINT_FORMAT,
+    load_hybrid_checkpoint,
     make_hybrid_checkpoint_payload,
     packed_module_state_key,
     save_hybrid_checkpoint,
@@ -201,18 +203,33 @@ def _save_hybrid_checkpoint_package(
 
     quantization_namespace = context.runtime_namespace("quantization")
     packed_path = quantization_namespace.get("packed_quant_checkpoint_path")
-    if not packed_path:
+    base_hybrid_payload: dict[str, Any] | None = None
+    if packed_path:
+        packed_payload = torch.load(Path(str(packed_path)), map_location="cpu", weights_only=False)
+        if not isinstance(packed_payload, dict) or "modules" not in packed_payload:
+            raise ValueError(f"Invalid packed quant checkpoint payload: {packed_path}")
+        quantized_modules = dict(packed_payload["modules"])
+    else:
+        base_hybrid_payload = _load_base_hybrid_payload_for_materialize(context)
+        if base_hybrid_payload is None:
+            raise RuntimeError(
+                "materialize.save_packed_checkpoint requires a previous quantize step with "
+                "gptq.save_packed_checkpoint=true, or a loaded hybrid GGUF/PT checkpoint."
+            )
+        quantized_modules = dict(base_hybrid_payload.get("quantized_modules") or {})
+        packed_path = base_hybrid_payload.get("metadata", {}).get("packed_quant_checkpoint_path")
+    if not quantized_modules:
         raise RuntimeError(
-            "materialize.save_packed_checkpoint requires a previous quantize step with "
-            "gptq.save_packed_checkpoint=true."
+            "materialize.save_packed_checkpoint could not find any packed quantized modules."
         )
-    packed_payload = torch.load(Path(str(packed_path)), map_location="cpu", weights_only=False)
-    if not isinstance(packed_payload, dict) or "modules" not in packed_payload:
-        raise ValueError(f"Invalid packed quant checkpoint payload: {packed_path}")
-    quantized_modules = dict(packed_payload["modules"])
+    _apply_quantized_module_runtime_overrides(context, quantized_modules)
+    runtime_excluded_dense_keys = _collect_runtime_excluded_dense_state_keys(context)
 
-    ple_payloads: dict[str, Any] = {}
+    ple_payloads: dict[str, Any] = dict((base_hybrid_payload or {}).get("ple_payloads") or {})
     ple_targets: set[str] = set()
+    for entry in ple_payloads.values():
+        if isinstance(entry, dict) and entry.get("target"):
+            ple_targets.add(str(entry["target"]))
     ple_namespace = context.runtime_namespace("ple_aqlm_coding")
     for step_name, entry in list(ple_namespace.items()):
         if not isinstance(entry, dict):
@@ -231,6 +248,7 @@ def _save_hybrid_checkpoint_package(
         packed_module_state_key(name)
         for name in quantized_modules
     }
+    exclude_state_keys.update(runtime_excluded_dense_keys)
     if (
         exclude_tied_lm_head
         and "model.language_model.embed_tokens" in quantized_modules
@@ -248,7 +266,7 @@ def _save_hybrid_checkpoint_package(
         exclude_state_keys=exclude_state_keys,
         metadata={
             "source_run": context.run_name,
-            "packed_quant_checkpoint_path": str(packed_path),
+            "packed_quant_checkpoint_path": str(packed_path) if packed_path else None,
             "exclude_tied_lm_head": exclude_tied_lm_head,
         },
     )
@@ -278,8 +296,63 @@ def _save_hybrid_checkpoint_package(
         "quantized_module_count": len(quantized_modules),
         "ple_payload_count": len(ple_payloads),
         "dense_state_tensors": len(payload["dense_state_dict"]),
-        "excluded_dense_state_keys": sorted(exclude_state_keys),
+            "excluded_dense_state_keys": sorted(exclude_state_keys),
     }
+
+
+def _load_base_hybrid_payload_for_materialize(context: RunContext) -> dict[str, Any] | None:
+    quantization_namespace = context.runtime_namespace("quantization")
+    hybrid_path = quantization_namespace.get("hybrid_checkpoint_path")
+    checkpoint_meta = context.state.get("model_checkpoint") or {}
+    checkpoint_path = hybrid_path or checkpoint_meta.get("path") or checkpoint_meta.get("resolved_path")
+    if not checkpoint_path:
+        return None
+    path = Path(str(checkpoint_path))
+    if not path.exists():
+        return None
+    try:
+        payload = load_hybrid_checkpoint(path)
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("format") != HYBRID_CHECKPOINT_FORMAT:
+        return None
+    return payload
+
+
+def _apply_quantized_module_runtime_overrides(
+    context: RunContext,
+    quantized_modules: dict[str, Any],
+) -> None:
+    for namespace in ("packed_scale_training", "trainable_packed_scales"):
+        namespace_state = context.runtime_namespace(namespace)
+        drop_modules = namespace_state.get("drop_quantized_modules") or []
+        for module_name in drop_modules:
+            quantized_modules.pop(str(module_name), None)
+        overrides = namespace_state.get("payload_overrides") or {}
+        if not isinstance(overrides, dict):
+            raise TypeError(f"Runtime namespace {namespace!r} payload_overrides must be a mapping.")
+        for module_name, override in overrides.items():
+            if callable(override):
+                payload = override()
+            elif hasattr(override, "to_packed_payload"):
+                payload = override.to_packed_payload()
+            else:
+                payload = override
+            if not isinstance(payload, dict):
+                raise TypeError(
+                    f"Runtime namespace {namespace!r} override for {module_name!r} "
+                    "did not return a packed payload mapping."
+                )
+            quantized_modules[str(module_name)] = payload
+
+
+def _collect_runtime_excluded_dense_state_keys(context: RunContext) -> set[str]:
+    excluded: set[str] = set()
+    for namespace in ("packed_scale_training", "trainable_packed_scales"):
+        namespace_state = context.runtime_namespace(namespace)
+        for key in namespace_state.get("exclude_dense_state_keys") or []:
+            excluded.add(str(key))
+    return excluded
 
 
 def _lm_head_is_tied_to_input_embeddings(model: Any) -> bool:
