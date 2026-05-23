@@ -27,8 +27,9 @@ CALIB_N_SAMPLES_VALUE="${CALIB_N_SAMPLES:-256}"
 EVAL_PROFILE_VALUE="${EVAL_PROFILE:-light}"
 DIST_PROXY_PROMPT_DIR_VALUE="${DIST_PROXY_PROMPT_DIR:-}"
 PLE_OBJECTIVE_PROFILE_VALUE="${PLE_OBJECTIVE_PROFILE:-light}"
+RUN_NAME_SUFFIX_VALUE="${RUN_NAME_SUFFIX:-}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" <<'PY'
+python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" "$RUN_NAME_SUFFIX_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -57,6 +58,7 @@ calib_n_samples = int(sys.argv[19])
 eval_profile = sys.argv[20].strip()
 dist_proxy_prompt_dir = sys.argv[21].strip()
 ple_objective_profile = sys.argv[22].strip()
+run_name_suffix = sys.argv[23].strip()
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 if w_groupsize <= 0:
@@ -292,7 +294,7 @@ manifest: list[dict[str, str | None]] = []
 for variant in variants:
     item = variant_configs[variant]
     tag = item["tag"]
-    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_{tag}_{w_tag}_checkpoint_full_eval"
+    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_{tag}_{w_tag}_checkpoint_full_eval{run_name_suffix}"
     quant_step = f"{tag}_{w_tag}"
     checkpoint_path = f"${{TORSIONQUANT_RUNS_ROOT:-/workspace/logs}}/{run_name}/steps/save_checkpoint/model_state_dict.pt"
     path = out_dir / f"{run_name}.yaml"
@@ -399,7 +401,7 @@ eval:
     )
 
 if include_ple_only:
-    run_name = "gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_ple_only_full_eval"
+    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_ple_only_full_eval{run_name_suffix}"
     path = out_dir / f"{run_name}.yaml"
     write_config(
         path,
@@ -436,7 +438,7 @@ if include_unsloth_tiny:
     for variant in unsloth_variants:
         item = unsloth_configs[variant]
         tag = item["tag"]
-        run_name = f"gemma4_e2b_it_{tag}_full_eval"
+        run_name = f"gemma4_e2b_it_{tag}_full_eval{run_name_suffix}"
         load_name = item["load_name"]
         path = out_dir / f"{run_name}.yaml"
         write_config(

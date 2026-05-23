@@ -10,12 +10,15 @@ export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 
 DATA_ROOT="${DATA_ROOT:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_data_v2}"
 CONFIG_DIR="${CONFIG_DIR:-${DATA_ROOT}/best_mseclip_configs}"
-CONFIG_PATH="${CONFIG_DIR}/gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval.yaml"
+RUN_NAME_SUFFIX="${RUN_NAME_SUFFIX:-}"
+RUN_NAME="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval${RUN_NAME_SUFFIX}"
+CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
 VARIANTS=gptq_qep_a05 \
 INCLUDE_PLE_ONLY=false \
 INCLUDE_UNSLOTH_TINY=false \
 INCLUDE_LM_EVAL=false \
+RUN_NAME_SUFFIX="${RUN_NAME_SUFFIX}" \
 W_BITS=3 \
 W_GROUPSIZE=32 \
 GPTQ_K_PARAM_QUANT=true \
