@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.quantization.gptq import quantize_weight_gptq
 from pipeline.quantization.packed_checkpoint import (
