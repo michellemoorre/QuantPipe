@@ -231,7 +231,11 @@ def _save_hybrid_checkpoint_package(
         packed_module_state_key(name)
         for name in quantized_modules
     }
-    if exclude_tied_lm_head and "model.language_model.embed_tokens" in quantized_modules:
+    if (
+        exclude_tied_lm_head
+        and "model.language_model.embed_tokens" in quantized_modules
+        and _lm_head_is_tied_to_input_embeddings(model)
+    ):
         exclude_state_keys.add("lm_head.weight")
     for target in ple_targets:
         exclude_state_keys.add(f"{target}.weight")
@@ -276,3 +280,25 @@ def _save_hybrid_checkpoint_package(
         "dense_state_tensors": len(payload["dense_state_dict"]),
         "excluded_dense_state_keys": sorted(exclude_state_keys),
     }
+
+
+def _lm_head_is_tied_to_input_embeddings(model: Any) -> bool:
+    input_embeddings = None
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_embeddings):
+        input_embeddings = get_input_embeddings()
+    if input_embeddings is None:
+        try:
+            from pipeline.selectors import get_named_module
+
+            input_embeddings = get_named_module(model, "model.language_model.embed_tokens")
+        except Exception:
+            input_embeddings = None
+    lm_head = getattr(model, "lm_head", None)
+    if input_embeddings is None or lm_head is None:
+        return False
+    input_weight = getattr(input_embeddings, "weight", None)
+    lm_head_weight = getattr(lm_head, "weight", None)
+    if input_weight is None or lm_head_weight is None:
+        return False
+    return input_weight is lm_head_weight or input_weight.data_ptr() == lm_head_weight.data_ptr()

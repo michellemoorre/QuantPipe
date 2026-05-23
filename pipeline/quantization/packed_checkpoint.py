@@ -134,9 +134,9 @@ def _save_hybrid_checkpoint_gguf(path: Path, payload: dict[str, Any]) -> None:
     metadata, tensors = _split_tensors_for_gguf(payload)
     writer = gguf.GGUFWriter(path, "torsionquant")
     metadata_blob = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    writer.add_tensor("torsionquant.manifest.json", np.frombuffer(metadata_blob, dtype=np.uint8))
+    writer.add_tensor("torsionquant.manifest.json", np.frombuffer(metadata_blob, dtype=np.int8))
     for tensor_name, tensor in tensors.items():
-        writer.add_tensor(tensor_name, _tensor_to_uint8_numpy(tensor))
+        writer.add_tensor(tensor_name, _tensor_to_int8_numpy(tensor))
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -215,8 +215,9 @@ def _sanitize_gguf_name_part(value: str) -> str:
     return "".join(char if char.isalnum() or char in "._-" else "_" for char in value)
 
 
-def _tensor_to_uint8_numpy(tensor: torch.Tensor) -> Any:
-    return tensor.detach().cpu().contiguous().view(torch.uint8).numpy().copy()
+def _tensor_to_int8_numpy(tensor: torch.Tensor) -> Any:
+    byte_array = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().copy()
+    return byte_array.view("int8")
 
 
 def _uint8_numpy_to_tensor(array: Any, *, dtype_name: str, shape: list[int]) -> torch.Tensor:
