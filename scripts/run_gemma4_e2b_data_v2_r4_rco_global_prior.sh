@@ -8,6 +8,13 @@ if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
 fi
 RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 export TORSIONQUANT_RUNS_ROOT="${RUNS_ROOT}"
+if [ -z "${PYTHON_BIN:-}" ]; then
+  if [ -x /workspace/misc/.venv/bin/python ]; then
+    PYTHON_BIN="/workspace/misc/.venv/bin/python"
+  else
+    PYTHON_BIN="python"
+  fi
+fi
 
 RCO_ROOT="${DATA_ROOT}/rco"
 RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_k3budget_data_r4}"
@@ -33,7 +40,7 @@ MATERIALIZED_CHECKPOINT="${RUN_DIR}/steps/rco_materialize/hybrid_checkpoint/hybr
 MATERIALIZE_SUMMARY="${RUN_DIR}/steps/rco_materialize/summary.json"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
-python scripts/build_gemma4_e2b_rco_option_db.py \
+"${PYTHON_BIN}" scripts/build_gemma4_e2b_rco_option_db.py \
   --option "w2_gs16_sideq4=${W2_CHECKPOINT}" \
   --option "w3_gs32_sideq4=${K2_CHECKPOINT}" \
   --option "w3_gs16_sideq4=${K3_CHECKPOINT}" \
@@ -43,7 +50,7 @@ python scripts/build_gemma4_e2b_rco_option_db.py \
   --output "${OPTION_DB}"
 
 mkdir -p "$(dirname "${ASSIGNMENT_JSON}")"
-python scripts/search_gemma4_e2b_rco_assignment.py \
+"${PYTHON_BIN}" scripts/search_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
   --option-loss "w2_gs16_sideq4=${RCO_W2_LOSS:-1.6398}" \
   --option-loss "w3_gs32_sideq4=${RCO_K2_LOSS:-0.3972}" \
@@ -52,7 +59,7 @@ python scripts/search_gemma4_e2b_rco_assignment.py \
   --byte-granularity "${RCO_BYTE_GRANULARITY:-65536}" \
   --output "${ASSIGNMENT_JSON}"
 
-python scripts/materialize_gemma4_e2b_rco_assignment.py \
+"${PYTHON_BIN}" scripts/materialize_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
   --assignment "${ASSIGNMENT_JSON}" \
   --output "${MATERIALIZED_CHECKPOINT}" \
