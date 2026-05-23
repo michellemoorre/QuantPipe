@@ -179,7 +179,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             loss.backward()
             if grad_clip is not None:
                 torch.nn.utils.clip_grad_norm_(
-                    [param for _, param in named_params],
+                    _optimizer_trainable_parameters(named_params, manager_param_groups),
                     max_norm=float(grad_clip),
                 )
             optimizer.step()
@@ -902,6 +902,21 @@ def _resolve_manager_param_groups(
                 }
             )
     return resolved_groups
+
+
+def _optimizer_trainable_parameters(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]],
+) -> list[torch.nn.Parameter]:
+    params = [param for _, param in named_params]
+    seen = {id(param) for param in params}
+    for group in manager_param_groups:
+        for param in group.get("params") or []:
+            if not isinstance(param, torch.nn.Parameter) or id(param) in seen:
+                continue
+            seen.add(id(param))
+            params.append(param)
+    return params
 
 
 def _has_active_quantization_runtime(context: RunContext) -> bool:
