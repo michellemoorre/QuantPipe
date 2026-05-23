@@ -1,0 +1,78 @@
+run:
+  name: gemma4_e2b_it_bf16_ple_tail_klft_from_best_s128
+  seed: 123
+
+pipeline:
+  - step: load
+    name: load_best_quant_checkpoint
+    use: gemma4_e2b_best_quant_checkpoint
+  - step: optimize
+    name: ple_tail_klft_s128
+    use: ple_tail_klft_s128
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_e2b_standard
+
+load:
+  gemma4_e2b_best_quant_checkpoint:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: /workspace/logs/gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval/steps/save_checkpoint/model_state_dict.pt
+      strict: true
+
+optimize:
+  ple_tail_klft_s128:
+    loss: teacher_kl
+    teacher_temperature: 1.0
+    freeze_non_trainable: true
+    parameter_patterns:
+      - "per_layer_model_projection.weight"
+      - "per_layer_projection_norm.weight"
+      - "per_layer_input_gate.weight"
+      - ".per_layer_projection.weight"
+      - "post_per_layer_input_norm.weight"
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+      processor: none
+    optimizer:
+      name: adamw
+      lr: 2.0e-5
+      weight_decay: 0.0
+    scheduler:
+      name: cosine
+      min_lr_scale: 0.1
+    epochs: 1
+    max_steps: 128
+    grad_clip_norm: 1.0
+    l2_to_init: 1.0e-4
+    data:
+      dataset: json
+      split: train
+      data_files:
+        - /workspace/logs/calibration-data/gemma4_e2b_data_v2/train/T_train1024_5120.jsonl
+      n_samples: 256
+      seq_len: 1024
+      sample_mode: row_views
+      format: plain
+
+eval:
+  dist_proxy_e2b_standard:
+    method: distribution_proxy
+    profile: e2b_standard
+    data:
+      prompt_dir: /workspace/logs/calibration-data/gemma4_e2b_data_v2/dist_proxy
+      enable_thinking: false
+    teacher_cache:
+      enabled: true
+      dir: /workspace/logs/calibration-data/gemma4_e2b_data_v2/dist_proxy/teacher_cache
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+
