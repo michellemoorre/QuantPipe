@@ -21,6 +21,12 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     if model is None:
         raise RuntimeError("materialize step requires model in runtime state.")
 
+    adapter_state_meta = _apply_adapter_state_checkpoint(
+        context,
+        model=model,
+        config=config,
+    )
+
     materialized_paths: list[str] = []
     transforms_namespace = context.runtime_namespace("transforms")
     rotate_runtime = transforms_namespace.get("rotate") if isinstance(transforms_namespace, dict) else None
@@ -164,6 +170,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         },
         "sparsity": sparsity_meta,
         "quantization": qlip_meta,
+        "adapter_state": adapter_state_meta,
         "hybrid_checkpoint": hybrid_meta,
         "config": dict(config),
     }
@@ -178,6 +185,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
     )
     artifacts.metrics["sparsity_materialized"] = float(bool(sparsity_meta.get("materialized")))
     artifacts.metrics["hybrid_checkpoint_saved"] = float(bool(hybrid_meta.get("saved")))
+    artifacts.metrics["adapter_state_applied"] = float(bool(adapter_state_meta.get("applied")))
 
 
 def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
@@ -189,6 +197,115 @@ def _rotate_requires_materialization(rotate_runtime: dict[str, Any]) -> bool:
         or rotate_runtime.get("R1") is not None
         or rotate_runtime.get("path") is not None
     )
+
+
+def _apply_adapter_state_checkpoint(
+    context: RunContext,
+    *,
+    model: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    path_value = config.get("adapter_state_path", config.get("adapter_checkpoint_path"))
+    if not path_value:
+        return {
+            "applied": False,
+            "path": None,
+            "loaded_key_count": 0,
+            "missing_key_count": 0,
+            "unexpected_key_count": 0,
+            "missing_keys_sample": [],
+            "unexpected_keys_sample": [],
+        }
+
+    import torch
+
+    path = Path(str(path_value))
+    if not path.exists():
+        raise FileNotFoundError(f"materialize adapter_state_path does not exist: {path}")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or not all(isinstance(key, str) for key in state):
+        raise ValueError(f"materialize adapter_state_path must contain a tensor state dict: {path}")
+
+    strict = bool(config.get("adapter_state_strict", config.get("adapter_checkpoint_strict", True)))
+    target_params = {
+        name: param
+        for name, param in _materialize_checkpoint_named_params(context, model)
+    }
+    loaded: list[str] = []
+    unexpected: list[str] = []
+    for name, value in state.items():
+        if name not in target_params:
+            unexpected.append(name)
+            continue
+        if not torch.is_tensor(value):
+            raise ValueError(f"Adapter checkpoint entry {name!r} is not a tensor.")
+        param = target_params[name]
+        if tuple(param.shape) != tuple(value.shape):
+            raise ValueError(
+                f"Adapter checkpoint entry {name!r} shape mismatch: "
+                f"{tuple(value.shape)} vs {tuple(param.shape)}."
+            )
+        with torch.no_grad():
+            param.copy_(value.to(device=param.device, dtype=param.dtype))
+        loaded.append(name)
+
+    missing = [name for name in target_params if name in state and name not in loaded]
+    if strict and unexpected:
+        raise RuntimeError(
+            "materialize adapter checkpoint has unexpected keys: "
+            + ", ".join(unexpected[:20])
+        )
+    if strict and missing:
+        raise RuntimeError(
+            "materialize adapter checkpoint has missing target keys: "
+            + ", ".join(missing[:20])
+        )
+
+    return {
+        "applied": True,
+        "path": str(path),
+        "loaded_key_count": len(loaded),
+        "missing_key_count": len(missing),
+        "unexpected_key_count": len(unexpected),
+        "loaded_keys_sample": loaded[:20],
+        "missing_keys_sample": missing[:20],
+        "unexpected_keys_sample": unexpected[:20],
+    }
+
+
+def _materialize_checkpoint_named_params(
+    context: RunContext,
+    model: Any,
+) -> list[tuple[str, Any]]:
+    result = list(model.named_parameters())
+    seen = {id(param) for _, param in result}
+    for name, param in _materialize_manager_checkpoint_named_params(context):
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        result.append((name, param))
+    return result
+
+
+def _materialize_manager_checkpoint_named_params(context: RunContext) -> list[tuple[str, Any]]:
+    named: list[tuple[str, Any]] = []
+    for namespace in ("packed_scale_training", "trainable_packed_scales", "quantization"):
+        namespace_state = context.runtime_namespace(namespace)
+        raw_groups = namespace_state.get("param_groups") or []
+        if not isinstance(raw_groups, list):
+            continue
+        for group_index, group in enumerate(raw_groups):
+            if not isinstance(group, dict):
+                continue
+            group_name = str(group.get("name") or group.get("namespace") or f"group_{group_index}")
+            raw_names = group.get("param_names") or group.get("names") or []
+            names = [str(name) for name in raw_names] if isinstance(raw_names, (list, tuple)) else []
+            for param_index, param in enumerate(group.get("params") or []):
+                if not hasattr(param, "data"):
+                    continue
+                name = names[param_index] if param_index < len(names) else f"{group_name}.param_{param_index}"
+                named.append((f"manager.{group_name}.{name}", param))
+    return named
 
 
 def _save_hybrid_checkpoint_package(

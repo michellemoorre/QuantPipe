@@ -246,6 +246,76 @@ def test_materialize_step_can_save_materialized_model_state_without_qlip(tmp_pat
     assert artifacts.metrics["materialized_artifacts"] == 1.0
 
 
+def test_materialize_step_applies_adapter_state_before_saving(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    model = torch.nn.Linear(2, 2, bias=False)
+    side_scale = torch.nn.Parameter(torch.ones(2))
+    context = RunContext(
+        run_name="materialize-adapter-test",
+        seed=1,
+        root_dir=tmp_path / "run",
+        state={
+            "model": model,
+            "objects": {},
+            "runtime": {
+                "packed_scale_training": {
+                    "param_groups": [
+                        {
+                            "name": "embed_lm_head_packed_scales",
+                            "params": [side_scale],
+                            "param_names": ["scale_d"],
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    adapter_path = tmp_path / "adapter_state.pt"
+    torch.save(
+        {
+            "weight": torch.full_like(model.weight, 3.0),
+            "manager.embed_lm_head_packed_scales.scale_d": torch.full_like(side_scale, 5.0),
+        },
+        adapter_path,
+    )
+
+    materialize_step(
+        context,
+        {"adapter_state_path": str(adapter_path), "save_model_state": True},
+        artifacts,
+    )
+
+    assert torch.allclose(model.weight, torch.full_like(model.weight, 3.0))
+    assert torch.allclose(side_scale, torch.full_like(side_scale, 5.0))
+    saved_state = torch.load(
+        artifacts.step_dir / "model_state_dict.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    assert torch.allclose(saved_state["weight"], torch.full_like(model.weight, 3.0))
+    assert artifacts.metrics["adapter_state_applied"] == 1.0
+
+
+def test_materialize_step_rejects_unknown_adapter_state_key(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    model = torch.nn.Linear(2, 2, bias=False)
+    context = RunContext(
+        run_name="materialize-adapter-test",
+        seed=1,
+        root_dir=tmp_path / "run",
+        state={"model": model, "objects": {}, "runtime": {}},
+    )
+    adapter_path = tmp_path / "adapter_state.pt"
+    torch.save({"unknown.weight": torch.ones(2, 2)}, adapter_path)
+
+    try:
+        materialize_step(context, {"adapter_state_path": str(adapter_path)}, artifacts)
+    except RuntimeError as exc:
+        assert "unexpected keys" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
+
+
 def test_materialize_quantized_model_bakes_weight_parametrizations(tmp_path: Path) -> None:
     model = torch.nn.Linear(4, 4, bias=False)
     original_weight = model.weight.detach().clone()

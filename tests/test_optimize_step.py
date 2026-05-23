@@ -309,6 +309,29 @@ def test_optimize_step_accepts_manager_param_groups(tmp_path: Path, monkeypatch)
     assert artifacts.metrics["manager_param_groups"] == 1.0
 
 
+def test_build_optimizer_strips_manager_checkpoint_metadata() -> None:
+    model = TinyAdapterLM()
+
+    optimizer = _build_optimizer(
+        [],
+        {"name": "adamw", "lr": 1e-3},
+        set(),
+        extra_param_groups=[
+            {
+                "name": "manager_group",
+                "params": [model.adapter_B],
+                "param_names": ["scale_d"],
+                "names": ["legacy_name"],
+            }
+        ],
+    )
+
+    assert optimizer is not None
+    assert "name" in optimizer.param_groups[0]
+    assert "param_names" not in optimizer.param_groups[0]
+    assert "names" not in optimizer.param_groups[0]
+
+
 def test_optimize_step_activates_generic_runtime(tmp_path: Path, monkeypatch) -> None:
     class DummyRuntime:
         def __init__(self) -> None:
