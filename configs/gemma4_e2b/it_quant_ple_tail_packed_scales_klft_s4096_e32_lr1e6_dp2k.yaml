@@ -27,7 +27,7 @@ load:
     device: cuda
     processor: auto
     checkpoint:
-      path: /workspace/logs/gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf
+      path: /workspace/logs/gemma4_e2b_it_best_quant_compact_text_repack_dist_proxy/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf
       strict: true
 
 packed_scale_training:
