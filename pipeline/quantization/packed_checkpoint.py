@@ -226,14 +226,15 @@ def _uint8_numpy_to_tensor(array: Any, *, dtype_name: str, shape: list[int]) -> 
     for dim in shape:
         numel *= int(dim)
     tensor = torch.empty(numel, dtype=dtype)
-    bytes_tensor = torch.from_numpy(array.astype("uint8", copy=False).copy())
-    expected_bytes = tensor.view(torch.uint8).numel()
+    bytes_tensor = torch.from_numpy(array.astype("uint8", copy=False).copy()).reshape(-1)
+    tensor_bytes = tensor.view(torch.uint8).reshape(-1)
+    expected_bytes = tensor_bytes.numel()
     if int(bytes_tensor.numel()) != int(expected_bytes):
         raise ValueError(
             f"GGUF tensor byte count mismatch for dtype={dtype_name}, shape={shape}: "
             f"{int(bytes_tensor.numel())} vs {int(expected_bytes)}."
         )
-    tensor.view(torch.uint8).copy_(bytes_tensor)
+    tensor_bytes.copy_(bytes_tensor)
     return tensor.reshape(shape).contiguous()
 
 
