@@ -1088,6 +1088,8 @@ def _quantize_affine_scale_min(
     shape = (rows, groups // groups_per_super, groups_per_super)
     scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=63)
     min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=63)
+    scale_d = scale_d.to(torch.bfloat16).float()
+    min_d = min_d.to(torch.bfloat16).float()
     return (
         (scale_q * scale_d.unsqueeze(-1)).reshape_as(scales).clamp_min(0),
         (min_q * min_d.unsqueeze(-1)).reshape_as(mins).clamp_min(0),
@@ -1107,6 +1109,8 @@ def _quantize_affine_scale_min_with_payload(
     shape = (rows, groups // groups_per_super, groups_per_super)
     scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=63)
     min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=63)
+    scale_d = scale_d.to(torch.bfloat16).float()
+    min_d = min_d.to(torch.bfloat16).float()
     scale_dequant = (scale_q * scale_d.unsqueeze(-1)).reshape_as(scales).clamp_min(0)
     min_dequant = (min_q * min_d.unsqueeze(-1)).reshape_as(mins).clamp_min(0)
     return scale_dequant, min_dequant, {
@@ -1168,6 +1172,7 @@ def _quantize_symmetric_scales(
     iscale = -128.0 / _clamp_abs_min(max_scale, 1.0e-30)
     q = torch.round(iscale * shaped).clamp(-128, 127)
     d = torch.where(active, 1.0 / _clamp_abs_min(iscale, 1.0e-30), torch.zeros_like(iscale))
+    d = d.to(torch.bfloat16).float()
     return (q * d).reshape_as(scales)
 
 
@@ -1187,6 +1192,7 @@ def _quantize_symmetric_scales_with_payload(
     iscale = -128.0 / _clamp_abs_min(max_scale, 1.0e-30)
     q = torch.round(iscale * shaped).clamp(-128, 127)
     d = torch.where(active, 1.0 / _clamp_abs_min(iscale, 1.0e-30), torch.zeros_like(iscale))
+    d = d.to(torch.bfloat16).float()
     return (q * d).reshape_as(scales), {
         "scale_q": q.to(torch.int8).contiguous(),
         "scale_d": d.squeeze(-1).to(torch.bfloat16).contiguous(),
