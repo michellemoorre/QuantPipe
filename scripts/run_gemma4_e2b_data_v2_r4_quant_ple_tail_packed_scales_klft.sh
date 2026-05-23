@@ -2,12 +2,19 @@
 set -euo pipefail
 
 DATA_ROOT="/workspace/logs/calibration-data/gemma4_e2b_data_v2_r4"
+DEFAULT_RUNS_ROOT="/workspace/logs"
+if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+  DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+fi
+RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
+export TORSIONQUANT_RUNS_ROOT="${RUNS_ROOT}"
+
 CONFIG_DIR="${DATA_ROOT}/best_mseclip_configs_r4"
 mkdir -p "${CONFIG_DIR}"
 
 BASE_RUN="gemma4_e2b_it_best_quant_compact_text_repack_dist_proxy_data_r4"
 RUN_NAME="gemma4_e2b_it_quant_ple_tail_packed_scales_klft_data_r4_s4096_lr2e7_dp1k_max4k"
-BASE_CHECKPOINT="/workspace/logs/${BASE_RUN}/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf"
+BASE_CHECKPOINT="${RUNS_ROOT}/${BASE_RUN}/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
 cat > "${CONFIG_PATH}" <<YAML

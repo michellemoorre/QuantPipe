@@ -2,13 +2,20 @@
 set -euo pipefail
 
 DATA_ROOT="/workspace/logs/calibration-data/gemma4_e2b_data_v2_r4"
+DEFAULT_RUNS_ROOT="/workspace/logs"
+if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+  DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+fi
+RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
+export TORSIONQUANT_RUNS_ROOT="${RUNS_ROOT}"
+
 CONFIG_DIR="${DATA_ROOT}/best_mseclip_configs_r4"
 mkdir -p "${CONFIG_DIR}"
 
 SOURCE_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval_data_r4"
 COMPACT_RUN="gemma4_e2b_it_best_quant_compact_text_repack_dist_proxy_data_r4"
-SOURCE_CHECKPOINT="/workspace/logs/${SOURCE_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf"
-COMPACT_CHECKPOINT="/workspace/logs/${COMPACT_RUN}/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf"
+SOURCE_CHECKPOINT="${RUNS_ROOT}/${SOURCE_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf"
+COMPACT_CHECKPOINT="${RUNS_ROOT}/${COMPACT_RUN}/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf"
 CONFIG_PATH="${CONFIG_DIR}/${COMPACT_RUN}.yaml"
 
 cat > "${CONFIG_PATH}" <<YAML
