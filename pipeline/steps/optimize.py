@@ -1075,7 +1075,7 @@ def _build_optimizer(
                     **{
                         key: value
                         for key, value in extra_group.items()
-                        if key not in {"params", "lr", "weight_decay"}
+                        if key not in {"params", "lr", "weight_decay", "param_names", "names"}
                     },
                 }
             )
