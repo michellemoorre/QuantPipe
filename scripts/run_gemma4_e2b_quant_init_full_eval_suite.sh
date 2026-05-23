@@ -6,7 +6,12 @@ mkdir -p "$OUT_DIR"
 
 RUN_SUITE_VALUE="${RUN_SUITE:-false}"
 FORCE_VALUE="${FORCE:-true}"
-VARIANTS_VALUE="${VARIANTS:-gptq,gptq_qep_a04,gptq_qep_a05,gptaq,gptaq_rescomp}"
+INCLUDE_OURS_VALUE="${INCLUDE_OURS:-true}"
+if [ "${INCLUDE_OURS_VALUE}" = "false" ]; then
+  VARIANTS_VALUE="${VARIANTS:-}"
+else
+  VARIANTS_VALUE="${VARIANTS:-gptq,gptq_qep_a04,gptq_qep_a05,gptaq,gptaq_rescomp}"
+fi
 INCLUDE_PLE_ONLY_VALUE="${INCLUDE_PLE_ONLY:-true}"
 INCLUDE_UNSLOTH_TINY_VALUE="${INCLUDE_UNSLOTH_TINY:-true}"
 UNSLOTH_VARIANTS_VALUE="${UNSLOTH_VARIANTS:-ud_iq2_m,ud_iq3_xxs}"
@@ -108,6 +113,16 @@ unsloth_configs = {
         "tag": "unsloth_ud_iq3_xxs",
         "load_name": "gemma4_e2b_it_gguf_ud_iq3_xxs_hf",
         "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-UD-IQ3_XXS.bfloat16.pt",
+    },
+    "ud_q2_k_xl": {
+        "tag": "unsloth_ud_q2_k_xl",
+        "load_name": "gemma4_e2b_it_gguf_ud_q2_k_xl_hf",
+        "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-UD-Q2_K_XL.bfloat16.pt",
+    },
+    "q3_k_s": {
+        "tag": "unsloth_q3_k_s",
+        "load_name": "gemma4_e2b_it_gguf_q3_k_s_hf",
+        "checkpoint_path": "/workspace/misc/gemma4_gguf_hf/unsloth__gemma-4-E2B-it-GGUF/90f9618340396838ee7ff5b0ba2da27da62953d3/gemma-4-E2B-it-Q3_K_S.bfloat16.pt",
     },
     "q4_k_m": {
         "tag": "unsloth_q4_k_m",
