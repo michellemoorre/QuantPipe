@@ -422,8 +422,9 @@ def _teacher_kl_loss(
         forward_kwargs["attention_mask"] = attention_mask
     with torch.no_grad():
         teacher_logits = teacher_model(**forward_kwargs).logits[:, :-1, :].float()
-        teacher_probs = torch.softmax(teacher_logits / float(temperature), dim=-1)
+        teacher_log_probs = torch.log_softmax(teacher_logits / float(temperature), dim=-1)
+        teacher_probs = teacher_log_probs.exp()
     student_logits = student_model(**forward_kwargs).logits[:, :-1, :].float()
     student_log_probs = torch.log_softmax(student_logits / float(temperature), dim=-1)
-    kl = F.kl_div(student_log_probs, teacher_probs, reduction="batchmean") * (float(temperature) ** 2)
-    return kl
+    per_token_kl = (teacher_probs * (teacher_log_probs - student_log_probs)).sum(dim=-1)
+    return per_token_kl.mean() * (float(temperature) ** 2)
