@@ -216,7 +216,10 @@ def _sanitize_gguf_name_part(value: str) -> str:
 
 
 def _tensor_to_int8_numpy(tensor: torch.Tensor) -> Any:
-    byte_array = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().copy()
+    cpu_tensor = tensor.detach().cpu().contiguous()
+    if cpu_tensor.dim() == 0:
+        cpu_tensor = cpu_tensor.reshape(1)
+    byte_array = cpu_tensor.view(torch.uint8).reshape(-1).numpy().copy()
     return byte_array.view("int8")
 
 

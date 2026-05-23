@@ -92,6 +92,7 @@ def validate_hybrid_gguf_roundtrip() -> None:
         "model_id": "unit-test",
         "dense_state_dict": {
             "tiny.weight": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
+            "tiny.scalar": torch.tensor(1.25, dtype=torch.bfloat16),
         },
         "quantized_modules": {},
         "ple_payloads": {},
@@ -107,6 +108,10 @@ def validate_hybrid_gguf_roundtrip() -> None:
     _assert_close(
         recovered["dense_state_dict"]["tiny.weight"],
         payload["dense_state_dict"]["tiny.weight"],
+    )
+    _assert_close(
+        recovered["dense_state_dict"]["tiny.scalar"],
+        payload["dense_state_dict"]["tiny.scalar"],
     )
 
 
