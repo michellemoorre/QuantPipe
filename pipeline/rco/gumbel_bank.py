@@ -245,6 +245,7 @@ def optimize_projected_gumbel_bank(
         st_probs = hard_onehot - soft.detach() + soft
         interp.set_probs_override(st_probs)
 
+        step_loss: torch.Tensor | None = None
         for selected in selected_indices:
             batch = train_batches[batch_order[selected]]
             loss = _teacher_kl_loss(
@@ -254,8 +255,12 @@ def optimize_projected_gumbel_bank(
                 device=device,
                 temperature=float(config.temperature),
             )
-            (loss / float(n_evals)).backward()
             total_loss += float(loss.detach().cpu())
+            loss = loss / float(n_evals)
+            step_loss = loss if step_loss is None else step_loss + loss
+        if step_loss is None:
+            raise AssertionError("RCO Gumbel step selected no train batches.")
+        step_loss.backward()
 
         interp.clear_probs_override()
         if interp.alpha.grad is not None:
