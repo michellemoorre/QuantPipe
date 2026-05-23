@@ -261,8 +261,13 @@ def _save_hybrid_checkpoint_package(
         and _lm_head_is_tied_to_input_embeddings(model)
     ):
         exclude_state_keys.add("lm_head.weight")
+    state_dict_keys = tuple(model.state_dict().keys())
     for target in ple_targets:
         exclude_state_keys.add(f"{target}.weight")
+        target_prefix = f"{target}."
+        for key in state_dict_keys:
+            if key.startswith(target_prefix):
+                exclude_state_keys.add(key)
 
     payload = make_hybrid_checkpoint_payload(
         model=model,
