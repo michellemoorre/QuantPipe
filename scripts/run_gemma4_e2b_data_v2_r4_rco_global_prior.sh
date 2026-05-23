@@ -17,7 +17,8 @@ if [ -z "${PYTHON_BIN:-}" ]; then
 fi
 
 RCO_ROOT="${DATA_ROOT}/rco"
-RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_k3budget_data_r4}"
+RCO_TARGET_OPTION="${RCO_TARGET_OPTION:-w3_gs16_sideq4}"
+RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_w3gs16budget_data_r4}"
 ARTIFACT_DIR="${RCO_ROOT}/artifacts/${RUN_NAME}"
 CONFIG_DIR="${RCO_ROOT}/configs"
 mkdir -p "${RCO_ROOT}" "${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint" "${CONFIG_DIR}"
@@ -52,6 +53,7 @@ CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 mkdir -p "$(dirname "${ASSIGNMENT_JSON}")"
 "${PYTHON_BIN}" scripts/search_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
+  --target-option "${RCO_TARGET_OPTION}" \
   --option-loss "w2_gs16_sideq4=${RCO_W2_LOSS:-1.6398}" \
   --option-loss "w3_gs32_sideq4=${RCO_K2_LOSS:-0.3972}" \
   --option-loss "w3_gs16_sideq4=${RCO_K3_LOSS:-0.3286}" \

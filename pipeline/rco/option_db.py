@@ -175,7 +175,10 @@ def materialize_assignment(
         "template_checkpoint": str(option_db["template_checkpoint"]),
         "template_option": str(option_db["template_option"]),
         "option_counts": dict(sorted(Counter(assignments.values()).items())),
-        "target_total_bytes": int(option_db["target_total_bytes"]),
+        "target_total_bytes": int(assignment_payload.get("target_total_bytes", option_db["target_total_bytes"])),
+        "target_variable_bytes": int(
+            assignment_payload.get("target_variable_bytes", option_db["target_variable_bytes"])
+        ),
     }
     save_hybrid_checkpoint(output_path, output_payload)
 
@@ -185,8 +188,10 @@ def materialize_assignment(
         "output_file_bytes": int(output_path.stat().st_size),
         "payload_tensor_bytes": payload_tensor_bytes(output_payload),
         "breakdown": checkpoint_breakdown(output_payload),
-        "target_total_bytes": int(option_db["target_total_bytes"]),
-        "target_variable_bytes": int(option_db["target_variable_bytes"]),
+        "target_total_bytes": int(assignment_payload.get("target_total_bytes", option_db["target_total_bytes"])),
+        "target_variable_bytes": int(
+            assignment_payload.get("target_variable_bytes", option_db["target_variable_bytes"])
+        ),
         "fixed_payload_bytes": int(option_db["fixed_payload_bytes"]),
         "selected_variable_bytes": int(payload_tensor_bytes(selected_modules)),
         "option_counts": dict(sorted(Counter(assignments.values()).items())),

@@ -28,6 +28,10 @@ def main() -> None:
     )
     parser.add_argument("--target-total-bytes", type=int)
     parser.add_argument("--target-variable-bytes", type=int)
+    parser.add_argument(
+        "--target-option",
+        help="Use this option's exact variable payload bytes as the hard budget.",
+    )
     parser.add_argument("--byte-granularity", type=int, default=65536)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -39,6 +43,7 @@ def main() -> None:
         option_db=option_db,
         target_total_bytes=args.target_total_bytes,
         target_variable_bytes=args.target_variable_bytes,
+        target_option=args.target_option,
     )
     scores = _load_scores(
         score_json=args.score_json,
@@ -82,13 +87,27 @@ def _resolve_target_variable_bytes(
     option_db: dict[str, Any],
     target_total_bytes: int | None,
     target_variable_bytes: int | None,
+    target_option: str | None,
 ) -> int:
-    if target_total_bytes is not None and target_variable_bytes is not None:
-        raise SystemExit("--target-total-bytes and --target-variable-bytes are mutually exclusive")
+    specified = [
+        target_total_bytes is not None,
+        target_variable_bytes is not None,
+        target_option is not None,
+    ]
+    if sum(specified) > 1:
+        raise SystemExit("--target-total-bytes, --target-variable-bytes, and --target-option are mutually exclusive")
     if target_variable_bytes is not None:
         return int(target_variable_bytes)
     if target_total_bytes is not None:
         return int(target_total_bytes) - int(option_db["fixed_payload_bytes"])
+    if target_option is not None:
+        option_variable_bytes = (option_db.get("summary") or {}).get("option_variable_bytes") or {}
+        if target_option not in option_variable_bytes:
+            raise SystemExit(
+                f"--target-option {target_option!r} is not in option DB; "
+                f"available={sorted(option_variable_bytes)}"
+            )
+        return int(option_variable_bytes[target_option])
     return int(option_db["target_variable_bytes"])
 
 
