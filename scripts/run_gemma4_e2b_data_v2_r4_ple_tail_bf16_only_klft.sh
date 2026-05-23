@@ -13,7 +13,14 @@ CONFIG_DIR="${DATA_ROOT}/best_mseclip_configs_r4"
 mkdir -p "${CONFIG_DIR}"
 
 BASE_RUN="gemma4_e2b_it_best_quant_compact_text_repack_dist_proxy_data_r4"
-RUN_NAME="gemma4_e2b_it_ple_tail_bf16_only_klft_data_r4_s4096_lr2e7_dp1k_max4k"
+KLFT_LR="${KLFT_LR:-2.0e-7}"
+KLFT_EPOCHS="${KLFT_EPOCHS:-64}"
+KLFT_MAX_STEPS="${KLFT_MAX_STEPS:-4000}"
+KLFT_CHECKPOINT_EVERY="${KLFT_CHECKPOINT_EVERY:-1000}"
+KLFT_DIST_PROXY_EVERY="${KLFT_DIST_PROXY_EVERY:-1000}"
+KLFT_RUN_TAG="${KLFT_RUN_TAG:-lr2e7_dp1k_max4k}"
+
+RUN_NAME="gemma4_e2b_it_ple_tail_bf16_only_klft_data_r4_s4096_${KLFT_RUN_TAG}"
 BASE_CHECKPOINT="${RUNS_ROOT}/${BASE_RUN}/steps/save_compact_text/hybrid_checkpoint/hybrid_checkpoint.gguf"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
@@ -65,21 +72,21 @@ optimize:
       processor: none
     optimizer:
       name: adamw
-      lr: 2.0e-7
+      lr: ${KLFT_LR}
       weight_decay: 0.0
     scheduler:
       name: cosine
       min_lr_scale: 0.1
-    epochs: 64
-    max_steps: 4000
+    epochs: ${KLFT_EPOCHS}
+    max_steps: ${KLFT_MAX_STEPS}
     grad_clip_norm: 1.0
     l2_to_init: 1.0e-4
     log_every: 50
     eval_every: 500
     eval_max_batches: 16
-    checkpoint_every: 1000
+    checkpoint_every: ${KLFT_CHECKPOINT_EVERY}
     dist_proxy_eval:
-      every: 1000
+      every: ${KLFT_DIST_PROXY_EVERY}
       profile: e2b_standard
       data:
         prompt_dir: ${DATA_ROOT}/dist_proxy
