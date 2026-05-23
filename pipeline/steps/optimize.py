@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import json
 from collections.abc import Iterable
 from typing import Any
 
@@ -77,6 +78,19 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     if not train_batches:
         raise ValueError("optimize step could not build any batches.")
 
+    validation_batches = None
+    validation_cfg = config.get("validation_data") or config.get("eval_data")
+    if validation_cfg:
+        validation_batches, validation_snapshot = load_token_batches(
+            data_cfg=validation_cfg,
+            tokenizer=tokenizer,
+            seed=context.seed + 1,
+            processor=context.state.get("processor"),
+        )
+        context.write_json(artifacts.step_dir / "validation_data_snapshot.json", validation_snapshot)
+        if not validation_batches:
+            raise ValueError("optimize validation_data produced no batches.")
+
     optimization_runtime = get_optimization_runtime(context)
     requires_quantized_training = bool(
         getattr(optimization_runtime, "requires_quantized_training", False)
@@ -125,10 +139,15 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     losses: list[float] = []
     kl_losses: list[float] = []
     reg_losses: list[float] = []
+    trace_rows: list[dict[str, Any]] = []
+    trace_path = artifacts.step_dir / "train_trace.jsonl"
+    log_every = int(config.get("log_every", 0) or 0)
+    eval_every = int(config.get("eval_every", 0) or 0)
+    eval_max_batches = int(config.get("eval_max_batches", 0) or 0)
     steps = 0
 
     for epoch in range(epochs):
-        for batch in train_batches:
+        for batch_index, batch in enumerate(train_batches):
             if max_steps and steps >= max_steps:
                 break
             optimizer.zero_grad(set_to_none=True)
@@ -157,11 +176,66 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             if scheduler is not None:
                 scheduler.step()
             steps += 1
-            losses.append(float(loss.detach().cpu()))
+            loss_value = float(loss.detach().cpu())
+            losses.append(loss_value)
+            kl_value = None
             if kl_loss is not None:
-                kl_losses.append(float(kl_loss.detach().cpu()))
+                kl_value = float(kl_loss.detach().cpu())
+                kl_losses.append(kl_value)
+            reg_value = None
             if reg_loss is not None:
-                reg_losses.append(float(reg_loss.detach().cpu()))
+                reg_value = float(reg_loss.detach().cpu())
+                reg_losses.append(reg_value)
+            should_log = bool(log_every and (steps == 1 or steps % log_every == 0))
+            should_eval = bool(
+                teacher_bundle is not None
+                and validation_batches
+                and eval_every
+                and (steps == 1 or steps % eval_every == 0)
+            )
+            val_metrics = None
+            if should_eval and validation_batches is not None and teacher_bundle is not None:
+                val_metrics = _evaluate_teacher_kl_batches(
+                    model,
+                    teacher_bundle.model,
+                    validation_batches,
+                    student_device=device,
+                    teacher_device=teacher_bundle.device,
+                    temperature=teacher_bundle.temperature,
+                    max_batches=eval_max_batches,
+                )
+            if should_log or val_metrics is not None:
+                lr_values = [
+                    float(group.get("lr", 0.0))
+                    for group in optimizer.param_groups
+                ]
+                row = {
+                    "step": steps,
+                    "epoch": epoch,
+                    "batch_index": batch_index,
+                    "loss": loss_value,
+                    "kl": kl_value,
+                    "regularizer": reg_value,
+                    "lr": lr_values[0] if lr_values else None,
+                }
+                if val_metrics is not None:
+                    row.update({f"val_{key}": value for key, value in val_metrics.items()})
+                trace_rows.append(row)
+                with trace_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row, sort_keys=True) + "\n")
+                val_text = ""
+                if val_metrics is not None:
+                    val_text = (
+                        f"  val_kl={val_metrics['kl_mean']:.6f}"
+                        f"/{val_metrics['kl_p95']:.6f}"
+                    )
+                kl_text = f"  kl={kl_value:.6f}" if kl_value is not None else ""
+                reg_text = f"  reg={reg_value:.3e}" if reg_value is not None else ""
+                lr_text = f"  lr={row['lr']:.3e}" if row["lr"] is not None else ""
+                log.info(
+                    f"optimize step {steps}/{max_steps or 'full'}:"
+                    f" loss={loss_value:.6f}{kl_text}{reg_text}{lr_text}{val_text}"
+                )
         if max_steps and steps >= max_steps:
             break
 
@@ -183,6 +257,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         "checkpoint": str(checkpoint_path),
         "loss": loss_kind,
         "freeze_non_trainable": freeze_meta,
+        "trace": str(trace_path),
     }
     if teacher_bundle is not None:
         optimize_meta["teacher"] = teacher_bundle.meta
@@ -212,6 +287,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     artifacts.metrics["loss_initial"] = losses[0]
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
+    artifacts.metrics["trace_rows"] = float(len(trace_rows))
     if kl_losses:
         artifacts.metrics["kl_loss_initial"] = kl_losses[0]
         artifacts.metrics["kl_loss_final"] = kl_losses[-1]
@@ -316,6 +392,27 @@ def _run_teacher_kl_loss_step(
     teacher_device: str,
     temperature: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    values = _teacher_kl_values_for_batch(
+        student_model,
+        teacher_model,
+        batch,
+        student_device=student_device,
+        teacher_device=teacher_device,
+        temperature=temperature,
+    )
+    loss = values.mean()
+    return loss, loss
+
+
+def _teacher_kl_values_for_batch(
+    student_model: Any,
+    teacher_model: Any,
+    batch: dict[str, Any],
+    *,
+    student_device: str,
+    teacher_device: str,
+    temperature: float,
+) -> torch.Tensor:
     student_batch = {
         key: value.to(student_device) if hasattr(value, "to") else value
         for key, value in batch.items()
@@ -347,7 +444,45 @@ def _run_teacher_kl_loss_step(
     valid_mask = _next_token_mask(student_batch, per_token_kl)
     if not bool(valid_mask.any()):
         raise RuntimeError("teacher_kl optimize produced zero valid next-token positions.")
-    return per_token_kl[valid_mask].mean(), per_token_kl[valid_mask].mean()
+    return per_token_kl[valid_mask]
+
+
+def _evaluate_teacher_kl_batches(
+    student_model: Any,
+    teacher_model: Any,
+    batches: list[dict[str, Any]],
+    *,
+    student_device: str,
+    teacher_device: str,
+    temperature: float,
+    max_batches: int,
+) -> dict[str, float]:
+    was_training = bool(student_model.training)
+    student_model.eval()
+    values: list[torch.Tensor] = []
+    selected = batches if max_batches <= 0 else batches[:max_batches]
+    with torch.no_grad():
+        for batch in selected:
+            batch_values = _teacher_kl_values_for_batch(
+                student_model,
+                teacher_model,
+                batch,
+                student_device=student_device,
+                teacher_device=teacher_device,
+                temperature=temperature,
+            )
+            values.append(batch_values.detach().cpu())
+    if was_training:
+        student_model.train()
+    if not values:
+        raise RuntimeError("teacher_kl validation produced no values.")
+    all_values = torch.cat(values).float()
+    return {
+        "kl_mean": float(all_values.mean().item()),
+        "kl_p50": float(torch.quantile(all_values, 0.50).item()),
+        "kl_p95": float(torch.quantile(all_values, 0.95).item()),
+        "kl_tokens": float(all_values.numel()),
+    }
 
 
 def _forward_logits(model: Any, batch: dict[str, Any]) -> torch.Tensor:
