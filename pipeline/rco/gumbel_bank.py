@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import pipeline.logging as log
+from pipeline.quantization.packed_checkpoint import dequantize_packed_weight, load_hybrid_checkpoint
+from pipeline.rco.manifold import project_gradient, retraction, vector_transport
+from pipeline.rco.option_db import RCO_ASSIGNMENT_FORMAT, load_option_db_manifest
+from pipeline.selectors import get_named_module
+
+
+@dataclass(frozen=True)
+class RcoGumbelConfig:
+    target_variable_bytes: int
+    train_granularity_bytes: int = 1048576
+    round_granularity_bytes: int = 65536
+    steps: int = 300
+    lr: float = 0.05
+    tau_init: float = 1.0
+    tau_min: float = 0.05
+    batch_size: int = 1
+    batches_per_step: int = 1
+    temperature: float = 1.0
+    log_interval: int = 10
+    seed: int = 123
+
+
+class PackedWeightInterpolation(nn.Module):
+    """Straight-through interpolation over pre-quantized packed module options."""
+
+    def __init__(
+        self,
+        *,
+        deltas: list[torch.Tensor],
+        alpha: torch.Tensor,
+        group_index: int,
+        shared_state: dict[str, Any],
+    ) -> None:
+        super().__init__()
+        for index, delta in enumerate(deltas):
+            self.register_buffer(f"delta_{index}", delta)
+        self.n_deltas = len(deltas)
+        self.alpha = alpha
+        self.group_index = int(group_index)
+        self.shared_state = shared_state
+
+    def forward(self, weight: torch.Tensor) -> torch.Tensor:
+        override = self.shared_state.get("probs_override")
+        if override is not None:
+            probs = override[self.group_index].to(device=weight.device, dtype=torch.float32)
+        else:
+            probs = torch.softmax(self.alpha[self.group_index].to(weight.device), dim=0)
+        result = weight
+        for index in range(self.n_deltas):
+            delta = getattr(self, f"delta_{index}").to(device=weight.device, dtype=weight.dtype)
+            result = result + probs[index] * delta
+        return result
+
+
+class PackedOptionInterpolatedModel:
+    """Original RCO-style interpolated model backed by packed checkpoint options."""
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        option_db: dict[str, Any],
+        option_payloads: dict[str, dict[str, Any]],
+        option_names: list[str],
+        reference_option: str,
+        device: str,
+    ) -> None:
+        self.model = model
+        self.option_db = option_db
+        self.option_payloads = option_payloads
+        self.option_names = option_names
+        self.reference_option = reference_option
+        self.reference_index = option_names.index(reference_option)
+        self.modules = list(option_db["modules"])
+        self.module_names = [str(module["name"]) for module in self.modules]
+        self.n_groups = len(self.modules)
+        self.n_options = len(option_names)
+        self.control_device = torch.device(device)
+        self.costs_bytes = torch.tensor(
+            [[float(module["costs"][option]) for option in option_names] for module in self.modules],
+            dtype=torch.float32,
+            device=self.control_device,
+        )
+        self.alpha = torch.zeros(
+            self.n_groups,
+            self.n_options,
+            dtype=torch.float32,
+            device=self.control_device,
+            requires_grad=True,
+        )
+        self.shared_state: dict[str, Any] = {"probs_override": None}
+
+    def setup(self) -> None:
+        self.model.requires_grad_(False)
+        quantized_by_option = {
+            option_name: payload.get("quantized_modules") or {}
+            for option_name, payload in self.option_payloads.items()
+        }
+        reference_modules = quantized_by_option[self.reference_option]
+        log.info(
+            f"RCO setup: modules={self.n_groups} options={self.option_names} "
+            f"reference={self.reference_option}"
+        )
+        for group_index, module_name in enumerate(self.module_names):
+            module = get_named_module(self.model, module_name)
+            weight = getattr(module, "weight", None)
+            if not isinstance(weight, torch.nn.Parameter):
+                raise ValueError(f"RCO module {module_name!r} does not expose a Parameter weight.")
+            ref_weight = dequantize_packed_weight(
+                reference_modules[module_name],
+                dtype=weight.dtype,
+                device=weight.device,
+            )
+            weight.data.copy_(ref_weight)
+            deltas: list[torch.Tensor] = []
+            for option_name in self.option_names:
+                if option_name == self.reference_option:
+                    delta = torch.zeros_like(ref_weight, dtype=torch.bfloat16)
+                else:
+                    option_weight = dequantize_packed_weight(
+                        quantized_by_option[option_name][module_name],
+                        dtype=torch.float32,
+                        device=weight.device,
+                    )
+                    delta = (option_weight - ref_weight.float()).to(dtype=torch.bfloat16)
+                deltas.append(delta)
+            parametrization = PackedWeightInterpolation(
+                deltas=deltas,
+                alpha=self.alpha,
+                group_index=group_index,
+                shared_state=self.shared_state,
+            )
+            torch.nn.utils.parametrize.register_parametrization(module, "weight", parametrization)
+        self._init_alpha_uniform()
+
+    def _init_alpha_uniform(self) -> None:
+        with torch.no_grad():
+            self.alpha.zero_()
+
+    def set_probs_override(self, probs: torch.Tensor) -> None:
+        self.shared_state["probs_override"] = probs
+
+    def clear_probs_override(self) -> None:
+        self.shared_state["probs_override"] = None
+
+    def expected_budget_bytes(self) -> float:
+        with torch.no_grad():
+            probs = torch.softmax(self.alpha, dim=-1)
+            return float((probs * self.costs_bytes).sum().item())
+
+    def retract(self, target_variable_bytes: int, granularity_bytes: int) -> float:
+        costs = self.costs_bytes / float(granularity_bytes)
+        target = float(target_variable_bytes) / float(granularity_bytes)
+        return retraction(self.alpha, costs, target, tol=1e-3) * float(granularity_bytes)
+
+    def probabilities(self) -> torch.Tensor:
+        with torch.no_grad():
+            return torch.softmax(self.alpha, dim=-1)
+
+    def prob_dict(self) -> dict[str, dict[str, float]]:
+        probs = self.probabilities().detach().cpu()
+        return {
+            module_name: {
+                option_name: float(probs[module_index, option_index].item())
+                for option_index, option_name in enumerate(self.option_names)
+            }
+            for module_index, module_name in enumerate(self.module_names)
+        }
+
+    def cleanup(self) -> None:
+        for module_name in self.module_names:
+            module = get_named_module(self.model, module_name)
+            torch.nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=False)
+
+
+def optimize_projected_gumbel_bank(
+    *,
+    interp: PackedOptionInterpolatedModel,
+    teacher_model: Any,
+    train_batches: list[dict[str, Any]],
+    config: RcoGumbelConfig,
+    device: str,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    torch.manual_seed(int(config.seed))
+    costs_train = interp.costs_bytes / float(config.train_granularity_bytes)
+    target_train = float(config.target_variable_bytes) / float(config.train_granularity_bytes)
+    interp.retract(config.target_variable_bytes, config.train_granularity_bytes)
+    optimizer = torch.optim.Adam([interp.alpha], lr=float(config.lr))
+    history: list[dict[str, Any]] = []
+    start_time = time.time()
+    batch_order = list(range(len(train_batches)))
+    if not batch_order:
+        raise ValueError("RCO Gumbel optimizer received no train batches.")
+
+    for step in range(int(config.steps)):
+        progress = step / max(int(config.steps) - 1, 1)
+        tau = max(float(config.tau_min), float(config.tau_init) * (float(config.tau_min) / float(config.tau_init)) ** progress)
+        optimizer.zero_grad(set_to_none=True)
+        total_loss = 0.0
+        n_evals = max(1, int(config.batches_per_step))
+        selected_indices = torch.randperm(len(batch_order))[:n_evals].tolist()
+        gumbel_noise = -torch.log(-torch.log(torch.rand_like(interp.alpha).clamp(1e-20, 1.0 - 1e-20)) + 1e-20)
+        noisy_logits = (interp.alpha + gumbel_noise) / tau
+        hard_indices = _budget_constrained_argmax(
+            noisy_logits=noisy_logits,
+            costs_bytes=interp.costs_bytes,
+            target_variable_bytes=int(config.target_variable_bytes),
+            granularity_bytes=int(config.train_granularity_bytes),
+        )
+        soft = torch.softmax(noisy_logits, dim=-1)
+        hard_onehot = F.one_hot(hard_indices, interp.n_options).to(dtype=soft.dtype)
+        st_probs = hard_onehot - soft.detach() + soft
+        interp.set_probs_override(st_probs)
+
+        for selected in selected_indices:
+            batch = train_batches[batch_order[selected]]
+            loss = _teacher_kl_loss(
+                student_model=interp.model,
+                teacher_model=teacher_model,
+                batch=batch,
+                device=device,
+                temperature=float(config.temperature),
+            )
+            (loss / float(n_evals)).backward()
+            total_loss += float(loss.detach().cpu())
+
+        interp.clear_probs_override()
+        if interp.alpha.grad is not None:
+            project_gradient(interp.alpha, costs_train)
+        grad_norm = float(interp.alpha.grad.norm().item()) if interp.alpha.grad is not None else 0.0
+        optimizer.step()
+        interp.retract(config.target_variable_bytes, config.train_granularity_bytes)
+        vector_transport(optimizer, interp.alpha, costs_train)
+
+        with torch.no_grad():
+            probs = torch.softmax(interp.alpha, dim=-1)
+            entropy = float((-(probs * probs.clamp_min(1e-12).log()).sum(dim=-1).mean()).item())
+            max_probs = probs.max(dim=-1).values
+            argmax_indices = probs.argmax(dim=-1)
+            argmax_counts = Counter(interp.option_names[int(index)] for index in argmax_indices.detach().cpu().tolist())
+            hard_counts = Counter(interp.option_names[int(index)] for index in hard_indices.detach().cpu().tolist())
+            expected_budget = float((probs * interp.costs_bytes).sum().item())
+            hard_budget = float(
+                interp.costs_bytes[torch.arange(interp.n_groups, device=interp.control_device), hard_indices].sum().item()
+            )
+
+        entry = {
+            "step": int(step),
+            "loss": total_loss / float(n_evals),
+            "tau": float(tau),
+            "expected_variable_mib": expected_budget / 1048576.0,
+            "hard_sample_variable_mib": hard_budget / 1048576.0,
+            "entropy": entropy,
+            "mean_max_probability": float(max_probs.mean().item()),
+            "n_decided": int((max_probs > 0.9).sum().item()),
+            "argmax_counts": dict(sorted(argmax_counts.items())),
+            "hard_sample_counts": dict(sorted(hard_counts.items())),
+            "grad_norm": grad_norm,
+        }
+        history.append(entry)
+        if step == 0 or step == int(config.steps) - 1 or step % int(config.log_interval) == 0:
+            elapsed = time.time() - start_time
+            steps_done = step + 1
+            eta = (elapsed / steps_done) * max(int(config.steps) - steps_done, 0)
+            log.info(
+                f"[RCO {step:04d}] KL={entry['loss']:.6f} "
+                f"Ebytes={entry['expected_variable_mib']:.1f}MiB "
+                f"Hbytes={entry['hard_sample_variable_mib']:.1f}MiB "
+                f"tau={tau:.4f} ent={entropy:.3f} "
+                f"decided={entry['n_decided']}/{interp.n_groups} "
+                f"argmax={entry['argmax_counts']} hard={entry['hard_sample_counts']} "
+                f"grad={grad_norm:.4f} ETA={int(eta // 60)}m{int(eta % 60):02d}s"
+            )
+        torch.cuda.empty_cache()
+
+    prob_dict = interp.prob_dict()
+    assignment_payload = round_probabilities_with_budget(
+        option_db=interp.option_db,
+        probabilities=prob_dict,
+        option_names=interp.option_names,
+        target_variable_bytes=int(config.target_variable_bytes),
+        byte_granularity=int(config.round_granularity_bytes),
+    )
+    metadata = {
+        "solver": "projected_gumbel_bank",
+        "target_variable_bytes": int(config.target_variable_bytes),
+        "expected_variable_bytes": int(round(interp.expected_budget_bytes())),
+        "probabilities": prob_dict,
+        "history": history,
+        "config": config.__dict__,
+    }
+    return assignment_payload["assignments"], {**assignment_payload, **metadata}
+
+
+def round_probabilities_with_budget(
+    *,
+    option_db: dict[str, Any],
+    probabilities: dict[str, dict[str, float]],
+    option_names: list[str],
+    target_variable_bytes: int,
+    byte_granularity: int,
+) -> dict[str, Any]:
+    modules = list(option_db["modules"])
+    states: dict[int, tuple[float, tuple[str, ...], int]] = {0: (0.0, (), 0)}
+    for module in modules:
+        module_name = str(module["name"])
+        next_states: dict[int, tuple[float, tuple[str, ...], int]] = {}
+        for used_units, (value_so_far, assignment_so_far, bytes_so_far) in states.items():
+            for option in option_names:
+                cost_bytes = int(module["costs"][option])
+                total_bytes = bytes_so_far + cost_bytes
+                if total_bytes > target_variable_bytes:
+                    continue
+                total_units = used_units + math.ceil(cost_bytes / byte_granularity)
+                value = value_so_far + math.log(max(float(probabilities[module_name][option]), 1e-12))
+                previous = next_states.get(total_units)
+                if previous is None or (value, -total_bytes) > (previous[0], -previous[2]):
+                    next_states[total_units] = (value, (*assignment_so_far, option), total_bytes)
+        if not next_states:
+            raise ValueError(f"No feasible RCO rounding state after {module_name!r}")
+        states = _prune_round_states(next_states)
+    best_units, (best_value, best_options, best_bytes) = max(
+        states.items(),
+        key=lambda item: (item[1][0], item[0], item[1][2]),
+    )
+    assignments = {
+        str(module["name"]): option
+        for module, option in zip(modules, best_options)
+    }
+    return {
+        "format": RCO_ASSIGNMENT_FORMAT,
+        "assignments": assignments,
+        "score": float(best_value),
+        "variable_bytes": int(best_bytes),
+        "variable_units": int(best_units),
+        "target_variable_bytes": int(target_variable_bytes),
+        "byte_granularity": int(byte_granularity),
+        "option_counts": dict(sorted(Counter(assignments.values()).items())),
+    }
+
+
+def load_option_payloads(option_db: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        str(entry["name"]): load_hybrid_checkpoint(Path(str(entry["path"])))
+        for entry in option_db["options"]
+    }
+
+
+def _budget_constrained_argmax(
+    *,
+    noisy_logits: torch.Tensor,
+    costs_bytes: torch.Tensor,
+    target_variable_bytes: int,
+    granularity_bytes: int,
+) -> torch.Tensor:
+    logits = noisy_logits.detach().cpu()
+    costs = costs_bytes.detach().cpu()
+    n_groups, n_options = logits.shape
+    budget_units = int(target_variable_bytes // granularity_bytes)
+    states: dict[int, tuple[float, tuple[int, ...], int]] = {0: (0.0, (), 0)}
+    for group_index in range(n_groups):
+        next_states: dict[int, tuple[float, tuple[int, ...], int]] = {}
+        for units, (value_so_far, assignment_so_far, bytes_so_far) in states.items():
+            for option_index in range(n_options):
+                cost_bytes = int(costs[group_index, option_index].item())
+                total_bytes = bytes_so_far + cost_bytes
+                if total_bytes > target_variable_bytes:
+                    continue
+                total_units = units + math.ceil(cost_bytes / granularity_bytes)
+                value = value_so_far + float(logits[group_index, option_index].item())
+                previous = next_states.get(total_units)
+                if previous is None or (value, total_bytes) > (previous[0], previous[2]):
+                    next_states[total_units] = (value, (*assignment_so_far, option_index), total_bytes)
+        if not next_states:
+            raise ValueError("No feasible hard RCO Gumbel assignment.")
+        states = _prune_round_states(next_states)
+    _, (_, best_options, _) = max(states.items(), key=lambda item: (item[1][0], item[0], item[1][2]))
+    return torch.tensor(best_options, dtype=torch.long, device=noisy_logits.device)
+
+
+def _prune_round_states(
+    states: dict[int, tuple[float, tuple[Any, ...], int]],
+) -> dict[int, tuple[float, tuple[Any, ...], int]]:
+    pruned: dict[int, tuple[float, tuple[Any, ...], int]] = {}
+    best_value = -float("inf")
+    for units in sorted(states):
+        value, assignment, actual_bytes = states[units]
+        if value > best_value:
+            pruned[units] = (value, assignment, actual_bytes)
+            best_value = value
+    return pruned
+
+
+def _teacher_kl_loss(
+    *,
+    student_model: Any,
+    teacher_model: Any,
+    batch: dict[str, Any],
+    device: str,
+    temperature: float,
+) -> torch.Tensor:
+    input_ids = batch["input_ids"].to(device)
+    attention_mask = batch.get("attention_mask")
+    if attention_mask is not None:
+        attention_mask = attention_mask.to(device)
+    forward_kwargs = {"input_ids": input_ids}
+    if attention_mask is not None:
+        forward_kwargs["attention_mask"] = attention_mask
+    with torch.no_grad():
+        teacher_logits = teacher_model(**forward_kwargs).logits[:, :-1, :].float()
+        teacher_probs = torch.softmax(teacher_logits / float(temperature), dim=-1)
+    student_logits = student_model(**forward_kwargs).logits[:, :-1, :].float()
+    student_log_probs = torch.log_softmax(student_logits / float(temperature), dim=-1)
+    kl = F.kl_div(student_log_probs, teacher_probs, reduction="batchmean") * (float(temperature) ** 2)
+    return kl
