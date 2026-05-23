@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PYTHON_BIN="${PYTHON_BIN:-python}"
+if [ -z "${PYTHON_BIN:-}" ] && [ -x /workspace/misc/.venv/bin/python ]; then
+  PYTHON_BIN="/workspace/misc/.venv/bin/python"
+else
+  PYTHON_BIN="${PYTHON_BIN:-python}"
+fi
 DATA_ROOT="${DATA_ROOT:-/workspace/logs/calibration-data/gemma4_e2b_data_v2_r4}"
 RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-/workspace/logs}"
 
