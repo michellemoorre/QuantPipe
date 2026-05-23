@@ -148,6 +148,7 @@ def materialize_step(context: RunContext, config: dict[str, object], artifacts: 
         hybrid_meta = _save_hybrid_checkpoint_package(
             context,
             model=model,
+            config=config,
             output_dir=artifacts.step_dir / "hybrid_checkpoint",
             exclude_tied_lm_head=bool(config.get("exclude_tied_lm_head", True)),
         )
@@ -192,6 +193,7 @@ def _save_hybrid_checkpoint_package(
     context: RunContext,
     *,
     model: Any,
+    config: dict[str, Any],
     output_dir: Path,
     exclude_tied_lm_head: bool,
 ) -> dict[str, Any]:
@@ -246,7 +248,19 @@ def _save_hybrid_checkpoint_package(
             "exclude_tied_lm_head": exclude_tied_lm_head,
         },
     )
-    output_path = output_dir / "hybrid_checkpoint.pt"
+    checkpoint_format = str(
+        config.get(
+            "packed_checkpoint_format",
+            config.get("hybrid_checkpoint_format", "gguf"),
+        )
+    ).lower()
+    if checkpoint_format not in {"gguf", "pt", "torch"}:
+        raise ValueError(
+            "materialize.packed_checkpoint_format must be one of gguf, pt, or torch, "
+            f"got {checkpoint_format!r}."
+        )
+    output_name = "hybrid_checkpoint.gguf" if checkpoint_format == "gguf" else "hybrid_checkpoint.pt"
+    output_path = output_dir / output_name
     save_hybrid_checkpoint(output_path, payload)
     context.record_runtime_value(
         "quantization",

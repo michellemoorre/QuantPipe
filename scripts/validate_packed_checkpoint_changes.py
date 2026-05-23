@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -9,8 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.quantization.gptq import quantize_weight_gptq
 from pipeline.quantization.packed_checkpoint import (
+    HYBRID_CHECKPOINT_FORMAT,
     compact_packed_weight_payload,
     dequantize_packed_weight,
+    load_hybrid_checkpoint,
+    save_hybrid_checkpoint,
 )
 
 
@@ -82,9 +86,34 @@ def validate_gptq_payload_roundtrip() -> None:
     _assert_close(recovered, quantized)
 
 
+def validate_hybrid_gguf_roundtrip() -> None:
+    payload = {
+        "format": HYBRID_CHECKPOINT_FORMAT,
+        "model_id": "unit-test",
+        "dense_state_dict": {
+            "tiny.weight": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
+        },
+        "quantized_modules": {},
+        "ple_payloads": {},
+        "metadata": {"purpose": "packed-checkpoint-validation"},
+        "excluded_dense_state_keys": [],
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "checkpoint.gguf"
+        save_hybrid_checkpoint(path, payload)
+        recovered = load_hybrid_checkpoint(path)
+    if recovered["format"] != HYBRID_CHECKPOINT_FORMAT:
+        raise AssertionError("GGUF hybrid checkpoint did not preserve format marker")
+    _assert_close(
+        recovered["dense_state_dict"]["tiny.weight"],
+        payload["dense_state_dict"]["tiny.weight"],
+    )
+
+
 def main() -> None:
     validate_manual_compact_roundtrip()
     validate_gptq_payload_roundtrip()
+    validate_hybrid_gguf_roundtrip()
     print("packed checkpoint validation passed")
 
 

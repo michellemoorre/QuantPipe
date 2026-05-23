@@ -9,6 +9,7 @@ from pipeline.context import RunContext, StepArtifacts
 from pipeline.quantization.packed_checkpoint import (
     HYBRID_CHECKPOINT_FORMAT,
     dequantize_packed_weight,
+    load_hybrid_checkpoint,
 )
 from pipeline.selectors import get_named_module
 
@@ -222,7 +223,11 @@ def _maybe_load_checkpoint(
     except ImportError as exc:
         raise RuntimeError("torch is required to load an external checkpoint.") from exc
 
-    raw_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    raw_checkpoint = (
+        load_hybrid_checkpoint(checkpoint_path)
+        if checkpoint_path.suffix.lower() == ".gguf"
+        else torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    )
     if isinstance(raw_checkpoint, dict) and raw_checkpoint.get("format") == HYBRID_CHECKPOINT_FORMAT:
         return _apply_hybrid_checkpoint(
             model=model,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -104,10 +105,15 @@ def make_hybrid_checkpoint_payload(
 
 def save_hybrid_checkpoint(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".gguf":
+        _save_hybrid_checkpoint_gguf(path, payload)
+        return
     torch.save(payload, path)
 
 
 def load_hybrid_checkpoint(path: Path) -> dict[str, Any]:
+    if path.suffix.lower() == ".gguf":
+        return _load_hybrid_checkpoint_gguf(path)
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or payload.get("format") != HYBRID_CHECKPOINT_FORMAT:
         raise ValueError(f"Not a {HYBRID_CHECKPOINT_FORMAT} checkpoint: {path}")
@@ -116,6 +122,136 @@ def load_hybrid_checkpoint(path: Path) -> dict[str, Any]:
 
 def packed_module_state_key(module_name: str) -> str:
     return f"{module_name}.weight"
+
+
+def _save_hybrid_checkpoint_gguf(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        import gguf
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("Saving TorsionQuant GGUF checkpoints requires gguf and numpy.") from exc
+
+    metadata, tensors = _split_tensors_for_gguf(payload)
+    writer = gguf.GGUFWriter(path, "torsionquant")
+    metadata_blob = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    writer.add_tensor("torsionquant.manifest.json", np.frombuffer(metadata_blob, dtype=np.uint8))
+    for tensor_name, tensor in tensors.items():
+        writer.add_tensor(tensor_name, _tensor_to_uint8_numpy(tensor))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def _load_hybrid_checkpoint_gguf(path: Path) -> dict[str, Any]:
+    try:
+        import gguf
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("Loading TorsionQuant GGUF checkpoints requires gguf and numpy.") from exc
+
+    reader = gguf.GGUFReader(path)
+    tensors = {tensor.name: np.asarray(tensor.data).copy() for tensor in reader.tensors}
+    manifest_array = tensors.pop("torsionquant.manifest.json", None)
+    if manifest_array is None:
+        raise ValueError(f"GGUF checkpoint is missing torsionquant.manifest.json: {path}")
+    metadata = json.loads(manifest_array.astype(np.uint8, copy=False).tobytes().decode("utf-8"))
+    payload = _restore_tensors_from_gguf(metadata, tensors)
+    if not isinstance(payload, dict) or payload.get("format") != HYBRID_CHECKPOINT_FORMAT:
+        raise ValueError(f"Not a {HYBRID_CHECKPOINT_FORMAT} GGUF checkpoint: {path}")
+    return payload
+
+
+def _split_tensors_for_gguf(payload: Any) -> tuple[Any, dict[str, torch.Tensor]]:
+    tensors: dict[str, torch.Tensor] = {}
+
+    def visit(obj: Any, path: tuple[str, ...]) -> Any:
+        if isinstance(obj, torch.Tensor):
+            tensor_name = "torsionquant.tensor." + ".".join(path)
+            tensor = obj.detach().cpu().contiguous()
+            tensors[tensor_name] = tensor
+            return {
+                "__torsionquant_tensor__": tensor_name,
+                "dtype": str(tensor.dtype),
+                "shape": list(tensor.shape),
+                "numel": int(tensor.numel()),
+            }
+        if isinstance(obj, dict):
+            return {
+                str(key): visit(value, (*path, _sanitize_gguf_name_part(str(key))))
+                for key, value in obj.items()
+            }
+        if isinstance(obj, (list, tuple)):
+            return [
+                visit(value, (*path, f"{index:06d}"))
+                for index, value in enumerate(obj)
+            ]
+        return obj
+
+    return visit(payload, ("root",)), tensors
+
+
+def _restore_tensors_from_gguf(metadata: Any, tensors: dict[str, Any]) -> Any:
+    def visit(obj: Any) -> Any:
+        if isinstance(obj, dict) and "__torsionquant_tensor__" in obj:
+            tensor_name = str(obj["__torsionquant_tensor__"])
+            if tensor_name not in tensors:
+                raise ValueError(f"GGUF checkpoint is missing tensor blob {tensor_name!r}.")
+            return _uint8_numpy_to_tensor(
+                tensors[tensor_name],
+                dtype_name=str(obj["dtype"]),
+                shape=[int(value) for value in obj["shape"]],
+            )
+        if isinstance(obj, dict):
+            return {key: visit(value) for key, value in obj.items()}
+        if isinstance(obj, list):
+            return [visit(value) for value in obj]
+        return obj
+
+    return visit(metadata)
+
+
+def _sanitize_gguf_name_part(value: str) -> str:
+    return "".join(char if char.isalnum() or char in "._-" else "_" for char in value)
+
+
+def _tensor_to_uint8_numpy(tensor: torch.Tensor) -> Any:
+    return tensor.detach().cpu().contiguous().view(torch.uint8).numpy().copy()
+
+
+def _uint8_numpy_to_tensor(array: Any, *, dtype_name: str, shape: list[int]) -> torch.Tensor:
+    dtype = _torch_dtype_from_name(dtype_name)
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    tensor = torch.empty(numel, dtype=dtype)
+    bytes_tensor = torch.from_numpy(array.astype("uint8", copy=False).copy())
+    expected_bytes = tensor.view(torch.uint8).numel()
+    if int(bytes_tensor.numel()) != int(expected_bytes):
+        raise ValueError(
+            f"GGUF tensor byte count mismatch for dtype={dtype_name}, shape={shape}: "
+            f"{int(bytes_tensor.numel())} vs {int(expected_bytes)}."
+        )
+    tensor.view(torch.uint8).copy_(bytes_tensor)
+    return tensor.reshape(shape).contiguous()
+
+
+def _torch_dtype_from_name(dtype_name: str) -> torch.dtype:
+    table = {
+        "torch.float64": torch.float64,
+        "torch.float32": torch.float32,
+        "torch.float16": torch.float16,
+        "torch.bfloat16": torch.bfloat16,
+        "torch.int64": torch.int64,
+        "torch.int32": torch.int32,
+        "torch.int16": torch.int16,
+        "torch.int8": torch.int8,
+        "torch.uint8": torch.uint8,
+        "torch.bool": torch.bool,
+    }
+    if dtype_name not in table:
+        raise ValueError(f"Unsupported tensor dtype in GGUF checkpoint: {dtype_name}")
+    return table[dtype_name]
 
 
 def _decode_codes(payload: dict[str, Any]) -> torch.Tensor:
