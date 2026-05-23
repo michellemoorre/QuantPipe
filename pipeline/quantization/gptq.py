@@ -2284,10 +2284,10 @@ def _packed_payload_from_quantizer(
         "n_bit": int(n_bit),
         "block_size": int(block_size),
         "symmetric": bool(symmetric),
-        "scale_quantization": bool(k_cfg.get("scale_quantization", True)),
+        "scale_quantization": _gptq_packed_scale_quantization_enabled(k_cfg),
         "superblock_size": (
             int(k_cfg.get("superblock_size", 256) or 256)
-            if bool(k_cfg.get("scale_quantization", True))
+            if _gptq_packed_scale_quantization_enabled(k_cfg)
             else int(block_size)
         ),
         "group_scales": scale_grouped,
@@ -2312,6 +2312,16 @@ def _packed_payload_from_quantizer(
     if payload["scale_quantization"]:
         payload.update(_decompose_superblock_side_channels(payload))
     return payload
+
+
+def _gptq_packed_scale_quantization_enabled(k_cfg: dict[str, Any]) -> bool:
+    params_enabled = bool(
+        k_cfg.get(
+            "gptq_scale_quantization",
+            k_cfg.get("quantize_gptq_params", k_cfg.get("quantize_params", False)),
+        )
+    )
+    return params_enabled and bool(k_cfg.get("scale_quantization", True))
 
 
 def _decompose_superblock_side_channels(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
