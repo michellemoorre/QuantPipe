@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import os
 from typing import Any
 
 
@@ -62,6 +63,9 @@ def config_summary(steps: list[Any]) -> None:
 
 
 def progress(iterable: Any, desc: str, total: int | None = None) -> Any:
+    if os.environ.get("TORSIONQUANT_DISABLE_TQDM", "").lower() in {"1", "true", "yes", "on"}:
+        info(f"{desc} ...")
+        return iterable
     try:
         from tqdm import tqdm  # type: ignore
         return tqdm(iterable, desc=f"  {desc}", total=total, leave=False,

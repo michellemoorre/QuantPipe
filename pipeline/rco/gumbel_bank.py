@@ -5,7 +5,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -31,6 +31,9 @@ class RcoGumbelConfig:
     batches_per_step: int = 1
     temperature: float = 1.0
     log_interval: int = 10
+    val_interval: int = 50
+    val_max_batches: int = 32
+    save_interval: int = 50
     seed: int = 123
 
 
@@ -151,6 +154,20 @@ class PackedOptionInterpolatedModel:
         with torch.no_grad():
             self.alpha.zero_()
 
+    def init_alpha_from_assignments(self, assignments: dict[str, str], *, strength: float) -> None:
+        with torch.no_grad():
+            self.alpha.fill_(-float(strength))
+            for group_index, module_name in enumerate(self.module_names):
+                option_name = assignments.get(module_name)
+                if option_name is None:
+                    raise ValueError(f"Missing initial RCO assignment for module {module_name!r}")
+                if option_name not in self.option_names:
+                    raise ValueError(
+                        f"Initial RCO assignment for {module_name!r} uses unknown option "
+                        f"{option_name!r}; available={self.option_names}"
+                    )
+                self.alpha[group_index, self.option_names.index(option_name)] = float(strength)
+
     def set_probs_override(self, probs: torch.Tensor) -> None:
         self.shared_state["probs_override"] = probs
 
@@ -194,6 +211,8 @@ def optimize_projected_gumbel_bank(
     train_batches: list[dict[str, Any]],
     config: RcoGumbelConfig,
     device: str,
+    val_batches: list[dict[str, Any]] | None = None,
+    checkpoint_callback: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     torch.manual_seed(int(config.seed))
     costs_train = interp.costs_bytes / float(config.train_granularity_bytes)
@@ -272,10 +291,32 @@ def optimize_projected_gumbel_bank(
             "grad_norm": grad_norm,
         }
         history.append(entry)
+        should_validate = (
+            val_batches is not None
+            and int(config.val_interval) > 0
+            and (step == 0 or step == int(config.steps) - 1 or step % int(config.val_interval) == 0)
+        )
+        if should_validate:
+            entry.update(
+                _validation_metrics(
+                    interp=interp,
+                    teacher_model=teacher_model,
+                    val_batches=val_batches or [],
+                    config=config,
+                    device=device,
+                )
+            )
         if step == 0 or step == int(config.steps) - 1 or step % int(config.log_interval) == 0:
             elapsed = time.time() - start_time
             steps_done = step + 1
             eta = (elapsed / steps_done) * max(int(config.steps) - steps_done, 0)
+            val_text = ""
+            if "val_soft_kl" in entry:
+                val_text = (
+                    f" val_soft={entry['val_soft_kl']:.6f}"
+                    f" val_round={entry['val_rounded_kl']:.6f}"
+                    f" round={entry['rounded_counts']}"
+                )
             log.info(
                 f"[RCO {step:04d}] KL={entry['loss']:.6f} "
                 f"Ebytes={entry['expected_variable_mib']:.1f}MiB "
@@ -283,8 +324,12 @@ def optimize_projected_gumbel_bank(
                 f"tau={tau:.4f} ent={entropy:.3f} "
                 f"decided={entry['n_decided']}/{interp.n_groups} "
                 f"argmax={entry['argmax_counts']} hard={entry['hard_sample_counts']} "
-                f"grad={grad_norm:.4f} ETA={int(eta // 60)}m{int(eta % 60):02d}s"
+                f"grad={grad_norm:.4f}{val_text} ETA={int(eta // 60)}m{int(eta % 60):02d}s"
             )
+        if checkpoint_callback is not None and int(config.save_interval) > 0 and (
+            step == 0 or step == int(config.steps) - 1 or step % int(config.save_interval) == 0
+        ):
+            checkpoint_callback(step, _current_assignment_payload(interp=interp, config=config, history=history))
         torch.cuda.empty_cache()
 
     prob_dict = interp.prob_dict()
@@ -304,6 +349,117 @@ def optimize_projected_gumbel_bank(
         "config": config.__dict__,
     }
     return assignment_payload["assignments"], {**assignment_payload, **metadata}
+
+
+def _current_assignment_payload(
+    *,
+    interp: PackedOptionInterpolatedModel,
+    config: RcoGumbelConfig,
+    history: list[dict[str, Any]],
+) -> dict[str, Any]:
+    prob_dict = interp.prob_dict()
+    assignment_payload = round_probabilities_with_budget(
+        option_db=interp.option_db,
+        probabilities=prob_dict,
+        option_names=interp.option_names,
+        target_variable_bytes=int(config.target_variable_bytes),
+        byte_granularity=int(config.round_granularity_bytes),
+    )
+    return {
+        **assignment_payload,
+        "solver": "projected_gumbel_bank",
+        "target_variable_bytes": int(config.target_variable_bytes),
+        "expected_variable_bytes": int(round(interp.expected_budget_bytes())),
+        "probabilities": prob_dict,
+        "history": history,
+        "config": config.__dict__,
+    }
+
+
+def _validation_metrics(
+    *,
+    interp: PackedOptionInterpolatedModel,
+    teacher_model: Any,
+    val_batches: list[dict[str, Any]],
+    config: RcoGumbelConfig,
+    device: str,
+) -> dict[str, Any]:
+    n_batches = min(len(val_batches), max(1, int(config.val_max_batches)))
+    if n_batches == 0:
+        return {}
+    with torch.no_grad():
+        soft_kl = _mean_teacher_kl_loss(
+            student_model=interp.model,
+            teacher_model=teacher_model,
+            batches=val_batches[:n_batches],
+            device=device,
+            temperature=float(config.temperature),
+        )
+        rounded_payload = round_probabilities_with_budget(
+            option_db=interp.option_db,
+            probabilities=interp.prob_dict(),
+            option_names=interp.option_names,
+            target_variable_bytes=int(config.target_variable_bytes),
+            byte_granularity=int(config.round_granularity_bytes),
+        )
+        rounded_probs = _assignment_one_hot(
+            interp=interp,
+            assignments=rounded_payload["assignments"],
+        )
+        interp.set_probs_override(rounded_probs)
+        try:
+            rounded_kl = _mean_teacher_kl_loss(
+                student_model=interp.model,
+                teacher_model=teacher_model,
+                batches=val_batches[:n_batches],
+                device=device,
+                temperature=float(config.temperature),
+            )
+        finally:
+            interp.clear_probs_override()
+    return {
+        "val_batches": int(n_batches),
+        "val_soft_kl": float(soft_kl),
+        "val_rounded_kl": float(rounded_kl),
+        "rounded_variable_mib": float(rounded_payload["variable_bytes"]) / 1048576.0,
+        "rounded_counts": dict(sorted(Counter(rounded_payload["assignments"].values()).items())),
+    }
+
+
+def _mean_teacher_kl_loss(
+    *,
+    student_model: Any,
+    teacher_model: Any,
+    batches: list[dict[str, Any]],
+    device: str,
+    temperature: float,
+) -> float:
+    total = 0.0
+    for batch in batches:
+        loss = _teacher_kl_loss(
+            student_model=student_model,
+            teacher_model=teacher_model,
+            batch=batch,
+            device=device,
+            temperature=temperature,
+        )
+        total += float(loss.detach().cpu())
+    return total / float(max(len(batches), 1))
+
+
+def _assignment_one_hot(
+    *,
+    interp: PackedOptionInterpolatedModel,
+    assignments: dict[str, str],
+) -> torch.Tensor:
+    indices = []
+    for module_name in interp.module_names:
+        option_name = assignments[module_name]
+        indices.append(interp.option_names.index(option_name))
+    return F.one_hot(
+        torch.tensor(indices, dtype=torch.long, device=interp.control_device),
+        interp.n_options,
+    ).to(dtype=torch.float32)
 
 
 def round_probabilities_with_budget(

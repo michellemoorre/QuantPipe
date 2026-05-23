@@ -38,6 +38,8 @@ def main() -> None:
     parser.add_argument("--target-option")
     parser.add_argument("--train-data", type=Path, required=True)
     parser.add_argument("--train-samples", type=int, default=128)
+    parser.add_argument("--val-data", type=Path)
+    parser.add_argument("--val-samples", type=int, default=128)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--steps", type=int, default=300)
@@ -49,6 +51,12 @@ def main() -> None:
     parser.add_argument("--train-granularity-bytes", type=int, default=1048576)
     parser.add_argument("--round-granularity-bytes", type=int, default=65536)
     parser.add_argument("--log-interval", type=int, default=10)
+    parser.add_argument("--val-interval", type=int, default=50)
+    parser.add_argument("--val-max-batches", type=int, default=32)
+    parser.add_argument("--save-interval", type=int, default=50)
+    parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--init-assignment", type=Path)
+    parser.add_argument("--init-strength", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -102,10 +110,32 @@ def main() -> None:
         "format": "plain",
     }
     train_batches, snapshot = load_token_batches(data_cfg=data_cfg, tokenizer=tokenizer, seed=int(args.seed))
+    val_batches = None
+    val_snapshot = None
+    if args.val_data is not None:
+        val_cfg = {
+            "dataset": "json",
+            "split": "train",
+            "data_files": [str(args.val_data)],
+            "n_samples": int(args.val_samples),
+            "seq_len": int(args.seq_len),
+            "sample_mode": "row_views",
+            "format": "plain",
+        }
+        val_batches, val_snapshot = load_token_batches(
+            data_cfg=val_cfg,
+            tokenizer=tokenizer,
+            seed=int(args.seed) + 1,
+        )
     log.info(
         f"RCO Gumbel: data batches={len(train_batches)} "
         f"samples={args.train_samples} seq_len={args.seq_len}"
     )
+    if val_batches is not None:
+        log.info(
+            f"RCO Gumbel: val batches={len(val_batches)} "
+            f"samples={args.val_samples} seq_len={args.seq_len}"
+        )
     log.info(
         f"RCO Gumbel: target_variable={target_variable_bytes} "
         f"target_total={int(option_db['fixed_payload_bytes']) + int(target_variable_bytes)} "
@@ -121,6 +151,17 @@ def main() -> None:
         device=str(args.device),
     )
     interp.setup()
+    init_payload = None
+    if args.init_assignment is not None:
+        init_payload = json.loads(args.init_assignment.read_text(encoding="utf-8"))
+        init_assignments = init_payload.get("assignments")
+        if not isinstance(init_assignments, dict):
+            raise SystemExit(f"--init-assignment {args.init_assignment} does not contain an assignments mapping")
+        interp.init_alpha_from_assignments(init_assignments, strength=float(args.init_strength))
+        log.info(
+            f"RCO Gumbel: initialized alpha from {args.init_assignment} "
+            f"strength={args.init_strength} counts={init_payload.get('option_counts')}"
+        )
     config = RcoGumbelConfig(
         target_variable_bytes=int(target_variable_bytes),
         train_granularity_bytes=int(args.train_granularity_bytes),
@@ -133,14 +174,43 @@ def main() -> None:
         batches_per_step=int(args.batches_per_step),
         temperature=float(args.teacher_temperature),
         log_interval=int(args.log_interval),
+        val_interval=int(args.val_interval),
+        val_max_batches=int(args.val_max_batches),
+        save_interval=int(args.save_interval),
         seed=int(args.seed),
     )
+    checkpoint_callback = None
+    if args.checkpoint_dir is not None:
+        args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+        def checkpoint_callback(step: int, payload: dict) -> None:
+            checkpoint_output = {
+                "format": RCO_ASSIGNMENT_FORMAT,
+                "option_db": str(args.option_db),
+                "target_total_bytes": int(option_db["fixed_payload_bytes"]) + int(target_variable_bytes),
+                "target_variable_bytes": int(target_variable_bytes),
+                "score_source": "projected_gumbel_kl_checkpoint",
+                "step": int(step),
+                "data_snapshot": snapshot,
+                "val_data_snapshot": val_snapshot,
+                "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
+                **payload,
+            }
+            latest_path = args.checkpoint_dir / "latest_assignment.json"
+            step_path = args.checkpoint_dir / f"assignment_step_{step:05d}.json"
+            text = json.dumps(checkpoint_output, indent=2, sort_keys=True) + "\n"
+            latest_path.write_text(text, encoding="utf-8")
+            step_path.write_text(text, encoding="utf-8")
+            log.info(f"RCO Gumbel checkpoint: step={step} path={step_path}")
+
     assignments, payload = optimize_projected_gumbel_bank(
         interp=interp,
         teacher_model=teacher,
         train_batches=train_batches,
         config=config,
         device=str(args.device),
+        val_batches=val_batches,
+        checkpoint_callback=checkpoint_callback,
     )
     output = {
         "format": RCO_ASSIGNMENT_FORMAT,
@@ -150,6 +220,9 @@ def main() -> None:
         "score_source": "projected_gumbel_kl",
         "assignments": assignments,
         "data_snapshot": snapshot,
+        "val_data_snapshot": val_snapshot,
+        "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
+        "init_option_counts": init_payload.get("option_counts") if isinstance(init_payload, dict) else None,
         **payload,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
