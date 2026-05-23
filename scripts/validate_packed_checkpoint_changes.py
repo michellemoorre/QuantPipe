@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import torch
+
+from pipeline.quantization.gptq import quantize_weight_gptq
+from pipeline.quantization.packed_checkpoint import (
+    compact_packed_weight_payload,
+    dequantize_packed_weight,
+)
+
+
+def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.0, atol=1.0e-6)
+
+
+def validate_manual_compact_roundtrip() -> None:
+    codes = torch.tensor(
+        [[[-4, -3, -2, -1, 0, 1, 2, 3], [3, 2, 1, 0, -1, -2, -3, -4]]],
+        dtype=torch.int8,
+    )
+    scale_q = torch.tensor([[[64], [16]]], dtype=torch.int8)
+    scale_d = torch.tensor([[0.125, 0.25]], dtype=torch.bfloat16)
+    payload = {
+        "format": "torsionquant_llama_k_weight_v1",
+        "shape": (1, 16),
+        "padded_in_features": 16,
+        "n_bit": 3,
+        "block_size": 8,
+        "symmetric": True,
+        "scale_quantization": True,
+        "superblock_size": 8,
+        "weight_mode": "llama",
+        "codes": codes,
+        "group_scales": (scale_q.float() * scale_d.float().unsqueeze(-1)).reshape(1, 2),
+        "scale_q": scale_q,
+        "scale_d": scale_d,
+    }
+    compact = compact_packed_weight_payload(payload)
+    if "codes" in compact or "group_scales" in compact:
+        raise AssertionError("compact payload kept redundant dense code/scale tensors")
+    recovered = dequantize_packed_weight(compact, dtype=torch.float32, device="cpu")
+    expected = (
+        codes.float()
+        * (scale_q.float() * scale_d.float().unsqueeze(-1)).reshape(1, 2).unsqueeze(-1)
+    ).reshape(1, 16)
+    _assert_close(recovered, expected)
+
+
+def validate_gptq_payload_roundtrip() -> None:
+    torch.manual_seed(0)
+    weight = torch.randn(4, 16, dtype=torch.float32)
+    hessian = torch.eye(16, dtype=torch.float32)
+    quantized, _meta, payload = quantize_weight_gptq(
+        weight,
+        hessian=hessian,
+        samples=1,
+        module_config={
+            "weights_scheme": {"type": "int", "n_bit": 3, "symmetric": True},
+            "weights_granularity": {"type": "block", "axis": 0, "block_size": 4},
+        },
+        blocksize=4,
+        percdamp=0.01,
+        mse=True,
+        k_cfg={
+            "gptq_scale_quantization": True,
+            "scale_quantization": True,
+            "superblock_size": 8,
+        },
+        capture_payload=True,
+    )
+    if payload is None:
+        raise AssertionError("GPTQ did not produce a packed payload")
+    compact = compact_packed_weight_payload(payload)
+    if "codes" in compact or "group_scales" in compact:
+        raise AssertionError("GPTQ compact payload kept redundant dense code/scale tensors")
+    recovered = dequantize_packed_weight(compact, dtype=torch.float32, device="cpu")
+    _assert_close(recovered, quantized)
+
+
+def main() -> None:
+    validate_manual_compact_roundtrip()
+    validate_gptq_payload_roundtrip()
+    print("packed checkpoint validation passed")
+
+
+if __name__ == "__main__":
+    main()
