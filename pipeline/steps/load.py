@@ -325,7 +325,7 @@ def _apply_hybrid_checkpoint(
             setattr(owner, attr, module.to(device))
             applied_ple.append(target)
 
-    if "model.language_model.embed_tokens" in quantized_modules:
+    if "model.language_model.embed_tokens" in quantized_modules and "lm_head.weight" not in dense_state:
         tie_weights = getattr(model, "tie_weights", None)
         if callable(tie_weights):
             tie_weights()

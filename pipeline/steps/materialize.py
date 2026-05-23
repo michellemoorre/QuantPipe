@@ -249,6 +249,12 @@ def _save_hybrid_checkpoint_package(
         for name in quantized_modules
     }
     exclude_state_keys.update(runtime_excluded_dense_keys)
+    exclude_state_keys.update(str(key) for key in config.get("exclude_dense_state_keys") or [])
+    exclude_state_prefixes = tuple(str(prefix) for prefix in config.get("exclude_dense_state_prefixes") or [])
+    if exclude_state_prefixes:
+        for key in model.state_dict().keys():
+            if key.startswith(exclude_state_prefixes):
+                exclude_state_keys.add(key)
     if (
         exclude_tied_lm_head
         and "model.language_model.embed_tokens" in quantized_modules
@@ -268,6 +274,7 @@ def _save_hybrid_checkpoint_package(
             "source_run": context.run_name,
             "packed_quant_checkpoint_path": str(packed_path) if packed_path else None,
             "exclude_tied_lm_head": exclude_tied_lm_head,
+            "exclude_dense_state_prefixes": list(exclude_state_prefixes),
         },
     )
     checkpoint_format = str(
