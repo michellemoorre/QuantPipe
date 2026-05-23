@@ -463,6 +463,9 @@ def _quantize_module_groups(
     superblock_size = (
         int(k_cfg.get("superblock_size", 256) or 256) if scale_quantization else None
     )
+    side_q_bits = int(k_cfg.get("side_q_bits", 6))
+    if scale_quantization:
+        _validate_side_q_bits(side_q_bits)
     weight_mode = str(k_cfg.get("weight_mode", "llama"))
 
     records: list[dict[str, Any]] = []
@@ -504,6 +507,7 @@ def _quantize_module_groups(
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
                 superblock_size=superblock_size,
+                side_q_bits=side_q_bits,
                 row_chunk_size=row_chunk_size,
                 weight_mode=weight_mode,
             )
@@ -531,6 +535,7 @@ def _quantize_module_groups(
         "n_steps": n_steps,
         "scale_quantization": scale_quantization,
         "superblock_size": superblock_size,
+        "side_q_bits": side_q_bits if scale_quantization else None,
         "row_chunk_size": row_chunk_size,
         "quantized_modules": quantized_modules,
         "quantized_parameters": total_params,
@@ -584,6 +589,7 @@ def quantize_weight_llama_k(
     n_steps: int = 16,
     scale_quantization: bool = True,
     superblock_size: int | None = 256,
+    side_q_bits: int = 6,
     row_chunk_size: int = 128,
     weight_mode: str = "llama",
 ) -> torch.Tensor:
@@ -592,6 +598,7 @@ def quantize_weight_llama_k(
     if n_bit < 2 or n_bit > 8:
         raise ValueError(f"llama_k supports 2..8 bit integer weights, got {n_bit}.")
     if scale_quantization:
+        _validate_side_q_bits(side_q_bits)
         resolved_superblock_size = int(superblock_size or 256)
         if resolved_superblock_size <= 0:
             raise ValueError(f"superblock_size must be positive, got {resolved_superblock_size}.")
@@ -643,6 +650,7 @@ def quantize_weight_llama_k(
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
                 superblock_size=resolved_superblock_size,
+                side_q_bits=side_q_bits,
                 weight_mode=weight_mode,
             )
         else:
@@ -654,6 +662,7 @@ def quantize_weight_llama_k(
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
                 superblock_size=resolved_superblock_size,
+                side_q_bits=side_q_bits,
                 weight_mode=weight_mode,
             )
         output_chunks.append(dequant[:, :in_features].to(dtype=weight.dtype))
@@ -670,6 +679,7 @@ def quantize_weight_llama_k_with_payload(
     n_steps: int = 16,
     scale_quantization: bool = True,
     superblock_size: int | None = 256,
+    side_q_bits: int = 6,
     row_chunk_size: int = 128,
     weight_mode: str = "llama",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -686,6 +696,7 @@ def quantize_weight_llama_k_with_payload(
     if n_bit < 2 or n_bit > 8:
         raise ValueError(f"llama_k supports 2..8 bit integer weights, got {n_bit}.")
     if scale_quantization:
+        _validate_side_q_bits(side_q_bits)
         resolved_superblock_size = int(superblock_size or 256)
         if resolved_superblock_size <= 0:
             raise ValueError(f"superblock_size must be positive, got {resolved_superblock_size}.")
@@ -745,6 +756,7 @@ def quantize_weight_llama_k_with_payload(
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
                 superblock_size=resolved_superblock_size,
+                side_q_bits=side_q_bits,
                 weight_mode=weight_mode,
             )
         else:
@@ -756,6 +768,7 @@ def quantize_weight_llama_k_with_payload(
                 n_steps=n_steps,
                 scale_quantization=scale_quantization,
                 superblock_size=resolved_superblock_size,
+                side_q_bits=side_q_bits,
                 weight_mode=weight_mode,
             )
         output_chunks.append(dequant[:, :in_features].to(dtype=weight.dtype))
@@ -779,6 +792,7 @@ def quantize_weight_llama_k_with_payload(
         "symmetric": bool(symmetric),
         "scale_quantization": bool(scale_quantization),
         "superblock_size": int(resolved_superblock_size),
+        "side_q_bits": int(side_q_bits) if scale_quantization else None,
         "weight_mode": str(weight_mode),
         "codes": torch.cat(code_chunks, dim=0).contiguous(),
         "group_scales": torch.cat(group_scale_chunks, dim=0).contiguous(),
@@ -800,6 +814,7 @@ def quantize_llama_k_group_params(
     mins: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
     groups_per_super: int,
+    side_q_bits: int = 6,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Quantize per-group scale/min side channels with llama-k style metadata.
 
@@ -810,6 +825,7 @@ def quantize_llama_k_group_params(
 
     if scales.ndim != 2:
         raise ValueError(f"Expected 2D scales, got {tuple(scales.shape)}.")
+    _validate_side_q_bits(side_q_bits)
     if weights is None:
         weights = torch.ones_like(scales)
     else:
@@ -833,6 +849,7 @@ def quantize_llama_k_group_params(
         mins=mins.to(device=scales.device, dtype=scales.dtype),
         weights=weights,
         groups_per_super=groups_per_super,
+        side_q_bits=side_q_bits,
     )
 
 
@@ -845,6 +862,7 @@ def _quantize_affine_blocks_with_payload(
     n_steps: int,
     scale_quantization: bool,
     superblock_size: int,
+    side_q_bits: int,
     weight_mode: str,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     qmax = (1 << n_bit) - 1
@@ -867,6 +885,7 @@ def _quantize_affine_blocks_with_payload(
             mins=mins,
             weights=weights.sum(dim=-1),
             groups_per_super=groups_per_super,
+            side_q_bits=side_q_bits,
         )
         payload.update(side_payload)
     codes = torch.round((blocks + mins.unsqueeze(-1)) / scales.unsqueeze(-1).clamp_min(1.0e-30))
@@ -886,6 +905,7 @@ def _quantize_symmetric_blocks_with_payload(
     n_steps: int,
     scale_quantization: bool,
     superblock_size: int,
+    side_q_bits: int,
     weight_mode: str,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     qmax = 1 << (n_bit - 1)
@@ -917,6 +937,7 @@ def _quantize_affine_blocks(
     n_steps: int,
     scale_quantization: bool,
     superblock_size: int,
+    side_q_bits: int,
     weight_mode: str,
 ) -> torch.Tensor:
     qmax = (1 << n_bit) - 1
@@ -936,6 +957,7 @@ def _quantize_affine_blocks(
             mins=mins,
             weights=weights.sum(dim=-1),
             groups_per_super=groups_per_super,
+            side_q_bits=side_q_bits,
         )
     codes = torch.round((blocks + mins.unsqueeze(-1)) / scales.unsqueeze(-1).clamp_min(1.0e-30))
     codes = codes.clamp(0, qmax)
@@ -951,6 +973,7 @@ def _quantize_symmetric_blocks(
     n_steps: int,
     scale_quantization: bool,
     superblock_size: int,
+    side_q_bits: int,
     weight_mode: str,
 ) -> torch.Tensor:
     qmax = 1 << (n_bit - 1)
@@ -1081,13 +1104,15 @@ def _quantize_affine_scale_min(
     mins: torch.Tensor,
     weights: torch.Tensor,
     groups_per_super: int,
+    side_q_bits: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     rows, groups = scales.shape
     if groups % groups_per_super != 0:
         raise ValueError(f"group count {groups} is not divisible by {groups_per_super}.")
+    qmax = _side_qmax(side_q_bits)
     shape = (rows, groups // groups_per_super, groups_per_super)
-    scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=63)
-    min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=63)
+    scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=qmax)
+    min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=qmax)
     scale_d = scale_d.to(torch.bfloat16).float()
     min_d = min_d.to(torch.bfloat16).float()
     return (
@@ -1102,13 +1127,15 @@ def _quantize_affine_scale_min_with_payload(
     mins: torch.Tensor,
     weights: torch.Tensor,
     groups_per_super: int,
+    side_q_bits: int,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     rows, groups = scales.shape
     if groups % groups_per_super != 0:
         raise ValueError(f"group count {groups} is not divisible by {groups_per_super}.")
+    qmax = _side_qmax(side_q_bits)
     shape = (rows, groups // groups_per_super, groups_per_super)
-    scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=63)
-    min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=63)
+    scale_q, scale_d = _make_qp_quants(scales.reshape(shape), weights.reshape(shape), qmax=qmax)
+    min_q, min_d = _make_qp_quants(mins.reshape(shape), weights.reshape(shape), qmax=qmax)
     scale_d = scale_d.to(torch.bfloat16).float()
     min_d = min_d.to(torch.bfloat16).float()
     scale_dequant = (scale_q * scale_d.unsqueeze(-1)).reshape_as(scales).clamp_min(0)
@@ -1118,6 +1145,7 @@ def _quantize_affine_scale_min_with_payload(
         "scale_d": scale_d.squeeze(-1).to(torch.bfloat16).contiguous(),
         "min_q": min_q.to(torch.uint8).contiguous(),
         "min_d": min_d.squeeze(-1).to(torch.bfloat16).contiguous(),
+        "side_q_bits": torch.tensor(int(side_q_bits), dtype=torch.int16),
     }
 
 
@@ -1201,6 +1229,16 @@ def _quantize_symmetric_scales_with_payload(
 
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
+
+
+def _validate_side_q_bits(side_q_bits: int) -> None:
+    if int(side_q_bits) < 1 or int(side_q_bits) > 8:
+        raise ValueError(f"side_q_bits must be in [1, 8], got {side_q_bits}.")
+
+
+def _side_qmax(side_q_bits: int) -> int:
+    _validate_side_q_bits(side_q_bits)
+    return (1 << int(side_q_bits)) - 1
 
 
 def _clamp_abs_min(tensor: torch.Tensor, eps: float) -> torch.Tensor:

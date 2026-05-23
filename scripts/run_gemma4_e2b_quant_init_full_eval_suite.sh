@@ -4,6 +4,7 @@ set -euo pipefail
 OUT_DIR="${1:-/tmp/gemma4_e2b_quant_init_full_eval_configs}"
 mkdir -p "$OUT_DIR"
 
+PYTHON_BIN="${PYTHON_BIN:-python}"
 RUN_SUITE_VALUE="${RUN_SUITE:-false}"
 FORCE_VALUE="${FORCE:-true}"
 INCLUDE_OURS_VALUE="${INCLUDE_OURS:-true}"
@@ -19,6 +20,8 @@ SAVE_PAYLOAD_VALUE="${SAVE_PAYLOAD:-true}"
 W_BITS_VALUE="${W_BITS:-3}"
 W_GROUPSIZE_VALUE="${W_GROUPSIZE:-64}"
 GPTQ_K_PARAM_QUANT_VALUE="${GPTQ_K_PARAM_QUANT:-false}"
+GPTQ_K_PARAM_SIDE_BITS_VALUE="${GPTQ_K_PARAM_SIDE_BITS:-6}"
+GPTQ_K_SUPERBLOCK_SIZE_VALUE="${GPTQ_K_SUPERBLOCK_SIZE:-256}"
 GPTQ_MSE_VALUE="${GPTQ_MSE:-${GPTQ_W_CLIP:-false}}"
 GPTQ_OBR_QUANT_CORRECTION_VALUE="${GPTQ_OBR_QUANT_CORRECTION:-false}"
 GPTQ_OBR_ALPHA_VALUE="${GPTQ_OBR_ALPHA:-0.5}"
@@ -33,8 +36,10 @@ EVAL_PROFILE_VALUE="${EVAL_PROFILE:-light}"
 DIST_PROXY_PROMPT_DIR_VALUE="${DIST_PROXY_PROMPT_DIR:-}"
 PLE_OBJECTIVE_PROFILE_VALUE="${PLE_OBJECTIVE_PROFILE:-light}"
 RUN_NAME_SUFFIX_VALUE="${RUN_NAME_SUFFIX:-}"
+WEIGHT_SCHEDULE_JSON_VALUE="${WEIGHT_SCHEDULE_JSON:-}"
+WEIGHT_SCHEDULE_TAG_VALUE="${WEIGHT_SCHEDULE_TAG:-}"
 
-python - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" "$RUN_NAME_SUFFIX_VALUE" <<'PY'
+"${PYTHON_BIN}" - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" "$RUN_NAME_SUFFIX_VALUE" "$GPTQ_K_PARAM_SIDE_BITS_VALUE" "$GPTQ_K_SUPERBLOCK_SIZE_VALUE" "$WEIGHT_SCHEDULE_JSON_VALUE" "$WEIGHT_SCHEDULE_TAG_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -64,13 +69,36 @@ eval_profile = sys.argv[20].strip()
 dist_proxy_prompt_dir = sys.argv[21].strip()
 ple_objective_profile = sys.argv[22].strip()
 run_name_suffix = sys.argv[23].strip()
+gptq_k_param_side_bits = int(sys.argv[24])
+gptq_k_superblock_size = int(sys.argv[25])
+weight_schedule_json = sys.argv[26].strip()
+weight_schedule_tag = sys.argv[27].strip()
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 if w_groupsize <= 0:
     raise SystemExit(f"W_GROUPSIZE must be positive, got {w_groupsize}")
+if gptq_k_param_side_bits < 1 or gptq_k_param_side_bits > 8:
+    raise SystemExit(f"GPTQ_K_PARAM_SIDE_BITS must be in [1, 8], got {gptq_k_param_side_bits}")
+if gptq_k_superblock_size <= 0:
+    raise SystemExit(f"GPTQ_K_SUPERBLOCK_SIZE must be positive, got {gptq_k_superblock_size}")
 w_tag = f"w{w_bits}gs{w_groupsize}"
+schedule_override = None
+schedule_slug = ""
+if weight_schedule_json:
+    schedule_path = Path(weight_schedule_json)
+    schedule_override = None  # assigned after helper definitions
+    schedule_slug = "".join(
+        char if char.isalnum() else "_"
+        for char in (weight_schedule_tag or schedule_path.stem).lower()
+    ).strip("_")
+    if schedule_slug:
+        w_tag = f"{schedule_slug}_{w_tag}"
 if gptq_k_param_quant:
     w_tag += "_kparams"
+    if gptq_k_param_side_bits != 6:
+        w_tag += f"q{gptq_k_param_side_bits}"
+if gptq_k_superblock_size != 256:
+    w_tag += f"_sb{gptq_k_superblock_size}"
 if gptq_mse:
     w_tag += "_mseclip"
 if gptq_obr_quant_correction:
@@ -142,6 +170,127 @@ if unknown_variants:
 unknown_unsloth = sorted(set(unsloth_variants).difference(unsloth_configs))
 if unknown_unsloth:
     raise SystemExit(f"Unknown unsloth variants: {unknown_unsloth}")
+
+
+def _slugify(value: str) -> str:
+    result = []
+    for char in value.lower():
+        if char.isalnum():
+            result.append(char)
+        elif result and result[-1] != "_":
+            result.append("_")
+    return "".join(result).strip("_")
+
+
+def _load_weight_schedule_json(
+    path: Path,
+    *,
+    tag: str,
+    default_n_bit: int,
+    default_group_size: int,
+    default_symmetric: bool = False,
+) -> dict[str, object]:
+    with path.open("r", encoding="utf-8") as handle:
+        loaded = json.load(handle)
+    modules = loaded.get("modules") if isinstance(loaded, dict) else None
+    if not isinstance(modules, dict):
+        raise ValueError(f"Expected {{'modules': {{...}}}} in {path}")
+
+    grouped: dict[tuple[int, bool, int], list[str]] = {}
+    for module_name, spec in modules.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid schedule entry for {module_name}: {spec!r}")
+        n_bit = int(spec["n_bit"])
+        symmetric = bool(spec.get("symmetric", default_symmetric))
+        group_size = int(spec.get("group_size", default_group_size))
+        if n_bit == default_n_bit and symmetric == default_symmetric and group_size == default_group_size:
+            continue
+        grouped.setdefault((n_bit, symmetric, group_size), []).append(str(module_name))
+
+    groups: list[dict[str, object]] = []
+    for (n_bit, symmetric, group_size), module_names in sorted(grouped.items()):
+        groups.append(
+            {
+                "name": f"{_slugify(tag)}_w{n_bit}_g{group_size}",
+                "weights": {
+                    "n_bit": n_bit,
+                    "symmetric": symmetric,
+                    "granularity": {
+                        "type": "block",
+                        "axis": 0,
+                        "block_size": group_size,
+                    },
+                },
+                "match": {
+                    "modules": sorted(module_names),
+                },
+            }
+        )
+
+    return {
+        "source": "json",
+        "file": str(path),
+        "variant": _slugify(tag),
+        "default": {
+            "weights": {
+                "n_bit": default_n_bit,
+                "symmetric": default_symmetric,
+                "granularity": {
+                    "type": "block",
+                    "axis": 0,
+                    "block_size": default_group_size,
+                },
+            },
+        },
+        "groups": groups,
+    }
+
+
+def _yaml_scalar(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value))
+
+
+def _yaml_dump(value: object, *, indent: int) -> str:
+    prefix = " " * indent
+    lines: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, (dict, list)):
+                lines.append(f"{prefix}{key}:")
+                lines.append(_yaml_dump(item, indent=indent + 2))
+            else:
+                lines.append(f"{prefix}{key}: {_yaml_scalar(item)}")
+        return "\n".join(lines)
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                lines.append(f"{prefix}-")
+                lines.append(_yaml_dump(item, indent=indent + 2))
+            elif isinstance(item, list):
+                lines.append(f"{prefix}-")
+                lines.append(_yaml_dump(item, indent=indent + 2))
+            else:
+                lines.append(f"{prefix}- {_yaml_scalar(item)}")
+        return "\n".join(lines)
+    return f"{prefix}{_yaml_scalar(value)}"
+
+
+if weight_schedule_json:
+    weight_schedule_path = Path(weight_schedule_json)
+    schedule_tag = weight_schedule_tag or weight_schedule_path.stem
+    schedule_override = _load_weight_schedule_json(
+        weight_schedule_path,
+        tag=schedule_tag,
+        default_n_bit=w_bits,
+        default_group_size=w_groupsize,
+        default_symmetric=False,
+    )
 
 
 eval_key = f"dist_proxy_{eval_profile.replace('-', '_').replace('/', '_')}"
@@ -223,6 +372,12 @@ def eval_config_block() -> str:
     if include_lm_eval:
         text += lm_eval_full()
     return text
+
+
+def weight_schedule_config_block() -> str:
+    if schedule_override is None:
+        return ""
+    return "    weight_schedule:\n" + _yaml_dump(schedule_override, indent=6) + "\n"
 
 
 def obr_quant_correction_block() -> str:
@@ -375,7 +530,7 @@ quantize:
         type: block
         axis: 0
         block_size: {w_groupsize}
-    gptq:
+{weight_schedule_config_block()}    gptq:
       blocksize: 128
       percdamp: 0.01
       mse: {str(gptq_mse).lower()}
@@ -389,7 +544,8 @@ quantize:
       weight_mode: llama
       n_steps: 16
       scale_quantization: true
-      superblock_size: 256
+      superblock_size: {gptq_k_superblock_size}
+      side_q_bits: {gptq_k_param_side_bits}
       gptq_scale_quantization: {str(gptq_k_param_quant).lower()}
       row_chunk_size: 128
     data:
@@ -491,7 +647,8 @@ eval:
 (out_dir / "run_order.txt").write_text("\n".join(str(path) for path in paths) + "\n", encoding="utf-8")
 (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 eval_label = "full-eval" if include_lm_eval else "dist-proxy-only"
-print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits}, W_GROUPSIZE={w_groupsize}, GPTQ_K_PARAM_QUANT={gptq_k_param_quant}, GPTQ_MSE={gptq_mse}, GPTQ_OBR_QUANT_CORRECTION={gptq_obr_quant_correction} ({w_tag})")
+schedule_text = f", WEIGHT_SCHEDULE={schedule_slug}" if schedule_slug else ""
+print(f"Generated {len(paths)} {eval_label} configs in {out_dir} with W_BITS={w_bits}, W_GROUPSIZE={w_groupsize}, GPTQ_K_PARAM_QUANT={gptq_k_param_quant}, GPTQ_K_PARAM_SIDE_BITS={gptq_k_param_side_bits}, GPTQ_K_SUPERBLOCK_SIZE={gptq_k_superblock_size}, GPTQ_MSE={gptq_mse}, GPTQ_OBR_QUANT_CORRECTION={gptq_obr_quant_correction}{schedule_text} ({w_tag})")
 for row in manifest:
     print(f"{row['kind']}: {row['run_name']} -> {row['config_path']}")
 PY

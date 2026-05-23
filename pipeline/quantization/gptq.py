@@ -1657,6 +1657,11 @@ def _llama_k_rtn_meta(k_cfg: dict[str, Any]) -> dict[str, Any]:
             if bool(k_cfg.get("scale_quantization", True))
             else None
         ),
+        "side_q_bits": (
+            int(k_cfg.get("side_q_bits", 6))
+            if bool(k_cfg.get("scale_quantization", True))
+            else None
+        ),
         "row_chunk_size": int(k_cfg.get("row_chunk_size", 128)),
     }
 
@@ -2221,6 +2226,7 @@ def _llama_k_rtn_quantize_weight(
             if bool(k_cfg.get("scale_quantization", True))
             else None
         ),
+        side_q_bits=int(k_cfg.get("side_q_bits", 6)),
         row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
         weight_mode=str(k_cfg.get("weight_mode", "llama")),
     )
@@ -2249,6 +2255,7 @@ def _llama_k_rtn_quantize_weight_with_payload(
             if bool(k_cfg.get("scale_quantization", True))
             else None
         ),
+        side_q_bits=int(k_cfg.get("side_q_bits", 6)),
         row_chunk_size=int(k_cfg.get("row_chunk_size", 128)),
         weight_mode=str(k_cfg.get("weight_mode", "llama")),
     )
@@ -2290,6 +2297,11 @@ def _packed_payload_from_quantizer(
             if _gptq_packed_scale_quantization_enabled(k_cfg)
             else int(block_size)
         ),
+        "side_q_bits": (
+            int(k_cfg.get("side_q_bits", 6))
+            if _gptq_packed_scale_quantization_enabled(k_cfg)
+            else None
+        ),
         "group_scales": scale_grouped,
     }
     qmax = int((1 << (int(n_bit) - 1)) - 1) if symmetric else int((1 << int(n_bit)) - 1)
@@ -2330,6 +2342,7 @@ def _decompose_superblock_side_channels(payload: dict[str, Any]) -> dict[str, to
     groups_per_super = int(payload["superblock_size"]) // int(payload["block_size"])
     if groups_per_super <= 0 or groups % groups_per_super != 0:
         return {}
+    side_q_bits = int(payload.get("side_q_bits", 6) or 6)
     shaped = scales.reshape(rows, groups // groups_per_super, groups_per_super)
     if bool(payload["symmetric"]):
         abs_scales = shaped.abs()
@@ -2345,8 +2358,17 @@ def _decompose_superblock_side_channels(payload: dict[str, Any]) -> dict[str, to
         }
 
     mins = payload["group_mins"].float()
-    scale_q, scale_d = _make_superblock_qp(scales, groups_per_super=groups_per_super)
-    min_q, min_d = _make_superblock_qp(mins, groups_per_super=groups_per_super)
+    side_qmax = _side_qmax(side_q_bits)
+    scale_q, scale_d = _make_superblock_qp(
+        scales,
+        groups_per_super=groups_per_super,
+        qmax=side_qmax,
+    )
+    min_q, min_d = _make_superblock_qp(
+        mins,
+        groups_per_super=groups_per_super,
+        qmax=side_qmax,
+    )
     return {
         "scale_q": scale_q.to(torch.uint8).cpu().contiguous(),
         "scale_d": scale_d.to(torch.bfloat16).cpu().contiguous(),
@@ -2355,17 +2377,29 @@ def _decompose_superblock_side_channels(payload: dict[str, Any]) -> dict[str, to
     }
 
 
-def _make_superblock_qp(values: torch.Tensor, *, groups_per_super: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _make_superblock_qp(
+    values: torch.Tensor,
+    *,
+    groups_per_super: int,
+    qmax: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     rows, groups = int(values.shape[0]), int(values.shape[1])
     shaped = values.reshape(rows, groups // groups_per_super, groups_per_super)
     max_x = shaped.amax(dim=-1, keepdim=True)
     active = max_x > 1.0e-30
-    iscale = torch.where(active, 63.0 / max_x.clamp_min(1.0e-30), torch.zeros_like(max_x))
-    q = torch.round(iscale * shaped).clamp(0, 63)
+    iscale = torch.where(active, float(qmax) / max_x.clamp_min(1.0e-30), torch.zeros_like(max_x))
+    q = torch.round(iscale * shaped).clamp(0, qmax)
     sum_lx = (shaped * q).sum(dim=-1)
     sum_l2 = q.square().sum(dim=-1)
     d = torch.where(sum_l2 > 1.0e-30, sum_lx / sum_l2.clamp_min(1.0e-30), torch.zeros_like(sum_l2))
     return q, d
+
+
+def _side_qmax(side_q_bits: int) -> int:
+    side_q_bits = int(side_q_bits)
+    if side_q_bits < 1 or side_q_bits > 8:
+        raise ValueError(f"k_quant.side_q_bits must be in [1, 8], got {side_q_bits}.")
+    return (1 << side_q_bits) - 1
 
 
 def _clamp_abs_min(tensor: torch.Tensor, eps: float) -> torch.Tensor:
@@ -2419,6 +2453,8 @@ def _apply_gptq_k_param_quantization(
     columns = int(weight.shape[1])
     group_size = int(quantizer.weight_groupsize)
     superblock_size = int(k_cfg.get("superblock_size", 256) or 256)
+    side_q_bits = int(k_cfg.get("side_q_bits", 6))
+    _side_qmax(side_q_bits)
     if superblock_size <= 0:
         raise ValueError(f"k_quant.superblock_size must be positive, got {superblock_size}.")
     if superblock_size % group_size != 0:
@@ -2447,6 +2483,7 @@ def _apply_gptq_k_param_quantization(
             scales=scale_grouped,
             weights=side_weights,
             groups_per_super=groups_per_super,
+            side_q_bits=side_q_bits,
         )
         if not isinstance(quantized_scales, torch.Tensor):
             raise AssertionError("internal error: symmetric scale quantization returned tuple")
@@ -2462,6 +2499,7 @@ def _apply_gptq_k_param_quantization(
             mins=mins,
             weights=side_weights,
             groups_per_super=groups_per_super,
+            side_q_bits=side_q_bits,
         )
         if not isinstance(quantized, tuple):
             raise AssertionError("internal error: affine scale/min quantization returned tensor")
@@ -2483,6 +2521,7 @@ def _apply_gptq_k_param_quantization(
             "superblock_size": superblock_size,
             "group_size": group_size,
             "groups_per_super": groups_per_super,
+            "side_q_bits": side_q_bits,
             "side_weighting": "group_rms",
         }
     )
