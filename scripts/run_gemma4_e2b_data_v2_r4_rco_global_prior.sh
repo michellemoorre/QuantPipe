@@ -17,8 +17,8 @@ if [ -z "${PYTHON_BIN:-}" ]; then
 fi
 
 RCO_ROOT="${DATA_ROOT}/rco"
-RCO_TARGET_OPTION="${RCO_TARGET_OPTION:-w3_gs16_sideq4}"
-RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_w3gs16budget_data_r4}"
+RCO_TARGET_TOTAL_BYTES="${RCO_TARGET_TOTAL_BYTES:-1395864371}"  # 1.3 GiB.
+RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_1p3gibbudget_data_r4}"
 ARTIFACT_DIR="${RCO_ROOT}/artifacts/${RUN_NAME}"
 CONFIG_DIR="${RCO_ROOT}/configs"
 mkdir -p "${RCO_ROOT}" "${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint" "${CONFIG_DIR}"
@@ -51,9 +51,17 @@ CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
   --output "${OPTION_DB}"
 
 mkdir -p "$(dirname "${ASSIGNMENT_JSON}")"
+TARGET_ARGS=()
+if [ -n "${RCO_TARGET_OPTION:-}" ]; then
+  TARGET_ARGS=(--target-option "${RCO_TARGET_OPTION}")
+elif [ -n "${RCO_TARGET_VARIABLE_BYTES:-}" ]; then
+  TARGET_ARGS=(--target-variable-bytes "${RCO_TARGET_VARIABLE_BYTES}")
+elif [ -n "${RCO_TARGET_TOTAL_BYTES:-}" ]; then
+  TARGET_ARGS=(--target-total-bytes "${RCO_TARGET_TOTAL_BYTES}")
+fi
 "${PYTHON_BIN}" scripts/search_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
-  --target-option "${RCO_TARGET_OPTION}" \
+  "${TARGET_ARGS[@]}" \
   --option-loss "w2_gs16_sideq4=${RCO_W2_LOSS:-1.6398}" \
   --option-loss "w3_gs32_sideq4=${RCO_K2_LOSS:-0.3972}" \
   --option-loss "w3_gs16_sideq4=${RCO_K3_LOSS:-0.3286}" \
