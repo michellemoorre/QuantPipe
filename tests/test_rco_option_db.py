@@ -5,6 +5,7 @@ import json
 import torch
 
 from pipeline.quantization.packed_checkpoint import save_hybrid_checkpoint
+from pipeline.rco.gumbel_bank import round_probabilities_with_budget
 from pipeline.rco.knapsack import solve_assignment_dp
 from pipeline.rco.option_db import (
     build_option_db_manifest,
@@ -59,6 +60,30 @@ def test_rco_assignment_dp_respects_actual_byte_budget():
         scores=scores,
         target_variable_bytes=30,
         byte_granularity=16,
+    )
+
+    assert solution["variable_bytes"] <= 30
+    assert sorted(solution["assignments"].values()) == ["cheap", "good"]
+
+
+def test_rco_probability_rounding_respects_budget():
+    option_db = {
+        "modules": [
+            {"name": "a", "costs": {"cheap": 10, "good": 20}},
+            {"name": "b", "costs": {"cheap": 10, "good": 20}},
+        ],
+    }
+    probabilities = {
+        "a": {"cheap": 0.1, "good": 0.9},
+        "b": {"cheap": 0.1, "good": 0.9},
+    }
+
+    solution = round_probabilities_with_budget(
+        option_db=option_db,
+        probabilities=probabilities,
+        option_names=["cheap", "good"],
+        target_variable_bytes=30,
+        byte_granularity=1,
     )
 
     assert solution["variable_bytes"] <= 30

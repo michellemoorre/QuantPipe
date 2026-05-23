@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pipeline.logging as log
+from pipeline.datasets import load_token_batches
+from pipeline.quantization.packed_checkpoint import load_hybrid_checkpoint
+from pipeline.rco.gumbel_bank import (
+    PackedOptionInterpolatedModel,
+    RcoGumbelConfig,
+    load_option_payloads,
+    optimize_projected_gumbel_bank,
+)
+from pipeline.rco.option_db import RCO_ASSIGNMENT_FORMAT, load_option_db_manifest
+from pipeline.steps.load import _apply_hybrid_checkpoint, _load_hf_model, _resolve_hf_tokens
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Original RCO-style projected Gumbel assignment over packed checkpoint module options."
+    )
+    parser.add_argument("--option-db", type=Path, required=True)
+    parser.add_argument("--model", default="google/gemma-4-E2B-it")
+    parser.add_argument("--dtype", default="bfloat16")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--reference-option", default=None)
+    parser.add_argument("--target-total-bytes", type=int)
+    parser.add_argument("--target-variable-bytes", type=int)
+    parser.add_argument("--target-option")
+    parser.add_argument("--train-data", type=Path, required=True)
+    parser.add_argument("--train-samples", type=int, default=128)
+    parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--steps", type=int, default=300)
+    parser.add_argument("--lr", type=float, default=0.05)
+    parser.add_argument("--tau-init", type=float, default=1.0)
+    parser.add_argument("--tau-min", type=float, default=0.05)
+    parser.add_argument("--batches-per-step", type=int, default=1)
+    parser.add_argument("--teacher-temperature", type=float, default=1.0)
+    parser.add_argument("--train-granularity-bytes", type=int, default=1048576)
+    parser.add_argument("--round-granularity-bytes", type=int, default=65536)
+    parser.add_argument("--log-interval", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=123)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    torch.manual_seed(int(args.seed))
+    option_db = load_option_db_manifest(args.option_db)
+    option_names = [str(entry["name"]) for entry in option_db["options"]]
+    reference_option = args.reference_option or option_names[-1]
+    if reference_option not in option_names:
+        raise SystemExit(f"reference option {reference_option!r} not found in {option_names}")
+    target_variable_bytes = _resolve_target_variable_bytes(
+        option_db=option_db,
+        target_total_bytes=args.target_total_bytes,
+        target_variable_bytes=args.target_variable_bytes,
+        target_option=args.target_option,
+    )
+
+    log.info("RCO Gumbel: loading option payloads")
+    option_payloads = load_option_payloads(option_db)
+    dtype = getattr(torch, str(args.dtype))
+    model, tokenizer = _load_model_and_tokenizer(
+        model_id=str(args.model),
+        dtype=dtype,
+        device=str(args.device),
+    )
+    template_checkpoint = load_hybrid_checkpoint(Path(str(option_db["template_checkpoint"])))
+    _apply_hybrid_checkpoint(
+        model=model,
+        checkpoint=template_checkpoint,
+        checkpoint_path=Path(str(option_db["template_checkpoint"])),
+        strict=True,
+    )
+    model.to(str(args.device))
+    model.eval()
+
+    teacher, _ = _load_model_and_tokenizer(
+        model_id=str(args.model),
+        dtype=dtype,
+        device=str(args.device),
+    )
+    teacher.eval()
+    teacher.requires_grad_(False)
+
+    data_cfg = {
+        "dataset": "json",
+        "split": "train",
+        "data_files": [str(args.train_data)],
+        "n_samples": int(args.train_samples),
+        "seq_len": int(args.seq_len),
+        "sample_mode": "row_views",
+        "format": "plain",
+    }
+    train_batches, snapshot = load_token_batches(data_cfg=data_cfg, tokenizer=tokenizer, seed=int(args.seed))
+    log.info(
+        f"RCO Gumbel: data batches={len(train_batches)} "
+        f"samples={args.train_samples} seq_len={args.seq_len}"
+    )
+    log.info(
+        f"RCO Gumbel: target_variable={target_variable_bytes} "
+        f"target_total={int(option_db['fixed_payload_bytes']) + int(target_variable_bytes)} "
+        f"reference={reference_option}"
+    )
+
+    interp = PackedOptionInterpolatedModel(
+        model=model,
+        option_db=option_db,
+        option_payloads=option_payloads,
+        option_names=option_names,
+        reference_option=reference_option,
+        device=str(args.device),
+    )
+    interp.setup()
+    config = RcoGumbelConfig(
+        target_variable_bytes=int(target_variable_bytes),
+        train_granularity_bytes=int(args.train_granularity_bytes),
+        round_granularity_bytes=int(args.round_granularity_bytes),
+        steps=int(args.steps),
+        lr=float(args.lr),
+        tau_init=float(args.tau_init),
+        tau_min=float(args.tau_min),
+        batch_size=int(args.batch_size),
+        batches_per_step=int(args.batches_per_step),
+        temperature=float(args.teacher_temperature),
+        log_interval=int(args.log_interval),
+        seed=int(args.seed),
+    )
+    assignments, payload = optimize_projected_gumbel_bank(
+        interp=interp,
+        teacher_model=teacher,
+        train_batches=train_batches,
+        config=config,
+        device=str(args.device),
+    )
+    output = {
+        "format": RCO_ASSIGNMENT_FORMAT,
+        "option_db": str(args.option_db),
+        "target_total_bytes": int(option_db["fixed_payload_bytes"]) + int(target_variable_bytes),
+        "target_variable_bytes": int(target_variable_bytes),
+        "score_source": "projected_gumbel_kl",
+        "assignments": assignments,
+        "data_snapshot": snapshot,
+        **payload,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(output, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    log.info(
+        f"RCO Gumbel result: variable={output['variable_bytes']} "
+        f"counts={output['option_counts']} output={args.output}"
+    )
+
+
+def _load_model_and_tokenizer(*, model_id: str, dtype: torch.dtype, device: str):
+    try:
+        import transformers
+        from huggingface_hub import get_token as hf_get_token
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError("transformers and huggingface_hub are required for RCO Gumbel.") from exc
+    tokens = _resolve_hf_tokens({}, env=os.environ, cached_token=hf_get_token())
+    bundle, model, _ = _load_hf_model(
+        hf_id=model_id,
+        dtype=dtype,
+        tokens=tokens,
+        auto_tokenizer_cls=AutoTokenizer,
+        auto_processor_cls=getattr(transformers, "AutoProcessor", None),
+        processor_mode="none",
+        model_loader_cls=AutoModelForCausalLM,
+    )
+    model.to(device)
+    return model, bundle["tokenizer"]
+
+
+def _resolve_target_variable_bytes(
+    *,
+    option_db: dict,
+    target_total_bytes: int | None,
+    target_variable_bytes: int | None,
+    target_option: str | None,
+) -> int:
+    specified = [
+        target_total_bytes is not None,
+        target_variable_bytes is not None,
+        target_option is not None,
+    ]
+    if sum(specified) > 1:
+        raise SystemExit("--target-total-bytes, --target-variable-bytes, and --target-option are mutually exclusive")
+    if target_variable_bytes is not None:
+        return int(target_variable_bytes)
+    if target_total_bytes is not None:
+        return int(target_total_bytes) - int(option_db["fixed_payload_bytes"])
+    if target_option is not None:
+        option_variable_bytes = (option_db.get("summary") or {}).get("option_variable_bytes") or {}
+        if target_option not in option_variable_bytes:
+            raise SystemExit(f"target option {target_option!r} not in {sorted(option_variable_bytes)}")
+        return int(option_variable_bytes[target_option])
+    return int(option_db["target_variable_bytes"])
+
+
+if __name__ == "__main__":
+    main()
