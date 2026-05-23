@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_ROOT="${DATA_ROOT:-/workspace/logs/calibration-data/gemma4_e2b_data_v2_r4}"
+DEFAULT_RUNS_ROOT="/workspace/logs"
+if [ -d /mount/mikhail ] || [ -w /mount/mikhail ]; then
+  DEFAULT_RUNS_ROOT="/mount/mikhail/logs"
+fi
+RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
+export TORSIONQUANT_RUNS_ROOT="${RUNS_ROOT}"
+
+RCO_ROOT="${DATA_ROOT}/rco"
+RUN_NAME="${RUN_NAME:-gemma4_e2b_it_rco_global_prior_k3budget_data_r4}"
+RUN_DIR="${RUNS_ROOT}/${RUN_NAME}"
+CONFIG_DIR="${RCO_ROOT}/configs"
+mkdir -p "${RCO_ROOT}" "${RUN_DIR}/steps/rco_materialize/hybrid_checkpoint" "${CONFIG_DIR}"
+
+W2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w2gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w2_samepipe"
+K2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k2_sideq4_gs32"
+K3_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k3_sideq4_gs16"
+W4_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w4gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w4_samepipe"
+TEMPLATE_RUN="${TEMPLATE_RUN:-gemma4_e2b_it_k3_release_text_core_dist_proxy_data_r4}"
+
+W2_CHECKPOINT="${W2_CHECKPOINT:-${RUNS_ROOT}/${W2_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
+K2_CHECKPOINT="${K2_CHECKPOINT:-${RUNS_ROOT}/${K2_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
+K3_CHECKPOINT="${K3_CHECKPOINT:-${RUNS_ROOT}/${K3_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
+W4_CHECKPOINT="${W4_CHECKPOINT:-${RUNS_ROOT}/${W4_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
+TEMPLATE_CHECKPOINT="${TEMPLATE_CHECKPOINT:-${RUNS_ROOT}/${TEMPLATE_RUN}/steps/save_release_text_core/hybrid_checkpoint/hybrid_checkpoint.gguf}"
+
+OPTION_DB="${RCO_ROOT}/gemma4_e2b_r4_w2_k2_k3_w4_option_db.json"
+ASSIGNMENT_JSON="${RUN_DIR}/steps/rco_search/assignment.json"
+MATERIALIZED_CHECKPOINT="${RUN_DIR}/steps/rco_materialize/hybrid_checkpoint/hybrid_checkpoint.gguf"
+MATERIALIZE_SUMMARY="${RUN_DIR}/steps/rco_materialize/summary.json"
+CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
+
+python scripts/build_gemma4_e2b_rco_option_db.py \
+  --option "w2_gs16_sideq4=${W2_CHECKPOINT}" \
+  --option "w3_gs32_sideq4=${K2_CHECKPOINT}" \
+  --option "w3_gs16_sideq4=${K3_CHECKPOINT}" \
+  --option "w4_gs16_sideq4=${W4_CHECKPOINT}" \
+  --template-option "w3_gs16_sideq4" \
+  --template-checkpoint "${TEMPLATE_CHECKPOINT}" \
+  --output "${OPTION_DB}"
+
+mkdir -p "$(dirname "${ASSIGNMENT_JSON}")"
+python scripts/search_gemma4_e2b_rco_assignment.py \
+  --option-db "${OPTION_DB}" \
+  --option-loss "w2_gs16_sideq4=${RCO_W2_LOSS:-1.6398}" \
+  --option-loss "w3_gs32_sideq4=${RCO_K2_LOSS:-0.3972}" \
+  --option-loss "w3_gs16_sideq4=${RCO_K3_LOSS:-0.3286}" \
+  --option-loss "w4_gs16_sideq4=${RCO_W4_LOSS:-0.1774}" \
+  --byte-granularity "${RCO_BYTE_GRANULARITY:-65536}" \
+  --output "${ASSIGNMENT_JSON}"
+
+python scripts/materialize_gemma4_e2b_rco_assignment.py \
+  --option-db "${OPTION_DB}" \
+  --assignment "${ASSIGNMENT_JSON}" \
+  --output "${MATERIALIZED_CHECKPOINT}" \
+  --summary-json "${MATERIALIZE_SUMMARY}"
+
+cat > "${CONFIG_PATH}" <<YAML
+run:
+  name: ${RUN_NAME}
+  seed: 123
+
+pipeline:
+  - step: load
+    name: load_rco_checkpoint
+    use: gemma4_e2b_rco_checkpoint
+  - step: eval
+    name: eval_dist_proxy
+    use: dist_proxy_e2b_standard
+
+load:
+  gemma4_e2b_rco_checkpoint:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+    checkpoint:
+      path: ${MATERIALIZED_CHECKPOINT}
+      strict: true
+
+eval:
+  dist_proxy_e2b_standard:
+    method: distribution_proxy
+    profile: e2b_standard
+    data:
+      prompt_dir: ${DATA_ROOT}/dist_proxy
+      enable_thinking: false
+    teacher_cache:
+      enabled: true
+      dir: ${DATA_ROOT}/dist_proxy/teacher_cache
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+YAML
+
+echo "RCO option DB: ${OPTION_DB}"
+echo "RCO assignment: ${ASSIGNMENT_JSON}"
+echo "RCO checkpoint: ${MATERIALIZED_CHECKPOINT}"
+echo "RCO eval config: ${CONFIG_PATH}"
+exec bash scripts/run_thestage_pipeline.sh "${CONFIG_PATH}" --force
