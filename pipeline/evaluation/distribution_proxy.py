@@ -185,6 +185,7 @@ def run_distribution_proxy_eval(
 
     log.info(f"dist prompts: {len(prompt_records)} from {data_snapshot['prompt_file']}")
     log.info(f"dist proxy:   top_k={top_k}  path_length={path_length}  compute_lcp={compute_lcp}")
+    log.info(f"dist proxy eval start: prompts={len(prompt_records)}")
 
     was_training = bool(candidate_model.training)
     candidate_model.eval()
@@ -193,7 +194,7 @@ def run_distribution_proxy_eval(
     new_teacher_entries: list[dict[str, Any]] = []
 
     with torch.inference_mode():
-        for index, record in enumerate(log.progress(prompt_records, "dist proxy", total=len(prompt_records))):
+        for index, record in enumerate(prompt_records):
             if teacher_entries is not None:
                 teacher_entry = teacher_entries[index]
             else:

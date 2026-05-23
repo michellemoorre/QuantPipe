@@ -129,7 +129,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         raise ValueError(f"Unsupported optimize.loss: {loss_kind}")
     scheduler = _build_scheduler(optimizer, config, max_steps=max_steps, num_batches=len(train_batches))
     teacher_bundle = _load_teacher_bundle(context, config, device=device) if loss_kind == "teacher_kl" else None
-    regularizer = _build_l2_regularizer(named_params, config)
+    regularizer = _build_l2_regularizer(named_params, manager_param_groups, config)
 
     log.info(
         f"optimizer: {optimizer_cfg.get('name', 'adamw')}  |  "
@@ -599,24 +599,26 @@ def _next_token_mask(batch: dict[str, Any], per_token_loss: torch.Tensor) -> tor
 
 def _build_l2_regularizer(
     named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]],
     config: dict[str, Any],
 ) -> Any:
     coefficient = float(config.get("l2_to_init", config.get("l2_regularization", 0.0)) or 0.0)
-    if coefficient <= 0 or not named_params:
+    checkpoint_params = _checkpoint_named_params(named_params, manager_param_groups)
+    if coefficient <= 0 or not checkpoint_params:
         return lambda: None
     initial = {
         name: param.detach().clone().float()
-        for name, param in named_params
+        for name, param in checkpoint_params
     }
 
     def regularizer() -> torch.Tensor:
         total: torch.Tensor | None = None
-        for name, param in named_params:
+        for name, param in checkpoint_params:
             diff = param.float() - initial[name].to(device=param.device)
             value = diff.square().mean()
             total = value if total is None else total + value
         if total is None:
-            return torch.zeros((), device=named_params[0][1].device)
+            return torch.zeros((), device=checkpoint_params[0][1].device)
         return total * coefficient
 
     return regularizer
