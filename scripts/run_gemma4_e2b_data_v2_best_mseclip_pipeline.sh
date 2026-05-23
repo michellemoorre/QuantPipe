@@ -10,14 +10,14 @@ export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 
 DATA_ROOT="${DATA_ROOT:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_data_v2}"
 CONFIG_DIR="${CONFIG_DIR:-${DATA_ROOT}/best_mseclip_configs}"
-CONFIG_PATH="${CONFIG_DIR}/gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs64_kparams_mseclip_checkpoint_full_eval.yaml"
+CONFIG_PATH="${CONFIG_DIR}/gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparams_mseclip_checkpoint_full_eval.yaml"
 
 VARIANTS=gptq_qep_a05 \
 INCLUDE_PLE_ONLY=false \
 INCLUDE_UNSLOTH_TINY=false \
 INCLUDE_LM_EVAL=false \
 W_BITS=3 \
-W_GROUPSIZE=64 \
+W_GROUPSIZE=32 \
 GPTQ_K_PARAM_QUANT=true \
 GPTQ_MSE=true \
 GPTQ_OBR_QUANT_CORRECTION=false \
@@ -38,6 +38,11 @@ fi
 
 if grep -q "obr_quant_correction" "${CONFIG_PATH}"; then
   echo "Generated config unexpectedly contains obr_quant_correction: ${CONFIG_PATH}" >&2
+  exit 1
+fi
+
+if ! grep -q "block_size: 32" "${CONFIG_PATH}"; then
+  echo "Generated config does not use weight groupsize 32: ${CONFIG_PATH}" >&2
   exit 1
 fi
 
