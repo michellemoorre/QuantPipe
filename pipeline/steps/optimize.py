@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 from collections.abc import Iterable
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 import pipeline.logging as log
 from pipeline.context import RunContext, StepArtifacts
 from pipeline.datasets import load_token_batches
+from pipeline.evaluation.perplexity import _model_supports_argument
+from pipeline.steps.load import (
+    _describe_model_loader_class,
+    _describe_token_source,
+    _load_hf_model,
+    _resolve_hf_tokens,
+    _resolve_model_loader_class,
+)
 from pipeline.transforms.spinquant_runtime import (
     activate_optimization_runtime,
     get_optimization_runtime,
@@ -81,6 +91,12 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
 
     named_params, stiefel_names = _resolve_trainable_parameters(model, context, config)
     manager_param_groups = _resolve_manager_param_groups(context, config)
+    freeze_meta = _freeze_non_trainable_parameters(
+        model,
+        named_params=named_params,
+        manager_param_groups=manager_param_groups,
+        enabled=bool(config.get("freeze_non_trainable", True)),
+    )
     optimizer = _build_optimizer(
         named_params,
         optimizer_cfg,
@@ -89,16 +105,26 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     )
     if optimizer is None:
         raise ValueError("optimize step did not find any trainable parameters.")
+    loss_kind = str(config.get("loss", "task")).lower()
+    if loss_kind not in {"task", "teacher_kl"}:
+        raise ValueError(f"Unsupported optimize.loss: {loss_kind}")
     scheduler = _build_scheduler(optimizer, config, max_steps=max_steps, num_batches=len(train_batches))
+    teacher_bundle = _load_teacher_bundle(context, config, device=device) if loss_kind == "teacher_kl" else None
+    regularizer = _build_l2_regularizer(named_params, config)
 
     log.info(
         f"optimizer: {optimizer_cfg.get('name', 'adamw')}  |  "
         f"epochs: {epochs}  |  max_steps: {max_steps or 'full'}  |  "
-        f"trainable_tensors: {len(named_params)}  |  manager_param_groups: {len(manager_param_groups)}"
+        f"trainable_tensors: {len(named_params)}  |  manager_param_groups: {len(manager_param_groups)}  |  "
+        f"loss: {loss_kind}"
     )
     grad_clip = config.get("grad_clip_norm")
     model.train()
+    if teacher_bundle is not None:
+        teacher_bundle.model.eval()
     losses: list[float] = []
+    kl_losses: list[float] = []
+    reg_losses: list[float] = []
     steps = 0
 
     for epoch in range(epochs):
@@ -106,7 +132,21 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             if max_steps and steps >= max_steps:
                 break
             optimizer.zero_grad(set_to_none=True)
-            loss = _run_task_loss_step(model, batch, device)
+            if teacher_bundle is None:
+                loss = _run_task_loss_step(model, batch, device)
+                kl_loss = None
+            else:
+                loss, kl_loss = _run_teacher_kl_loss_step(
+                    model,
+                    teacher_bundle.model,
+                    batch,
+                    student_device=device,
+                    teacher_device=teacher_bundle.device,
+                    temperature=teacher_bundle.temperature,
+                )
+            reg_loss = regularizer()
+            if reg_loss is not None:
+                loss = loss + reg_loss
             loss.backward()
             if grad_clip is not None:
                 torch.nn.utils.clip_grad_norm_(
@@ -118,6 +158,10 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
                 scheduler.step()
             steps += 1
             losses.append(float(loss.detach().cpu()))
+            if kl_loss is not None:
+                kl_losses.append(float(kl_loss.detach().cpu()))
+            if reg_loss is not None:
+                reg_losses.append(float(reg_loss.detach().cpu()))
         if max_steps and steps >= max_steps:
             break
 
@@ -137,7 +181,11 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
         "stiefel_parameters": sorted(stiefel_names),
         "manager_param_groups": list(config.get("manager_param_groups") or []),
         "checkpoint": str(checkpoint_path),
+        "loss": loss_kind,
+        "freeze_non_trainable": freeze_meta,
     }
+    if teacher_bundle is not None:
+        optimize_meta["teacher"] = teacher_bundle.meta
     context.write_json(artifacts.step_dir / "optimize_meta.json", optimize_meta)
     context.write_json(artifacts.step_dir / "meta.json", optimize_meta)
     context.replace_runtime_namespace(
@@ -148,7 +196,7 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
             "checkpoint_path": checkpoint_path,
             "selected_parameters": [name for name, _ in named_params],
             "manager_param_groups": list(config.get("manager_param_groups") or []),
-            "objective": str(config.get("loss", "task")),
+            "objective": loss_kind,
             "artifacts_dir": artifacts.step_dir,
         },
     )
@@ -164,7 +212,15 @@ def optimize_step(context: RunContext, config: dict[str, Any], artifacts: StepAr
     artifacts.metrics["loss_initial"] = losses[0]
     artifacts.metrics["loss_final"] = losses[-1]
     artifacts.metrics["loss_mean"] = sum(losses) / len(losses)
-    artifacts.metrics["loss_kind"] = 1.0
+    if kl_losses:
+        artifacts.metrics["kl_loss_initial"] = kl_losses[0]
+        artifacts.metrics["kl_loss_final"] = kl_losses[-1]
+        artifacts.metrics["kl_loss_mean"] = sum(kl_losses) / len(kl_losses)
+    if reg_losses:
+        artifacts.metrics["regularizer_initial"] = reg_losses[0]
+        artifacts.metrics["regularizer_final"] = reg_losses[-1]
+        artifacts.metrics["regularizer_mean"] = sum(reg_losses) / len(reg_losses)
+    artifacts.metrics["loss_kind"] = 2.0 if loss_kind == "teacher_kl" else 1.0
 
 
 def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch.Tensor:
@@ -184,6 +240,171 @@ def _run_task_loss_step(model: Any, batch: dict[str, Any], device: str) -> torch
     if loss is None:
         raise RuntimeError("Model forward must return an object with .loss during optimize step.")
     return loss
+
+
+class _TeacherBundle:
+    def __init__(self, *, model: Any, device: str, temperature: float, meta: dict[str, Any]) -> None:
+        self.model = model
+        self.device = device
+        self.temperature = temperature
+        self.meta = meta
+
+
+def _load_teacher_bundle(context: RunContext, config: dict[str, Any], *, device: str) -> _TeacherBundle:
+    teacher_cfg = dict(config.get("teacher") or {})
+    if not teacher_cfg:
+        raise ValueError("optimize loss=teacher_kl requires a teacher config.")
+
+    _ensure_torch_pytree_compat()
+    try:
+        import transformers
+        from huggingface_hub import get_token as hf_get_token
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError("transformers and huggingface_hub are required for teacher_kl optimize.") from exc
+
+    dtype_name = str(teacher_cfg.get("dtype", "bfloat16"))
+    teacher_device = str(teacher_cfg.get("device", device))
+    teacher_dtype = getattr(torch, dtype_name)
+    hf_id = str(teacher_cfg["hf_id"])
+    processor_mode = str(teacher_cfg.get("processor", "none"))
+    teacher_loader_cls = _resolve_model_loader_class(
+        transformers_module=transformers,
+        model_class_name=teacher_cfg.get("model_class"),
+        default_class=AutoModelForCausalLM,
+    )
+    tokens = _resolve_hf_tokens(teacher_cfg, env=os.environ, cached_token=hf_get_token())
+
+    log.info(f"teacher: {hf_id}  [{dtype_name} -> {teacher_device}]")
+    teacher_inputs, teacher_model, used_token = _load_hf_model(
+        hf_id=hf_id,
+        dtype=teacher_dtype,
+        tokens=tokens,
+        auto_tokenizer_cls=AutoTokenizer,
+        auto_processor_cls=getattr(transformers, "AutoProcessor", None),
+        processor_mode=processor_mode,
+        model_loader_cls=teacher_loader_cls,
+    )
+    del teacher_inputs
+    teacher_model.eval()
+    teacher_model.requires_grad_(False)
+    teacher_model.to(teacher_device)
+    temperature = float(config.get("teacher_temperature", config.get("temperature", 1.0)))
+    if temperature <= 0:
+        raise ValueError(f"teacher_temperature must be positive, got {temperature}")
+    return _TeacherBundle(
+        model=teacher_model,
+        device=teacher_device,
+        temperature=temperature,
+        meta={
+            "hf_id": hf_id,
+            "model_class": _describe_model_loader_class(teacher_loader_cls),
+            "dtype": dtype_name,
+            "device": teacher_device,
+            "temperature": temperature,
+            "hf_token_source": _describe_token_source(used_token),
+        },
+    )
+
+
+def _run_teacher_kl_loss_step(
+    student_model: Any,
+    teacher_model: Any,
+    batch: dict[str, Any],
+    *,
+    student_device: str,
+    teacher_device: str,
+    temperature: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    student_batch = {
+        key: value.to(student_device) if hasattr(value, "to") else value
+        for key, value in batch.items()
+        if key != "labels"
+    }
+    teacher_batch = {
+        key: value.to(teacher_device) if hasattr(value, "to") else value
+        for key, value in batch.items()
+        if key != "labels"
+    }
+    with torch.no_grad():
+        teacher_logits = _forward_logits(teacher_model, teacher_batch).to(
+            device=student_device,
+            dtype=torch.float32,
+        )
+    student_logits = _forward_logits(student_model, student_batch).to(torch.float32)
+    if teacher_logits.shape != student_logits.shape:
+        raise RuntimeError(
+            "Teacher and student logits have different shapes: "
+            f"teacher={tuple(teacher_logits.shape)}, student={tuple(student_logits.shape)}"
+        )
+    if teacher_logits.shape[1] < 2:
+        raise RuntimeError("teacher_kl optimize received a sequence with fewer than 2 tokens.")
+    per_token_kl = _shifted_teacher_kl_per_position(
+        teacher_logits=teacher_logits,
+        student_logits=student_logits,
+        temperature=temperature,
+    )
+    valid_mask = _next_token_mask(student_batch, per_token_kl)
+    if not bool(valid_mask.any()):
+        raise RuntimeError("teacher_kl optimize produced zero valid next-token positions.")
+    return per_token_kl[valid_mask].mean(), per_token_kl[valid_mask].mean()
+
+
+def _forward_logits(model: Any, batch: dict[str, Any]) -> torch.Tensor:
+    forward_kwargs = dict(batch)
+    if _model_supports_argument(model, "use_cache"):
+        forward_kwargs["use_cache"] = False
+    outputs = model(**forward_kwargs)
+    logits = getattr(outputs, "logits", None)
+    if logits is None:
+        raise RuntimeError("Model output did not include logits.")
+    return logits
+
+
+def _shifted_teacher_kl_per_position(
+    *,
+    teacher_logits: torch.Tensor,
+    student_logits: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    teacher_next = teacher_logits[:, :-1, :]
+    student_next = student_logits[:, :-1, :]
+    teacher_logp = F.log_softmax(teacher_next / temperature, dim=-1)
+    student_logp = F.log_softmax(student_next / temperature, dim=-1)
+    teacher_prob = teacher_logp.exp()
+    return (teacher_prob * (teacher_logp - student_logp)).sum(dim=-1) * (temperature * temperature)
+
+
+def _next_token_mask(batch: dict[str, Any], per_token_loss: torch.Tensor) -> torch.Tensor:
+    attention_mask = batch.get("attention_mask")
+    if attention_mask is None:
+        return torch.ones_like(per_token_loss, dtype=torch.bool)
+    return attention_mask[:, 1:].to(dtype=torch.bool)
+
+
+def _build_l2_regularizer(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    config: dict[str, Any],
+) -> Any:
+    coefficient = float(config.get("l2_to_init", config.get("l2_regularization", 0.0)) or 0.0)
+    if coefficient <= 0 or not named_params:
+        return lambda: None
+    initial = {
+        name: param.detach().clone().float()
+        for name, param in named_params
+    }
+
+    def regularizer() -> torch.Tensor:
+        total: torch.Tensor | None = None
+        for name, param in named_params:
+            diff = param.float() - initial[name].to(device=param.device)
+            value = diff.square().mean()
+            total = value if total is None else total + value
+        if total is None:
+            return torch.zeros((), device=named_params[0][1].device)
+        return total * coefficient
+
+    return regularizer
 
 
 def _adapter_state_dict(named_params: list[tuple[str, torch.nn.Parameter]]) -> dict[str, torch.Tensor]:
@@ -216,6 +437,44 @@ def _resolve_trainable_parameters(
         )
 
     return named_params, stiefel_names
+
+
+def _freeze_non_trainable_parameters(
+    model: torch.nn.Module,
+    *,
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    manager_param_groups: list[dict[str, Any]],
+    enabled: bool,
+) -> dict[str, Any]:
+    trainable_ids = {id(param) for _, param in named_params}
+    for group in manager_param_groups:
+        for param in group.get("params") or []:
+            trainable_ids.add(id(param))
+    if not enabled:
+        return {
+            "enabled": False,
+            "frozen_parameters": 0,
+            "trainable_parameters": int(sum(param.numel() for _, param in named_params)),
+        }
+
+    frozen_count = 0
+    frozen_params = 0
+    kept_params = 0
+    for _, param in model.named_parameters():
+        if id(param) in trainable_ids:
+            param.requires_grad_(True)
+            kept_params += int(param.numel())
+        else:
+            if param.requires_grad:
+                frozen_count += 1
+                frozen_params += int(param.numel())
+            param.requires_grad_(False)
+    return {
+        "enabled": True,
+        "frozen_tensors": frozen_count,
+        "frozen_parameters": frozen_params,
+        "trainable_parameters": kept_params,
+    }
 
 
 def _resolve_trainable_parameter_names(
