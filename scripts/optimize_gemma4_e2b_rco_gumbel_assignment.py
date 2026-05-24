@@ -17,6 +17,7 @@ from pipeline.quantization.packed_checkpoint import load_hybrid_checkpoint
 from pipeline.rco.gumbel_bank import (
     PackedOptionInterpolatedModel,
     RcoGumbelConfig,
+    load_dist_proxy_teacher_path_examples,
     load_option_payloads,
     optimize_projected_gumbel_bank,
 )
@@ -36,7 +37,8 @@ def main() -> None:
     parser.add_argument("--target-total-bytes", type=int)
     parser.add_argument("--target-variable-bytes", type=int)
     parser.add_argument("--target-option")
-    parser.add_argument("--train-data", type=Path, required=True)
+    parser.add_argument("--train-objective", choices=("plain_kl", "dist_proxy"), default="plain_kl")
+    parser.add_argument("--train-data", type=Path)
     parser.add_argument("--train-samples", type=int, default=128)
     parser.add_argument("--val-data", type=Path)
     parser.add_argument("--val-samples", type=int, default=128)
@@ -61,6 +63,8 @@ def main() -> None:
     parser.add_argument("--dist-proxy-interval", type=int, default=0)
     parser.add_argument("--dist-proxy-limit", type=int, default=0)
     parser.add_argument("--dist-proxy-output-dir", type=Path)
+    parser.add_argument("--dist-proxy-train-prompts", type=int, default=64)
+    parser.add_argument("--dist-proxy-val-prompts", type=int, default=64)
     parser.add_argument("--init-assignment", type=Path)
     parser.add_argument("--init-strength", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=123)
@@ -98,44 +102,101 @@ def main() -> None:
     model.to(str(args.device))
     model.eval()
 
-    teacher, _ = _load_model_and_tokenizer(
-        model_id=str(args.model),
-        dtype=dtype,
-        device=str(args.device),
-    )
-    teacher.eval()
-    teacher.requires_grad_(False)
+    dist_proxy_config = None
+    if int(args.dist_proxy_interval) > 0 or str(args.train_objective) == "dist_proxy":
+        if args.dist_proxy_profile is None:
+            raise SystemExit(
+                "--dist-proxy-profile is required when --dist-proxy-interval > 0 "
+                "or --train-objective=dist_proxy"
+            )
+        proxy_data_cfg: dict[str, object] = {
+            "enable_thinking": False,
+        }
+        if args.dist_proxy_prompt_dir is not None:
+            proxy_data_cfg["prompt_dir"] = str(args.dist_proxy_prompt_dir)
+        if int(args.dist_proxy_limit) > 0:
+            proxy_data_cfg["limit"] = int(args.dist_proxy_limit)
+        teacher_cache_cfg: dict[str, object] = {
+            "enabled": True,
+            "require_hit": True,
+        }
+        if args.dist_proxy_cache_dir is not None:
+            teacher_cache_cfg["dir"] = str(args.dist_proxy_cache_dir)
+        dist_proxy_config = {
+            "profile": str(args.dist_proxy_profile),
+            "data": proxy_data_cfg,
+            "teacher_cache": teacher_cache_cfg,
+            "teacher": {
+                "hf_id": str(args.model),
+                "dtype": str(args.dtype),
+                "device": str(args.device),
+            },
+        }
+        log.info(
+            f"RCO Gumbel: dist-proxy profile={args.dist_proxy_profile} "
+            f"interval={args.dist_proxy_interval} limit={args.dist_proxy_limit or 'all'}"
+        )
 
-    data_cfg = {
-        "dataset": "json",
-        "split": "train",
-        "data_files": [str(args.train_data)],
-        "n_samples": int(args.train_samples),
-        "seq_len": int(args.seq_len),
-        "sample_mode": "row_views",
-        "format": "plain",
-    }
-    train_batches, snapshot = load_token_batches(data_cfg=data_cfg, tokenizer=tokenizer, seed=int(args.seed))
+    teacher = None
+    train_batches: list[dict] = []
     val_batches = None
     val_snapshot = None
-    if args.val_data is not None:
-        val_cfg = {
+    if str(args.train_objective) == "dist_proxy":
+        if dist_proxy_config is None:
+            raise AssertionError("dist_proxy_config should have been built for dist_proxy objective.")
+        train_batches, val_proxy_batches, snapshot = load_dist_proxy_teacher_path_examples(
+            config=dist_proxy_config,
+            tokenizer=tokenizer,
+            processor=None,
+            seed=int(args.seed),
+            train_prompts=int(args.dist_proxy_train_prompts),
+            val_prompts=int(args.dist_proxy_val_prompts),
+        )
+        val_batches = val_proxy_batches if val_proxy_batches else None
+        val_snapshot = snapshot
+        log.info(
+            f"RCO Gumbel: objective=dist_proxy train_prompts={len(train_batches)} "
+            f"val_prompts={len(val_proxy_batches)} cache={snapshot.get('teacher_cache_path')}"
+        )
+    else:
+        if args.train_data is None:
+            raise SystemExit("--train-data is required for --train-objective=plain_kl")
+        teacher, _ = _load_model_and_tokenizer(
+            model_id=str(args.model),
+            dtype=dtype,
+            device=str(args.device),
+        )
+        teacher.eval()
+        teacher.requires_grad_(False)
+        data_cfg = {
             "dataset": "json",
             "split": "train",
-            "data_files": [str(args.val_data)],
-            "n_samples": int(args.val_samples),
+            "data_files": [str(args.train_data)],
+            "n_samples": int(args.train_samples),
             "seq_len": int(args.seq_len),
             "sample_mode": "row_views",
             "format": "plain",
         }
-        val_batches, val_snapshot = load_token_batches(
-            data_cfg=val_cfg,
-            tokenizer=tokenizer,
-            seed=int(args.seed) + 1,
-        )
+        train_batches, snapshot = load_token_batches(data_cfg=data_cfg, tokenizer=tokenizer, seed=int(args.seed))
+        if args.val_data is not None:
+            val_cfg = {
+                "dataset": "json",
+                "split": "train",
+                "data_files": [str(args.val_data)],
+                "n_samples": int(args.val_samples),
+                "seq_len": int(args.seq_len),
+                "sample_mode": "row_views",
+                "format": "plain",
+            }
+            val_batches, val_snapshot = load_token_batches(
+                data_cfg=val_cfg,
+                tokenizer=tokenizer,
+                seed=int(args.seed) + 1,
+            )
     log.info(
-        f"RCO Gumbel: data batches={len(train_batches)} "
-        f"samples={args.train_samples} seq_len={args.seq_len}"
+        f"RCO Gumbel: objective={args.train_objective} data batches={len(train_batches)} "
+        f"samples={args.train_samples if args.train_objective == 'plain_kl' else args.dist_proxy_train_prompts} "
+        f"seq_len={args.seq_len if args.train_objective == 'plain_kl' else 'teacher_path'}"
     )
     if val_batches is not None:
         log.info(
@@ -170,6 +231,7 @@ def main() -> None:
         )
     config = RcoGumbelConfig(
         target_variable_bytes=int(target_variable_bytes),
+        train_objective=str(args.train_objective),
         train_granularity_bytes=int(args.train_granularity_bytes),
         round_granularity_bytes=int(args.round_granularity_bytes),
         steps=int(args.steps),
@@ -185,37 +247,6 @@ def main() -> None:
         save_interval=int(args.save_interval),
         seed=int(args.seed),
     )
-    dist_proxy_config = None
-    if int(args.dist_proxy_interval) > 0:
-        if args.dist_proxy_profile is None:
-            raise SystemExit("--dist-proxy-profile is required when --dist-proxy-interval > 0")
-        data_cfg = {
-            "enable_thinking": False,
-        }
-        if args.dist_proxy_prompt_dir is not None:
-            data_cfg["prompt_dir"] = str(args.dist_proxy_prompt_dir)
-        if int(args.dist_proxy_limit) > 0:
-            data_cfg["limit"] = int(args.dist_proxy_limit)
-        teacher_cache_cfg = {
-            "enabled": True,
-            "require_hit": True,
-        }
-        if args.dist_proxy_cache_dir is not None:
-            teacher_cache_cfg["dir"] = str(args.dist_proxy_cache_dir)
-        dist_proxy_config = {
-            "profile": str(args.dist_proxy_profile),
-            "data": data_cfg,
-            "teacher_cache": teacher_cache_cfg,
-            "teacher": {
-                "hf_id": str(args.model),
-                "dtype": str(args.dtype),
-                "device": str(args.device),
-            },
-        }
-        log.info(
-            f"RCO Gumbel: dist-proxy profile={args.dist_proxy_profile} "
-            f"interval={args.dist_proxy_interval} limit={args.dist_proxy_limit or 'all'}"
-        )
     checkpoint_callback = None
     if args.checkpoint_dir is not None:
         args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -226,7 +257,8 @@ def main() -> None:
                 "option_db": str(args.option_db),
                 "target_total_bytes": int(option_db["fixed_payload_bytes"]) + int(target_variable_bytes),
                 "target_variable_bytes": int(target_variable_bytes),
-                "score_source": "projected_gumbel_kl_checkpoint",
+                "score_source": f"projected_gumbel_{args.train_objective}_checkpoint",
+                "train_objective": str(args.train_objective),
                 "step": int(step),
                 "data_snapshot": snapshot,
                 "val_data_snapshot": val_snapshot,
@@ -261,7 +293,8 @@ def main() -> None:
         "option_db": str(args.option_db),
         "target_total_bytes": int(option_db["fixed_payload_bytes"]) + int(target_variable_bytes),
         "target_variable_bytes": int(target_variable_bytes),
-        "score_source": "projected_gumbel_kl",
+        "score_source": f"projected_gumbel_{args.train_objective}",
+        "train_objective": str(args.train_objective),
         "assignments": assignments,
         "data_snapshot": snapshot,
         "val_data_snapshot": val_snapshot,

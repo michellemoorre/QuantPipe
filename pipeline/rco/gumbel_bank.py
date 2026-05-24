@@ -22,6 +22,7 @@ from pipeline.selectors import get_named_module
 @dataclass(frozen=True)
 class RcoGumbelConfig:
     target_variable_bytes: int
+    train_objective: str = "plain_kl"
     train_granularity_bytes: int = 1048576
     round_granularity_bytes: int = 65536
     steps: int = 300
@@ -208,7 +209,7 @@ class PackedOptionInterpolatedModel:
 def optimize_projected_gumbel_bank(
     *,
     interp: PackedOptionInterpolatedModel,
-    teacher_model: Any,
+    teacher_model: Any | None,
     train_batches: list[dict[str, Any]],
     config: RcoGumbelConfig,
     device: str,
@@ -230,6 +231,10 @@ def optimize_projected_gumbel_bank(
     batch_order = list(range(len(train_batches)))
     if not batch_order:
         raise ValueError("RCO Gumbel optimizer received no train batches.")
+    if config.train_objective not in {"plain_kl", "dist_proxy"}:
+        raise ValueError(f"Unsupported RCO train objective: {config.train_objective!r}")
+    if config.train_objective == "plain_kl" and teacher_model is None:
+        raise ValueError("plain_kl RCO objective requires a teacher_model.")
 
     for step in range(int(config.steps)):
         progress = step / max(int(config.steps) - 1, 1)
@@ -254,13 +259,20 @@ def optimize_projected_gumbel_bank(
         step_loss: torch.Tensor | None = None
         for selected in selected_indices:
             batch = train_batches[batch_order[selected]]
-            loss = _teacher_kl_loss(
-                student_model=interp.model,
-                teacher_model=teacher_model,
-                batch=batch,
-                device=device,
-                temperature=float(config.temperature),
-            )
+            if config.train_objective == "dist_proxy":
+                loss = _dist_proxy_teacher_path_kl_loss(
+                    student_model=interp.model,
+                    example=batch,
+                    device=device,
+                )
+            else:
+                loss = _teacher_kl_loss(
+                    student_model=interp.model,
+                    teacher_model=teacher_model,
+                    batch=batch,
+                    device=device,
+                    temperature=float(config.temperature),
+                )
             total_loss += float(loss.detach().cpu())
             loss = loss / float(n_evals)
             step_loss = loss if step_loss is None else step_loss + loss
@@ -419,7 +431,7 @@ def _current_assignment_payload(
 def _validation_metrics(
     *,
     interp: PackedOptionInterpolatedModel,
-    teacher_model: Any,
+    teacher_model: Any | None,
     val_batches: list[dict[str, Any]],
     config: RcoGumbelConfig,
     device: str,
@@ -428,13 +440,22 @@ def _validation_metrics(
     if n_batches == 0:
         return {}
     with torch.no_grad():
-        soft_kl = _mean_teacher_kl_loss(
-            student_model=interp.model,
-            teacher_model=teacher_model,
-            batches=val_batches[:n_batches],
-            device=device,
-            temperature=float(config.temperature),
-        )
+        if config.train_objective == "dist_proxy":
+            soft_kl = _mean_dist_proxy_teacher_path_kl_loss(
+                student_model=interp.model,
+                examples=val_batches[:n_batches],
+                device=device,
+            )
+        else:
+            if teacher_model is None:
+                raise ValueError("plain_kl RCO validation requires a teacher_model.")
+            soft_kl = _mean_teacher_kl_loss(
+                student_model=interp.model,
+                teacher_model=teacher_model,
+                batches=val_batches[:n_batches],
+                device=device,
+                temperature=float(config.temperature),
+            )
         rounded_payload = round_probabilities_with_budget(
             option_db=interp.option_db,
             probabilities=interp.prob_dict(),
@@ -448,13 +469,22 @@ def _validation_metrics(
         )
         interp.set_probs_override(rounded_probs)
         try:
-            rounded_kl = _mean_teacher_kl_loss(
-                student_model=interp.model,
-                teacher_model=teacher_model,
-                batches=val_batches[:n_batches],
-                device=device,
-                temperature=float(config.temperature),
-            )
+            if config.train_objective == "dist_proxy":
+                rounded_kl = _mean_dist_proxy_teacher_path_kl_loss(
+                    student_model=interp.model,
+                    examples=val_batches[:n_batches],
+                    device=device,
+                )
+            else:
+                if teacher_model is None:
+                    raise ValueError("plain_kl RCO validation requires a teacher_model.")
+                rounded_kl = _mean_teacher_kl_loss(
+                    student_model=interp.model,
+                    teacher_model=teacher_model,
+                    batches=val_batches[:n_batches],
+                    device=device,
+                    temperature=float(config.temperature),
+                )
         finally:
             interp.clear_probs_override()
     return {
@@ -566,6 +596,188 @@ def _mean_teacher_kl_loss(
         )
         total += float(loss.detach().cpu())
     return total / float(max(len(batches), 1))
+
+
+def load_dist_proxy_teacher_path_examples(
+    *,
+    config: dict[str, Any],
+    tokenizer: Any,
+    processor: Any | None,
+    seed: int,
+    train_prompts: int,
+    val_prompts: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Load cached dist-proxy teacher paths and split them for differentiable RCO."""
+    from pipeline.evaluation.distribution_proxy import (
+        _load_teacher_cache,
+        _resolve_stop_token_ids,
+        _resolve_teacher_cache_config,
+        _teacher_cache_key,
+        _teacher_cache_path,
+        load_distribution_prompt_records,
+        resolve_distribution_proxy_config,
+    )
+
+    resolved = resolve_distribution_proxy_config(config)
+    teacher_cfg = dict(resolved["teacher"])
+    teacher_dtype_name = str(teacher_cfg.get("dtype", resolved.get("dtype", "bfloat16")))
+    data_cfg = dict(resolved["data"])
+    generation_cfg = dict(resolved.get("generation") or {})
+    metric_cfg = dict(resolved.get("metrics") or {})
+    top_k = int(metric_cfg["top_k"])
+    path_length = int(generation_cfg["path_length"])
+    prompt_records, data_snapshot = load_distribution_prompt_records(
+        data_cfg=data_cfg,
+        tokenizer=tokenizer,
+        processor=processor,
+        seed=seed,
+    )
+    stop_token_ids = _resolve_stop_token_ids(tokenizer=tokenizer, generation_cfg=generation_cfg)
+    teacher_cache_cfg = _resolve_teacher_cache_config(resolved.get("teacher_cache"))
+    teacher_cache_key = _teacher_cache_key(
+        teacher_cfg=teacher_cfg,
+        teacher_dtype_name=teacher_dtype_name,
+        prompt_records=prompt_records,
+        top_k=top_k,
+        path_length=path_length,
+        stop_token_ids=stop_token_ids,
+    )
+    teacher_cache_path = _teacher_cache_path(
+        cache_cfg=teacher_cache_cfg,
+        cache_key=teacher_cache_key,
+    )
+    if teacher_cache_path is None:
+        raise RuntimeError("dist-proxy RCO objective requires an enabled teacher cache.")
+    teacher_cache_payload = _load_teacher_cache(path=teacher_cache_path, cache_key=teacher_cache_key)
+    if teacher_cache_payload is None:
+        raise RuntimeError(
+            "dist-proxy RCO objective requires a cache hit; "
+            f"missing teacher cache at {teacher_cache_path}"
+        )
+    entries = teacher_cache_payload.get("entries")
+    if not isinstance(entries, list) or len(entries) != len(prompt_records):
+        raise RuntimeError(
+            "dist-proxy RCO teacher cache has invalid entries: "
+            f"records={len(prompt_records)} entries={len(entries) if isinstance(entries, list) else 'invalid'}"
+        )
+    total_requested = int(train_prompts) + int(val_prompts)
+    if total_requested <= 0:
+        raise ValueError("dist-proxy RCO needs at least one train or validation prompt.")
+    if total_requested > len(prompt_records):
+        raise ValueError(
+            f"dist-proxy RCO requested {total_requested} prompts, but only {len(prompt_records)} are available."
+        )
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
+    shuffled = torch.randperm(len(prompt_records), generator=generator).tolist()
+    train_indices = shuffled[: int(train_prompts)]
+    val_indices = shuffled[int(train_prompts) : total_requested]
+
+    def build_examples(indices: list[int]) -> list[dict[str, Any]]:
+        return [
+            {
+                "record": prompt_records[index],
+                "teacher_entry": entries[index],
+            }
+            for index in indices
+        ]
+
+    snapshot = {
+        **data_snapshot,
+        "objective": "dist_proxy_teacher_path",
+        "teacher_cache_path": str(teacher_cache_path),
+        "teacher_cache_key": teacher_cache_key,
+        "top_k": top_k,
+        "path_length": path_length,
+        "train_prompts": int(train_prompts),
+        "val_prompts": int(val_prompts),
+        "train_slice_counts": _slice_counts_for_indices(prompt_records, train_indices),
+        "val_slice_counts": _slice_counts_for_indices(prompt_records, val_indices),
+    }
+    return build_examples(train_indices), build_examples(val_indices), snapshot
+
+
+def _slice_counts_for_indices(records: list[dict[str, Any]], indices: list[int]) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for index in indices:
+        counts[str(records[index].get("slice") or "unknown")] += 1
+    return dict(sorted(counts.items()))
+
+
+def _mean_dist_proxy_teacher_path_kl_loss(
+    *,
+    student_model: Any,
+    examples: list[dict[str, Any]],
+    device: str,
+) -> float:
+    total = 0.0
+    for example in examples:
+        loss = _dist_proxy_teacher_path_kl_loss(
+            student_model=student_model,
+            example=example,
+            device=device,
+        )
+        total += float(loss.detach().cpu())
+    return total / float(max(len(examples), 1))
+
+
+def _dist_proxy_teacher_path_kl_loss(
+    *,
+    student_model: Any,
+    example: dict[str, Any],
+    device: str,
+) -> torch.Tensor:
+    record = example["record"]
+    teacher_entry = example["teacher_entry"]
+    prompt_ids = torch.tensor([record["input_ids"]], dtype=torch.long, device=device)
+    bf16_tokens = [int(token) for token in teacher_entry["bf16_tokens"]]
+    if not bf16_tokens:
+        raise RuntimeError(f"dist-proxy RCO prompt {record.get('id')} has an empty teacher path.")
+    tail = torch.tensor([bf16_tokens], dtype=prompt_ids.dtype, device=device)
+    input_ids = torch.cat([prompt_ids, tail], dim=1)
+    attention_mask = input_ids.new_ones(input_ids.shape)
+    forward_kwargs = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+    }
+    outputs = student_model(**forward_kwargs)
+    logits = outputs.logits.float()
+    prompt_len = int(prompt_ids.shape[1])
+    start = prompt_len - 1
+    end = start + len(bf16_tokens)
+    candidate_logits = logits[0, start:end, :]
+    vocab_size = int(teacher_entry["vocab_size"])
+    if int(candidate_logits.shape[-1]) != vocab_size:
+        raise RuntimeError(
+            "Cached teacher and candidate logits have different vocab sizes: "
+            f"teacher={vocab_size}, candidate={int(candidate_logits.shape[-1])}"
+        )
+    top_indices = teacher_entry["top_indices"].to(device=device, dtype=torch.long)
+    top_logp = teacher_entry["top_logp"].to(device=device, dtype=torch.float32)
+    p_tail = teacher_entry["p_tail"].to(device=device, dtype=torch.float32)
+    candidate_logz = torch.logsumexp(candidate_logits, dim=-1, keepdim=True)
+    top_logq = candidate_logits.gather(-1, top_indices) - candidate_logz
+    top_p = top_logp.exp()
+    kl = (top_p * (top_logp - top_logq)).sum(dim=-1)
+    if int(top_indices.shape[-1]) < vocab_size:
+        top_q = top_logq.exp()
+        q_tail = torch.clamp(1.0 - top_q.sum(dim=-1), min=1e-30)
+        kl = kl + p_tail * (torch.log(p_tail) - torch.log(q_tail))
+    weights = torch.tensor(
+        [_dist_proxy_position_weight(index) for index in range(len(bf16_tokens))],
+        dtype=torch.float32,
+        device=device,
+    )
+    return (kl * weights).sum() / weights.sum().clamp_min(1e-12)
+
+
+def _dist_proxy_position_weight(index: int) -> float:
+    position = int(index) + 1
+    if position <= 4:
+        return 4.0
+    if position <= 16:
+        return 2.0
+    return 1.0
 
 
 def _assignment_one_hot(

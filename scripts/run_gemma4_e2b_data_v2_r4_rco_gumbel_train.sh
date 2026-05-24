@@ -86,6 +86,7 @@ echo "RCO train: optimize logits with projected Gumbel"
   --reference-option "${RCO_REFERENCE_OPTION:-w4_gs16_sideq4}" \
   --init-assignment "${INIT_ASSIGNMENT_JSON}" \
   --init-strength "${RCO_INIT_STRENGTH:-2.5}" \
+  --train-objective "${RCO_TRAIN_OBJECTIVE:-plain_kl}" \
   --train-data "${RCO_TRAIN_DATA:-${DATA_ROOT}/train/T_train4096_2048.jsonl}" \
   --train-samples "${RCO_TRAIN_SAMPLES:-512}" \
   --val-data "${RCO_VAL_DATA:-${DATA_ROOT}/train/T_val512_2048.jsonl}" \
@@ -104,6 +105,8 @@ echo "RCO train: optimize logits with projected Gumbel"
   --dist-proxy-cache-dir "${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}" \
   --dist-proxy-interval "${RCO_DIST_PROXY_INTERVAL:-100}" \
   --dist-proxy-limit "${RCO_DIST_PROXY_LIMIT:-0}" \
+  --dist-proxy-train-prompts "${RCO_DIST_PROXY_TRAIN_PROMPTS:-64}" \
+  --dist-proxy-val-prompts "${RCO_DIST_PROXY_VAL_PROMPTS:-64}" \
   --dist-proxy-output-dir "${DIST_PROXY_DIR}" \
   --save-interval "${RCO_SAVE_INTERVAL:-50}" \
   --log-interval "${RCO_LOG_INTERVAL:-10}" \
