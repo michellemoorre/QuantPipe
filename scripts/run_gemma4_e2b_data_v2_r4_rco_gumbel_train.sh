@@ -252,6 +252,7 @@ eval:
       enable_thinking: false
     teacher_cache:
       enabled: true
+      require_hit: true
       dir: ${DATA_ROOT}/dist_proxy/teacher_cache
     teacher:
       hf_id: google/gemma-4-E2B-it

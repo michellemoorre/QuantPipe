@@ -53,12 +53,31 @@ def main() -> int:
     parser.add_argument("--revision", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-input-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--profiles",
+        nargs="+",
+        default=None,
+        help=(
+            "Prompt profiles to write. By default all profiles are regenerated. "
+            "Use this for additive packs such as rco_train/rco_heldout so existing "
+            "standard/prod files and their teacher-cache keys stay untouched."
+        ),
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Do not rewrite a selected profile if both its jsonl and meta files already exist.",
+    )
     args = parser.parse_args()
 
     tokenizer_id = args.tokenizer_id or args.model_id
     tokenizer, template_owner = _load_tokenizer(tokenizer_id, args.revision)
     rng = random.Random(args.seed)
     profile_specs = _profile_specs()
+    selected_profiles = list(args.profiles or profile_specs.keys())
+    unknown_profiles = sorted(set(selected_profiles) - set(profile_specs))
+    if unknown_profiles:
+        raise SystemExit(f"Unknown profile(s): {unknown_profiles}; available={sorted(profile_specs)}")
     pool = _build_prompt_pool(rng=rng, profile_specs=profile_specs)
     encoded = _with_token_ids(
         records=pool,
@@ -70,12 +89,18 @@ def main() -> int:
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    for profile, spec in profile_specs.items():
+    written_profiles: dict[str, dict[str, int]] = {}
+    for profile in selected_profiles:
+        spec = profile_specs[profile]
+        jsonl_path = args.output_dir / f"{profile}.jsonl"
+        meta_path = args.output_dir / f"{profile}.meta.json"
+        if args.skip_existing and jsonl_path.exists() and meta_path.exists():
+            continue
         quotas = dict(spec["quotas"])
         records = _select_records(encoded, quotas=quotas, offsets=dict(spec.get("offsets") or {}))
-        _write_jsonl(args.output_dir / f"{profile}.jsonl", records)
+        _write_jsonl(jsonl_path, records)
         _write_json(
-            args.output_dir / f"{profile}.meta.json",
+            meta_path,
             _meta(
                 profile=profile,
                 records=records,
@@ -89,29 +114,38 @@ def main() -> int:
                 quotas=quotas,
             ),
         )
+        written_profiles[profile] = quotas
 
-    _write_json(
-        args.output_dir / "manifest.json",
+    manifest_path = args.output_dir / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+    else:
+        manifest = {}
+    manifest.update(
         {
             "generated_at": _utc_now(),
             "model_id": args.model_id,
             "tokenizer_model_id": tokenizer_id,
-            "profiles": {
-                profile: {
-                    "file": f"{profile}.jsonl",
-                    "meta_file": f"{profile}.meta.json",
-                    "quotas": quotas,
-                    "n": sum(quotas.values()),
-                }
-                for profile, quotas in _profile_quotas().items()
-            },
             "leakage_policy": (
                 "Deterministic generated prompts only; no benchmark test rows. "
                 "IFEval-like prompts are template-generated rather than copied from google/IFEval."
             ),
-        },
+        }
     )
-    print(json.dumps({"output_dir": str(args.output_dir), "profiles": _profile_quotas()}, indent=2))
+    manifest_profiles = dict(manifest.get("profiles") or {})
+    for profile, quotas in written_profiles.items():
+        manifest_profiles[profile] = {
+            "file": f"{profile}.jsonl",
+            "meta_file": f"{profile}.meta.json",
+            "quotas": quotas,
+            "n": sum(quotas.values()),
+        }
+    manifest["profiles"] = manifest_profiles
+    _write_json(manifest_path, manifest)
+    print(json.dumps({"output_dir": str(args.output_dir), "written_profiles": written_profiles}, indent=2))
     return 0
 
 
