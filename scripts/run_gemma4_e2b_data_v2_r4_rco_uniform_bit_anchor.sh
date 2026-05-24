@@ -1,11 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIT="${1:?Usage: bash scripts/run_gemma4_e2b_data_v2_r4_rco_uniform_bit_anchor.sh <2|4>}"
-if [ "${BIT}" != "2" ] && [ "${BIT}" != "4" ]; then
-  echo "BIT must be 2 or 4, got ${BIT}" >&2
+BIT="${1:?Usage: bash scripts/run_gemma4_e2b_data_v2_r4_rco_uniform_bit_anchor.sh <2|3|4> [groupsize] [side_q_bits] [superblock_size]}"
+GROUPSIZE="${2:-16}"
+SIDE_Q_BITS="${3:-4}"
+SUPERBLOCK_SIZE="${4:-256}"
+if [ "${BIT}" != "2" ] && [ "${BIT}" != "3" ] && [ "${BIT}" != "4" ]; then
+  echo "BIT must be 2, 3, or 4, got ${BIT}" >&2
   exit 2
 fi
+case "${GROUPSIZE}" in
+  ''|*[!0-9]*)
+    echo "groupsize must be a positive integer, got ${GROUPSIZE}" >&2
+    exit 2
+    ;;
+esac
+case "${SIDE_Q_BITS}" in
+  ''|*[!0-9]*)
+    echo "side_q_bits must be a positive integer, got ${SIDE_Q_BITS}" >&2
+    exit 2
+    ;;
+esac
+case "${SUPERBLOCK_SIZE}" in
+  ''|*[!0-9]*)
+    echo "superblock_size must be a positive integer, got ${SUPERBLOCK_SIZE}" >&2
+    exit 2
+    ;;
+esac
 
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
 DEFAULT_RUNS_ROOT="${WORKSPACE_ROOT}/logs"
@@ -15,8 +36,8 @@ fi
 export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 
 DATA_ROOT="${DATA_ROOT:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_data_v2_r4}"
-CONFIG_DIR="${CONFIG_DIR:-${DATA_ROOT}/rco_uniform_bit_anchor_configs/w${BIT}}"
-RUN_SUFFIX="${RUN_SUFFIX:-_data_r4_rco_w${BIT}_samepipe}"
+CONFIG_DIR="${CONFIG_DIR:-${DATA_ROOT}/rco_uniform_bit_anchor_configs/w${BIT}gs${GROUPSIZE}_sideq${SIDE_Q_BITS}_sb${SUPERBLOCK_SIZE}}"
+RUN_SUFFIX="${RUN_SUFFIX:-_data_r4_rco_w${BIT}gs${GROUPSIZE}_sideq${SIDE_Q_BITS}_sb${SUPERBLOCK_SIZE}_samepipe}"
 
 mkdir -p "${CONFIG_DIR}"
 
@@ -26,10 +47,10 @@ INCLUDE_UNSLOTH_TINY=false \
 INCLUDE_LM_EVAL=false \
 SAVE_PAYLOAD=true \
 W_BITS="${BIT}" \
-W_GROUPSIZE=16 \
+W_GROUPSIZE="${GROUPSIZE}" \
 GPTQ_K_PARAM_QUANT=true \
-GPTQ_K_PARAM_SIDE_BITS=4 \
-GPTQ_K_SUPERBLOCK_SIZE=256 \
+GPTQ_K_PARAM_SIDE_BITS="${SIDE_Q_BITS}" \
+GPTQ_K_SUPERBLOCK_SIZE="${SUPERBLOCK_SIZE}" \
 GPTQ_MSE=true \
 GPTQ_OBR_QUANT_CORRECTION=false \
 CALIB_N_SAMPLES=512 \
@@ -84,16 +105,20 @@ if ! grep -q "n_bit: ${BIT}" "${CONFIG_PATH}"; then
   echo "Generated config does not use expected W${BIT}: ${CONFIG_PATH}" >&2
   exit 1
 fi
-if ! grep -q "block_size: 16" "${CONFIG_PATH}"; then
-  echo "Generated config does not use groupsize 16: ${CONFIG_PATH}" >&2
+if ! grep -q "block_size: ${GROUPSIZE}" "${CONFIG_PATH}"; then
+  echo "Generated config does not use groupsize ${GROUPSIZE}: ${CONFIG_PATH}" >&2
   exit 1
 fi
 if ! grep -q "gptq_scale_quantization: true" "${CONFIG_PATH}"; then
   echo "Generated config does not enable GPTQ k-param quantization: ${CONFIG_PATH}" >&2
   exit 1
 fi
-if ! grep -q "side_q_bits: 4" "${CONFIG_PATH}"; then
-  echo "Generated config does not use side_q_bits=4: ${CONFIG_PATH}" >&2
+if ! grep -q "side_q_bits: ${SIDE_Q_BITS}" "${CONFIG_PATH}"; then
+  echo "Generated config does not use side_q_bits=${SIDE_Q_BITS}: ${CONFIG_PATH}" >&2
+  exit 1
+fi
+if ! grep -q "superblock_size: ${SUPERBLOCK_SIZE}" "${CONFIG_PATH}"; then
+  echo "Generated config does not use superblock_size=${SUPERBLOCK_SIZE}: ${CONFIG_PATH}" >&2
   exit 1
 fi
 if ! grep -q "exclude_dense_state_prefixes:" "${CONFIG_PATH}"; then
@@ -101,6 +126,6 @@ if ! grep -q "exclude_dense_state_prefixes:" "${CONFIG_PATH}"; then
   exit 1
 fi
 
-echo "Running RCO uniform W${BIT} anchor with fixed current pipeline:"
+echo "Running RCO uniform W${BIT} gs${GROUPSIZE} sideq${SIDE_Q_BITS} sb${SUPERBLOCK_SIZE} anchor with fixed current pipeline:"
 echo "  ${CONFIG_PATH}"
 exec bash scripts/run_thestage_pipeline.sh "${CONFIG_PATH}" --force
