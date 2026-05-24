@@ -18,6 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pipeline.logging as log
 from pipeline.datasets import load_token_batches
+from pipeline.quantization.gptq import (
+    _LayerInputSample,
+    _cache_updated_layer_kwargs,
+    _capture_decoder_inputs,
+    _detach_cache_value,
+    _extract_layer_hidden_state,
+    _forward_layer_sample,
+    _forward_layer_sample_with_kwargs,
+    _resolve_decoder_layers as _gptq_resolve_decoder_layers,
+    _resolve_decoder_parent,
+)
 from pipeline.quantization.packed_checkpoint import load_hybrid_checkpoint
 from pipeline.rco.gumbel_bank import PackedOptionInterpolatedModel, _assignment_one_hot, load_option_payloads
 from pipeline.rco.option_db import RCO_ASSIGNMENT_FORMAT, load_option_db_manifest
@@ -30,10 +41,6 @@ from scripts.optimize_gemma4_e2b_rco_gumbel_assignment import (
 
 
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
-
-
-class _StopAtLayer(RuntimeError):
-    pass
 
 
 def main() -> None:
@@ -66,6 +73,12 @@ def main() -> None:
     parser.add_argument("--val-max-batches", type=int, default=16)
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--byte-granularity", type=int, default=65536)
+    parser.add_argument(
+        "--budget-mode",
+        choices=("capacity_cumulative", "init_cumulative", "remaining_min"),
+        default="capacity_cumulative",
+    )
+    parser.add_argument("--layer-budget-slack-bytes", type=int, default=0)
     parser.add_argument("--layer-start", type=int, default=0)
     parser.add_argument("--layer-end", type=int)
     parser.add_argument("--seed", type=int, default=123)
@@ -121,17 +134,24 @@ def main() -> None:
         device=str(args.device),
     )
     interp.setup()
+    init_assignments: dict[str, str] = {}
     if args.init_assignment is not None:
         init_payload = json.loads(args.init_assignment.read_text(encoding="utf-8"))
-        init_assignments = init_payload.get("assignments")
-        if isinstance(init_assignments, dict):
+        init_payload_assignments = init_payload.get("assignments")
+        if isinstance(init_payload_assignments, dict):
+            init_assignments = {
+                str(module_name): str(option_name)
+                for module_name, option_name in init_payload_assignments.items()
+            }
             interp.init_alpha_from_assignments(init_assignments, strength=float(args.init_strength))
             log.info(f"RCO block-MSE: initialized logits from {args.init_assignment}")
 
-    student_layers = _resolve_decoder_layers(student)
-    teacher_layers = _resolve_decoder_layers(teacher)
+    student_layers_prefix, student_layers = _gptq_resolve_decoder_layers(student)
+    teacher_layers_prefix, teacher_layers = _gptq_resolve_decoder_layers(teacher)
     if len(student_layers) != len(teacher_layers):
         raise RuntimeError(f"Layer count mismatch: student={len(student_layers)} teacher={len(teacher_layers)}")
+    student_decoder_parent = _resolve_decoder_parent(student, student_layers_prefix)
+    teacher_decoder_parent = _resolve_decoder_parent(teacher, teacher_layers_prefix)
     layer_to_modules = _modules_by_layer(option_db["modules"])
     layer_start = max(0, int(args.layer_start))
     layer_end = len(student_layers) if args.layer_end is None else min(len(student_layers), int(args.layer_end))
@@ -159,13 +179,46 @@ def main() -> None:
     log.info(
         f"RCO block-MSE: layers={layer_start}:{layer_end} train={len(train_batches)} "
         f"val={len(val_batches)} target_variable={target_variable_bytes} "
-        f"fixed_payload={option_db.get('fixed_payload_bytes')} options={option_names}"
+        f"fixed_payload={option_db.get('fixed_payload_bytes')} options={option_names} "
+        f"budget_mode={args.budget_mode}"
     )
 
     assignments: dict[str, str] = {}
     history: list[dict[str, Any]] = []
-    train_cache = _capture_layer0_inputs(model=student, layer=student_layers[layer_start], batches=train_batches, device=str(args.device))
-    val_cache = _capture_layer0_inputs(model=student, layer=student_layers[layer_start], batches=val_batches, device=str(args.device)) if val_batches else []
+    if str(args.budget_mode) == "capacity_cumulative":
+        layer_budget_targets = _layer_budget_targets_by_capacity(
+            option_db=option_db,
+            option_names=option_names,
+            layer_to_modules=layer_to_modules,
+            target_variable_bytes=int(target_variable_bytes),
+        )
+    else:
+        layer_budget_targets = _layer_budget_targets_from_init(
+            option_db=option_db,
+            init_assignments=init_assignments,
+            layer_to_modules=layer_to_modules,
+        )
+    target_cumulative_bytes = 0
+    train_cache = _capture_decoder_inputs(
+        model=student,
+        decoder_parent=student_decoder_parent,
+        first_layer=student_layers[layer_start],
+        calibration_batches=train_batches,
+        device=str(args.device),
+        cache_device="cpu",
+    )
+    val_cache = (
+        _capture_decoder_inputs(
+            model=student,
+            decoder_parent=student_decoder_parent,
+            first_layer=student_layers[layer_start],
+            calibration_batches=val_batches,
+            device=str(args.device),
+            cache_device="cpu",
+        )
+        if val_batches
+        else []
+    )
 
     for layer_index in range(layer_start, layer_end):
         modules = layer_to_modules.get(layer_index, [])
@@ -173,7 +226,10 @@ def main() -> None:
             log.info(f"[RCO-BLOCK layer={layer_index:02d}] no bank modules, propagating cache")
             train_cache = _propagate_cache(
                 layer=student_layers[layer_index],
+                decoder_parent=student_decoder_parent,
+                layer_index=layer_index,
                 cache=train_cache,
+                device=str(args.device),
                 interp=interp,
                 assignments=assignments,
                 default_option=reference_option,
@@ -181,7 +237,10 @@ def main() -> None:
             if val_cache:
                 val_cache = _propagate_cache(
                     layer=student_layers[layer_index],
+                    decoder_parent=student_decoder_parent,
+                    layer_index=layer_index,
                     cache=val_cache,
+                    device=str(args.device),
                     interp=interp,
                     assignments=assignments,
                     default_option=reference_option,
@@ -199,9 +258,13 @@ def main() -> None:
             for cache_index in selected:
                 item = train_cache[cache_index]
                 current_loss = _block_mse_loss(
+                    teacher_decoder_parent=teacher_decoder_parent,
+                    student_decoder_parent=student_decoder_parent,
                     teacher_layer=teacher_layers[layer_index],
                     student_layer=student_layers[layer_index],
+                    layer_index=layer_index,
                     item=item,
+                    device=str(args.device),
                 )
                 current_loss = current_loss / float(len(selected))
                 loss = current_loss if loss is None else loss + current_loss
@@ -217,7 +280,11 @@ def main() -> None:
                 val_loss = _mean_block_mse(
                     teacher_layer=teacher_layers[layer_index],
                     student_layer=student_layers[layer_index],
+                    teacher_decoder_parent=teacher_decoder_parent,
+                    student_decoder_parent=student_decoder_parent,
+                    layer_index=layer_index,
                     cache=val_cache[: int(args.val_max_batches)] if val_cache else [],
+                    device=str(args.device),
                 )
                 best_val = min(best_val, val_loss) if math.isfinite(val_loss) else best_val
                 probs = torch.softmax(interp.alpha[module_indices], dim=-1).detach().cpu()
@@ -228,7 +295,15 @@ def main() -> None:
                     f"grad={grad_norm:.4f} argmax={dict(sorted(counts.items()))}"
                 )
 
-        layer_assignment = _round_layer_with_remaining_budget(
+        target_cumulative_bytes += int(layer_budget_targets.get(layer_index, 0))
+        layer_budget_bytes: int | None = None
+        if str(args.budget_mode) == "init_cumulative" and layer_budget_targets:
+            layer_budget_bytes = (
+                int(target_cumulative_bytes)
+                - _assignment_bytes(option_db=option_db, assignments=assignments)
+                + int(args.layer_budget_slack_bytes)
+            )
+        layer_assignment = _round_layer_assignment(
             option_db=option_db,
             option_names=option_names,
             probabilities=interp.prob_dict(),
@@ -236,6 +311,7 @@ def main() -> None:
             assignments_so_far=assignments,
             target_variable_bytes=int(target_variable_bytes),
             byte_granularity=int(args.byte_granularity),
+            layer_budget_bytes=layer_budget_bytes,
         )
         assignments.update(layer_assignment)
         layer_counts = Counter(layer_assignment.values())
@@ -249,16 +325,21 @@ def main() -> None:
                 "used_variable_bytes": int(used_bytes),
                 "elapsed_sec": float(time.time() - layer_start_time),
                 "best_val_mse": float(best_val),
+                "layer_budget_bytes": int(layer_budget_bytes) if layer_budget_bytes is not None else None,
             }
         )
         log.info(
             f"[RCO-BLOCK layer={layer_index:02d}] fixed counts={dict(sorted(layer_counts.items()))} "
+            f"layer_budget={float(layer_budget_bytes or 0) / 1048576.0:.1f}MiB "
             f"used={used_bytes / 1048576.0:.1f}MiB/{target_variable_bytes / 1048576.0:.1f}MiB"
         )
 
         train_cache = _propagate_cache(
             layer=student_layers[layer_index],
+            decoder_parent=student_decoder_parent,
+            layer_index=layer_index,
             cache=train_cache,
+            device=str(args.device),
             interp=interp,
             assignments=assignments,
             default_option=reference_option,
@@ -266,7 +347,10 @@ def main() -> None:
         if val_cache:
             val_cache = _propagate_cache(
                 layer=student_layers[layer_index],
+                decoder_parent=student_decoder_parent,
+                layer_index=layer_index,
                 cache=val_cache,
+                device=str(args.device),
                 interp=interp,
                 assignments=assignments,
                 default_option=reference_option,
@@ -274,7 +358,7 @@ def main() -> None:
 
     missing = [str(module["name"]) for module in option_db["modules"] if str(module["name"]) not in assignments]
     for module_name in missing:
-        assignments[module_name] = reference_option
+        assignments[module_name] = init_assignments.get(module_name, reference_option)
     variable_bytes = _assignment_bytes(option_db=option_db, assignments=assignments)
     output = {
         "format": RCO_ASSIGNMENT_FORMAT,
@@ -299,20 +383,6 @@ def main() -> None:
     )
 
 
-def _resolve_decoder_layers(model: Any) -> list[torch.nn.Module]:
-    for path in ("model.language_model.layers", "language_model.layers", "model.layers", "layers"):
-        current = model
-        ok = True
-        for part in path.split("."):
-            if not hasattr(current, part):
-                ok = False
-                break
-            current = getattr(current, part)
-        if ok and isinstance(current, torch.nn.ModuleList):
-            return list(current)
-    raise RuntimeError("Could not resolve decoder layers.")
-
-
 def _jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
@@ -334,97 +404,80 @@ def _modules_by_layer(modules: list[dict[str, Any]]) -> dict[int, list[str]]:
     return {layer: sorted(names) for layer, names in sorted(grouped.items())}
 
 
-def _capture_layer0_inputs(
-    *,
-    model: Any,
-    layer: torch.nn.Module,
-    batches: list[dict[str, Any]],
-    device: str,
-) -> list[dict[str, Any]]:
-    cache: list[dict[str, Any]] = []
-
-    def hook(_module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-        cache.append(
-            {
-                "args": _detach_tree(args),
-                "kwargs": _detach_tree(kwargs),
-                "attention_mask": _detach_tree(current_attention_mask),
-            }
-        )
-        raise _StopAtLayer()
-
-    handle = layer.register_forward_pre_hook(hook, with_kwargs=True)
-    try:
-        for batch in batches:
-            current_attention_mask = batch.get("attention_mask")
-            if current_attention_mask is not None:
-                current_attention_mask = current_attention_mask.to(device=device, non_blocking=True)
-            forward_kwargs = {
-                "input_ids": batch["input_ids"].to(device=device, non_blocking=True),
-                "attention_mask": current_attention_mask,
-                "use_cache": False,
-            }
-            try:
-                with torch.no_grad():
-                    model(**forward_kwargs)
-            except _StopAtLayer:
-                pass
-    finally:
-        handle.remove()
-    return cache
-
-
-def _detach_tree(value: Any) -> Any:
-    if isinstance(value, torch.Tensor):
-        return value.detach()
-    if isinstance(value, tuple):
-        return tuple(_detach_tree(item) for item in value)
-    if isinstance(value, list):
-        return [_detach_tree(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _detach_tree(item) for key, item in value.items()}
-    return value
-
-
 def _block_mse_loss(
     *,
+    teacher_decoder_parent: torch.nn.Module,
+    student_decoder_parent: torch.nn.Module,
     teacher_layer: torch.nn.Module,
     student_layer: torch.nn.Module,
-    item: dict[str, Any],
+    layer_index: int,
+    item: _LayerInputSample,
+    device: str,
 ) -> torch.Tensor:
-    args = item["args"]
-    kwargs = item["kwargs"]
     with torch.no_grad():
-        target = _first_tensor(teacher_layer(*args, **kwargs)).detach()
-    predicted = _first_tensor(student_layer(*args, **kwargs))
-    return _masked_mse(predicted.float(), target.float(), item.get("attention_mask"))
+        target = _extract_layer_hidden_state(
+            _forward_layer_sample(
+                teacher_layer,
+                item,
+                decoder_parent=teacher_decoder_parent,
+                layer_index=layer_index,
+                device=device,
+            )
+        ).detach()
+    predicted = _extract_layer_hidden_state(
+        _forward_layer_sample(
+            student_layer,
+            item,
+            decoder_parent=student_decoder_parent,
+            layer_index=layer_index,
+            device=device,
+        )
+    )
+    return _masked_mse(predicted.float(), target.float(), _sample_attention_mask(item))
 
 
 def _mean_block_mse(
     *,
     teacher_layer: torch.nn.Module,
     student_layer: torch.nn.Module,
-    cache: list[dict[str, Any]],
+    teacher_decoder_parent: torch.nn.Module,
+    student_decoder_parent: torch.nn.Module,
+    layer_index: int,
+    cache: list[_LayerInputSample],
+    device: str,
 ) -> float:
     if not cache:
         return float("nan")
     total = 0.0
     with torch.no_grad():
         for item in cache:
-            target = _first_tensor(teacher_layer(*item["args"], **item["kwargs"]))
-            predicted = _first_tensor(student_layer(*item["args"], **item["kwargs"]))
-            total += float(_masked_mse(predicted.float(), target.float(), item.get("attention_mask")).item())
+            target = _extract_layer_hidden_state(
+                _forward_layer_sample(
+                    teacher_layer,
+                    item,
+                    decoder_parent=teacher_decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+            )
+            predicted = _extract_layer_hidden_state(
+                _forward_layer_sample(
+                    student_layer,
+                    item,
+                    decoder_parent=student_decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+            )
+            total += float(_masked_mse(predicted.float(), target.float(), _sample_attention_mask(item)).item())
     return total / float(len(cache))
 
 
-def _first_tensor(output: Any) -> torch.Tensor:
-    if isinstance(output, torch.Tensor):
-        return output
-    if isinstance(output, (tuple, list)):
-        for item in output:
-            if isinstance(item, torch.Tensor):
-                return item
-    raise RuntimeError(f"Could not extract tensor hidden states from layer output {type(output)!r}.")
+def _sample_attention_mask(sample: _LayerInputSample) -> Any:
+    attention_mask = sample.kwargs.get("attention_mask")
+    if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
+        return attention_mask
+    return None
 
 
 def _masked_mse(predicted: torch.Tensor, target: torch.Tensor, attention_mask: Any) -> torch.Tensor:
@@ -443,7 +496,7 @@ def _mask_alpha_grad(*, interp: PackedOptionInterpolatedModel, module_indices: l
     interp.alpha.grad.mul_(mask)
 
 
-def _round_layer_with_remaining_budget(
+def _round_layer_assignment(
     *,
     option_db: dict[str, Any],
     option_names: list[str],
@@ -452,22 +505,36 @@ def _round_layer_with_remaining_budget(
     assignments_so_far: dict[str, str],
     target_variable_bytes: int,
     byte_granularity: int,
+    layer_budget_bytes: int | None = None,
 ) -> dict[str, str]:
     modules_by_name = {str(module["name"]): module for module in option_db["modules"]}
-    used = _assignment_bytes(option_db=option_db, assignments=assignments_so_far)
-    remaining_modules = [
-        str(module["name"])
-        for module in option_db["modules"]
-        if str(module["name"]) not in assignments_so_far and str(module["name"]) not in set(layer_modules)
-    ]
-    min_future = sum(
+    if layer_budget_bytes is None:
+        used = _assignment_bytes(option_db=option_db, assignments=assignments_so_far)
+        remaining_modules = [
+            str(module["name"])
+            for module in option_db["modules"]
+            if str(module["name"]) not in assignments_so_far and str(module["name"]) not in set(layer_modules)
+        ]
+        min_future = sum(
+            min(int(modules_by_name[name]["costs"][option]) for option in option_names)
+            for name in remaining_modules
+        )
+        layer_budget = int(target_variable_bytes) - int(used) - int(min_future)
+    else:
+        layer_budget = int(layer_budget_bytes)
+    min_current = sum(
         min(int(modules_by_name[name]["costs"][option]) for option in option_names)
-        for name in remaining_modules
+        for name in layer_modules
     )
-    layer_budget = int(target_variable_bytes) - int(used) - int(min_future)
+    if layer_budget < min_current:
+        log.info(
+            "RCO block-MSE: layer budget below current minimum; "
+            f"raising {layer_budget} -> {min_current}"
+        )
+        layer_budget = int(min_current)
     if layer_budget < 0:
         raise RuntimeError(
-            f"No feasible budget before layer: used={used}, min_future={min_future}, target={target_variable_bytes}"
+            f"No feasible budget before layer: layer_budget={layer_budget}, target={target_variable_bytes}"
         )
     states: dict[int, tuple[float, tuple[str, ...], int]] = {0: (0.0, (), 0)}
     for module_name in layer_modules:
@@ -514,34 +581,111 @@ def _assignment_bytes(*, option_db: dict[str, Any], assignments: dict[str, str])
     return sum(int(modules_by_name[name]["costs"][option]) for name, option in assignments.items())
 
 
+def _layer_budget_targets_from_init(
+    *,
+    option_db: dict[str, Any],
+    init_assignments: dict[str, str],
+    layer_to_modules: dict[int, list[str]],
+) -> dict[int, int]:
+    if not init_assignments:
+        return {}
+    modules_by_name = {str(module["name"]): module for module in option_db["modules"]}
+    targets: dict[int, int] = {}
+    for layer_index, module_names in layer_to_modules.items():
+        total = 0
+        for module_name in module_names:
+            option_name = init_assignments.get(module_name)
+            if option_name is None:
+                return {}
+            total += int(modules_by_name[module_name]["costs"][option_name])
+        targets[int(layer_index)] = int(total)
+    return targets
+
+
+def _layer_budget_targets_by_capacity(
+    *,
+    option_db: dict[str, Any],
+    option_names: list[str],
+    layer_to_modules: dict[int, list[str]],
+    target_variable_bytes: int,
+) -> dict[int, int]:
+    modules_by_name = {str(module["name"]): module for module in option_db["modules"]}
+    min_by_layer: dict[int, int] = {}
+    capacity_by_layer: dict[int, int] = {}
+    for layer_index, module_names in layer_to_modules.items():
+        layer_min = 0
+        layer_max = 0
+        for module_name in module_names:
+            costs = [int(modules_by_name[module_name]["costs"][option]) for option in option_names]
+            layer_min += min(costs)
+            layer_max += max(costs)
+        min_by_layer[int(layer_index)] = int(layer_min)
+        capacity_by_layer[int(layer_index)] = int(max(0, layer_max - layer_min))
+
+    total_min = sum(min_by_layer.values())
+    total_capacity = sum(capacity_by_layer.values())
+    if total_capacity <= 0:
+        return dict(min_by_layer)
+    extra = min(max(int(target_variable_bytes) - int(total_min), 0), int(total_capacity))
+    targets: dict[int, int] = {}
+    assigned_extra = 0
+    layers = sorted(min_by_layer)
+    for offset, layer_index in enumerate(layers):
+        if offset == len(layers) - 1:
+            layer_extra = int(extra) - int(assigned_extra)
+        else:
+            layer_extra = int(round(float(extra) * float(capacity_by_layer[layer_index]) / float(total_capacity)))
+            layer_extra = min(max(0, int(layer_extra)), int(capacity_by_layer[layer_index]))
+            assigned_extra += int(layer_extra)
+        layer_extra = min(max(0, int(layer_extra)), int(capacity_by_layer[layer_index]))
+        targets[int(layer_index)] = int(min_by_layer[layer_index]) + max(0, int(layer_extra))
+    return targets
+
+
 def _propagate_cache(
     *,
     layer: torch.nn.Module,
-    cache: list[dict[str, Any]],
+    decoder_parent: torch.nn.Module,
+    layer_index: int,
+    cache: list[_LayerInputSample],
+    device: str,
     interp: PackedOptionInterpolatedModel,
     assignments: dict[str, str],
     default_option: str,
-) -> list[dict[str, Any]]:
+) -> list[_LayerInputSample]:
     full_assignments = {
         module_name: assignments.get(module_name, default_option)
         for module_name in interp.module_names
     }
     interp.set_probs_override(_assignment_one_hot(interp=interp, assignments=full_assignments))
-    next_cache: list[dict[str, Any]] = []
+    next_cache: list[_LayerInputSample] = []
     try:
         with torch.no_grad():
             for item in cache:
-                output = _first_tensor(layer(*item["args"], **item["kwargs"])).detach()
-                args = item["args"]
-                if not isinstance(args, tuple) or not args:
-                    raise RuntimeError("Layer cache args must be a non-empty tuple.")
-                next_args = (output,) + tuple(args[1:])
+                output, updated_kwargs = _forward_layer_sample_with_kwargs(
+                    layer,
+                    item,
+                    decoder_parent=decoder_parent,
+                    layer_index=layer_index,
+                    device=device,
+                )
+                hidden_state = _extract_layer_hidden_state(output)
+                cached_hidden = _detach_cache_value(hidden_state, cache_device="cpu")
+                if not isinstance(cached_hidden, torch.Tensor):
+                    raise RuntimeError("RCO block-MSE could not cache propagated hidden_states.")
                 next_cache.append(
-                    {
-                        "args": _detach_tree(next_args),
-                        "kwargs": item["kwargs"],
-                        "attention_mask": item.get("attention_mask"),
-                    }
+                    _LayerInputSample(
+                        hidden_state=cached_hidden,
+                        args_tail=item.args_tail,
+                        kwargs=_cache_updated_layer_kwargs(
+                            original=item.kwargs,
+                            updated=updated_kwargs,
+                            cache_device="cpu",
+                        ),
+                        position_embeddings_by_type=item.position_embeddings_by_type,
+                        attention_mask_by_type=item.attention_mask_by_type,
+                        per_layer_inputs=item.per_layer_inputs,
+                    )
                 )
     finally:
         interp.clear_probs_override()

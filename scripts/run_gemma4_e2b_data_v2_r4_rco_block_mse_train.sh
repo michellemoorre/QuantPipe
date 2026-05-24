@@ -132,8 +132,10 @@ echo "RCO block-MSE: optimize sequential blocks"
   --val-max-batches "${RCO_VAL_MAX_BATCHES:-16}" \
   --log-interval "${RCO_LOG_INTERVAL:-20}" \
   --byte-granularity "${RCO_BYTE_GRANULARITY:-65536}" \
+  --budget-mode "${RCO_BUDGET_MODE:-capacity_cumulative}" \
+  --layer-budget-slack-bytes "${RCO_LAYER_BUDGET_SLACK_BYTES:-0}" \
   --layer-start "${RCO_LAYER_START:-0}" \
-  --layer-end "${RCO_LAYER_END:-42}" \
+  --layer-end "${RCO_LAYER_END:-35}" \
   --output "${ASSIGNMENT_JSON}"
 
 echo "RCO block-MSE: materialize checkpoint"
