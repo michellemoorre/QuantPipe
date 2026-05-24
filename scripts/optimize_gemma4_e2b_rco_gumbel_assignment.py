@@ -43,6 +43,13 @@ def main() -> None:
     parser.add_argument("--val-data", type=Path)
     parser.add_argument("--val-samples", type=int, default=128)
     parser.add_argument("--seq-len", type=int, default=512)
+    parser.add_argument("--train-format", choices=("plain", "chat_template"), default="plain")
+    parser.add_argument("--train-chat-role", default="user")
+    parser.add_argument("--train-chat-content-format", default="text")
+    parser.add_argument("--train-chat-parse-role-prefixes", action="store_true")
+    parser.add_argument("--train-chat-add-generation-prompt", action="store_true")
+    parser.add_argument("--train-chat-enable-thinking", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--train-chat-preserve-baked", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--lr", type=float, default=0.05)
@@ -168,26 +175,20 @@ def main() -> None:
         )
         teacher.eval()
         teacher.requires_grad_(False)
-        data_cfg = {
-            "dataset": "json",
-            "split": "train",
-            "data_files": [str(args.train_data)],
-            "n_samples": int(args.train_samples),
-            "seq_len": int(args.seq_len),
-            "sample_mode": "row_views",
-            "format": "plain",
-        }
+        data_cfg = _build_train_data_cfg(
+            data_path=args.train_data,
+            n_samples=int(args.train_samples),
+            seq_len=int(args.seq_len),
+            args=args,
+        )
         train_batches, snapshot = load_token_batches(data_cfg=data_cfg, tokenizer=tokenizer, seed=int(args.seed))
         if args.val_data is not None:
-            val_cfg = {
-                "dataset": "json",
-                "split": "train",
-                "data_files": [str(args.val_data)],
-                "n_samples": int(args.val_samples),
-                "seq_len": int(args.seq_len),
-                "sample_mode": "row_views",
-                "format": "plain",
-            }
+            val_cfg = _build_train_data_cfg(
+                data_path=args.val_data,
+                n_samples=int(args.val_samples),
+                seq_len=int(args.seq_len),
+                args=args,
+            )
             val_batches, val_snapshot = load_token_batches(
                 data_cfg=val_cfg,
                 tokenizer=tokenizer,
@@ -202,6 +203,14 @@ def main() -> None:
         log.info(
             f"RCO Gumbel: val batches={len(val_batches)} "
             f"samples={args.val_samples} seq_len={args.seq_len}"
+        )
+    if str(args.train_objective) == "plain_kl":
+        log.info(
+            f"RCO Gumbel: train_format={args.train_format} "
+            f"parse_role_prefixes={bool(args.train_chat_parse_role_prefixes)} "
+            f"add_generation_prompt={bool(args.train_chat_add_generation_prompt)} "
+            f"enable_thinking={bool(args.train_chat_enable_thinking)} "
+            f"preserve_baked={bool(args.train_chat_preserve_baked)}"
         )
     log.info(
         f"RCO Gumbel: target_variable={target_variable_bytes} "
@@ -331,6 +340,34 @@ def _load_model_and_tokenizer(*, model_id: str, dtype: torch.dtype, device: str)
     )
     model.to(device)
     return model, bundle["tokenizer"]
+
+
+def _build_train_data_cfg(
+    *,
+    data_path: Path,
+    n_samples: int,
+    seq_len: int,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    data_cfg: dict[str, object] = {
+        "dataset": "json",
+        "split": "train",
+        "data_files": [str(data_path)],
+        "n_samples": int(n_samples),
+        "seq_len": int(seq_len),
+        "sample_mode": "row_views",
+        "format": str(args.train_format),
+    }
+    if str(args.train_format) == "chat_template":
+        data_cfg["chat_template"] = {
+            "role": str(args.train_chat_role),
+            "content_format": str(args.train_chat_content_format),
+            "parse_role_prefixes": bool(args.train_chat_parse_role_prefixes),
+            "add_generation_prompt": bool(args.train_chat_add_generation_prompt),
+            "enable_thinking": bool(args.train_chat_enable_thinking),
+            "preserve_baked_chat": bool(args.train_chat_preserve_baked),
+        }
+    return data_cfg
 
 
 def _resolve_target_variable_bytes(

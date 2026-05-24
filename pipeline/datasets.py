@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import random
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -510,6 +511,8 @@ def _format_text_for_encoding(
         return text
     if spec.text_format != "chat_template":
         raise ValueError(f"Unsupported data.format: {spec.text_format!r}")
+    if bool(spec.chat_template.get("preserve_baked_chat", True)) and _looks_like_baked_chat(text):
+        return text
 
     template_owner = _resolve_chat_template_owner(tokenizer=tokenizer, processor=processor)
     messages = _build_chat_messages(text=text, chat_cfg=spec.chat_template)
@@ -542,7 +545,16 @@ def _resolve_chat_template_owner(*, tokenizer: Any, processor: Any | None) -> An
     )
 
 
+def _looks_like_baked_chat(text: str) -> bool:
+    return "<|turn>" in text or "<start_of_turn>" in text or "<bos><|turn>" in text
+
+
 def _build_chat_messages(text: str, chat_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    if bool(chat_cfg.get("parse_role_prefixes", False)):
+        messages = _parse_role_prefixed_messages(text=text, chat_cfg=chat_cfg)
+        if messages:
+            return messages
+
     messages: list[dict[str, Any]] = []
     system_prompt = chat_cfg.get("system")
     if system_prompt is not None:
@@ -558,6 +570,68 @@ def _build_chat_messages(text: str, chat_cfg: dict[str, Any]) -> list[dict[str, 
             "content": _format_chat_content(text, chat_cfg),
         }
     )
+    return messages
+
+
+_ROLE_PREFIX_RE = re.compile(
+    r"^\s*(system|user|assistant|model|completion|response)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_role_prefixed_messages(text: str, chat_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    current_role: str | None = None
+    current_lines: list[str] = []
+
+    def flush_current() -> None:
+        nonlocal current_role, current_lines
+        if current_role is None:
+            current_lines = []
+            return
+        content = "\n".join(current_lines).strip()
+        if content:
+            messages.append(
+                {
+                    "role": current_role,
+                    "content": _format_chat_content(content, chat_cfg),
+                }
+            )
+        current_role = None
+        current_lines = []
+
+    for line in text.splitlines():
+        match = _ROLE_PREFIX_RE.match(line)
+        if match is None:
+            if current_role is not None:
+                current_lines.append(line)
+            continue
+
+        raw_role = match.group(1).lower()
+        role = {
+            "model": "assistant",
+            "completion": "assistant",
+            "response": "assistant",
+        }.get(raw_role, raw_role)
+        flush_current()
+        current_role = role
+        current_lines = [match.group(2)]
+
+    flush_current()
+    if not messages:
+        return []
+    if not any(message["role"] == "user" for message in messages):
+        return []
+
+    system_prompt = chat_cfg.get("system")
+    if system_prompt is not None and messages[0]["role"] != "system":
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": _format_chat_content(str(system_prompt), chat_cfg),
+            },
+        )
     return messages
 
 

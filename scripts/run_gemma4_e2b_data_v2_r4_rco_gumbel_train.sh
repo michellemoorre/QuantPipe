@@ -68,6 +68,31 @@ elif [ -n "${RCO_TARGET_TOTAL_BYTES:-}" ]; then
   TARGET_ARGS=(--target-total-bytes "${RCO_TARGET_TOTAL_BYTES}")
 fi
 
+TRAIN_FORMAT="${RCO_TRAIN_FORMAT:-plain}"
+TRAIN_CHAT_ARGS=(--train-format "${TRAIN_FORMAT}")
+if [ "${TRAIN_FORMAT}" = "chat_template" ]; then
+  TRAIN_CHAT_ARGS+=(
+    --train-chat-role "${RCO_TRAIN_CHAT_ROLE:-user}"
+    --train-chat-content-format "${RCO_TRAIN_CHAT_CONTENT_FORMAT:-text}"
+  )
+  if [ "${RCO_TRAIN_CHAT_PARSE_ROLE_PREFIXES:-0}" = "1" ]; then
+    TRAIN_CHAT_ARGS+=(--train-chat-parse-role-prefixes)
+  fi
+  if [ "${RCO_TRAIN_CHAT_ADD_GENERATION_PROMPT:-0}" = "1" ]; then
+    TRAIN_CHAT_ARGS+=(--train-chat-add-generation-prompt)
+  fi
+  if [ "${RCO_TRAIN_CHAT_ENABLE_THINKING:-0}" = "1" ]; then
+    TRAIN_CHAT_ARGS+=(--train-chat-enable-thinking)
+  else
+    TRAIN_CHAT_ARGS+=(--no-train-chat-enable-thinking)
+  fi
+  if [ "${RCO_TRAIN_CHAT_PRESERVE_BAKED:-1}" = "1" ]; then
+    TRAIN_CHAT_ARGS+=(--train-chat-preserve-baked)
+  else
+    TRAIN_CHAT_ARGS+=(--no-train-chat-preserve-baked)
+  fi
+fi
+
 echo "RCO train: build DP init assignment"
 "${PYTHON_BIN}" scripts/search_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
@@ -92,6 +117,7 @@ echo "RCO train: optimize logits with projected Gumbel"
   --val-data "${RCO_VAL_DATA:-${DATA_ROOT}/train/T_val512_2048.jsonl}" \
   --val-samples "${RCO_VAL_SAMPLES:-128}" \
   --seq-len "${RCO_SEQ_LEN:-512}" \
+  "${TRAIN_CHAT_ARGS[@]}" \
   --batch-size "${RCO_BATCH_SIZE:-1}" \
   --steps "${RCO_STEPS:-1000}" \
   --lr "${RCO_LR:-0.02}" \
