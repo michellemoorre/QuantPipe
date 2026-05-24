@@ -297,7 +297,7 @@ def main() -> None:
 
         target_cumulative_bytes += int(layer_budget_targets.get(layer_index, 0))
         layer_budget_bytes: int | None = None
-        if str(args.budget_mode) == "init_cumulative" and layer_budget_targets:
+        if str(args.budget_mode) in {"capacity_cumulative", "init_cumulative"} and layer_budget_targets:
             layer_budget_bytes = (
                 int(target_cumulative_bytes)
                 - _assignment_bytes(option_db=option_db, assignments=assignments)
