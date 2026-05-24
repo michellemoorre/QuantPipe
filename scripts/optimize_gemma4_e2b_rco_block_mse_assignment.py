@@ -29,7 +29,7 @@ from scripts.optimize_gemma4_e2b_rco_gumbel_assignment import (
 )
 
 
-_LAYER_RE = re.compile(r"(?:^|\\.)layers\\.(\\d+)\\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 class _StopAtLayer(RuntimeError):
@@ -289,7 +289,7 @@ def main() -> None:
         "history": history,
         "data_snapshot": train_snapshot,
         "val_data_snapshot": val_snapshot,
-        "config": vars(args),
+        "config": _jsonable(vars(args)),
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -311,6 +311,16 @@ def _resolve_decoder_layers(model: Any) -> list[torch.nn.Module]:
         if ok and isinstance(current, torch.nn.ModuleList):
             return list(current)
     raise RuntimeError("Could not resolve decoder layers.")
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
 
 
 def _modules_by_layer(modules: list[dict[str, Any]]) -> dict[int, list[str]]:
