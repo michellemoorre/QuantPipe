@@ -155,6 +155,12 @@ def run_distribution_proxy_eval(
         else:
             log.info("dist proxy teacher cache ignored: prompt count mismatch")
 
+    if not teacher_cache_hit and bool(teacher_cache_cfg.get("require_hit", False)):
+        raise RuntimeError(
+            "distribution_proxy teacher cache miss with teacher_cache.require_hit=true: "
+            f"path={teacher_cache_path}"
+        )
+
     teacher_loader_cls = None
     teacher_model = None
     used_token = None
@@ -326,13 +332,14 @@ def _resolve_teacher_cache_config(raw: Any) -> dict[str, Any]:
         raw = {"enabled": raw}
     if not isinstance(raw, dict):
         raise ValueError("distribution_proxy teacher_cache must be a mapping or bool.")
-    known = {"enabled", "dir"}
+    known = {"enabled", "dir", "require_hit"}
     unknown = sorted(set(raw) - known)
     if unknown:
         raise ValueError(f"Unknown distribution_proxy teacher_cache keys: {unknown}")
     return {
         "enabled": bool(raw.get("enabled", True)),
         "dir": str(raw.get("dir") or DEFAULT_TEACHER_CACHE_DIR),
+        "require_hit": bool(raw.get("require_hit", False)),
     }
 
 
@@ -430,6 +437,7 @@ def _teacher_cache_result_meta(
 ) -> dict[str, Any]:
     return {
         "enabled": bool(cache_cfg.get("enabled", True)),
+        "require_hit": bool(cache_cfg.get("require_hit", False)),
         "hit": bool(hit),
         "path": str(cache_path) if cache_path is not None else None,
         "key": cache_key,

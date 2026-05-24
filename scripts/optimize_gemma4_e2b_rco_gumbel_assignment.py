@@ -55,6 +55,12 @@ def main() -> None:
     parser.add_argument("--val-max-batches", type=int, default=32)
     parser.add_argument("--save-interval", type=int, default=50)
     parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--dist-proxy-profile", default=None)
+    parser.add_argument("--dist-proxy-prompt-dir", type=Path)
+    parser.add_argument("--dist-proxy-cache-dir", type=Path)
+    parser.add_argument("--dist-proxy-interval", type=int, default=0)
+    parser.add_argument("--dist-proxy-limit", type=int, default=0)
+    parser.add_argument("--dist-proxy-output-dir", type=Path)
     parser.add_argument("--init-assignment", type=Path)
     parser.add_argument("--init-strength", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=123)
@@ -179,6 +185,37 @@ def main() -> None:
         save_interval=int(args.save_interval),
         seed=int(args.seed),
     )
+    dist_proxy_config = None
+    if int(args.dist_proxy_interval) > 0:
+        if args.dist_proxy_profile is None:
+            raise SystemExit("--dist-proxy-profile is required when --dist-proxy-interval > 0")
+        data_cfg = {
+            "enable_thinking": False,
+        }
+        if args.dist_proxy_prompt_dir is not None:
+            data_cfg["prompt_dir"] = str(args.dist_proxy_prompt_dir)
+        if int(args.dist_proxy_limit) > 0:
+            data_cfg["limit"] = int(args.dist_proxy_limit)
+        teacher_cache_cfg = {
+            "enabled": True,
+            "require_hit": True,
+        }
+        if args.dist_proxy_cache_dir is not None:
+            teacher_cache_cfg["dir"] = str(args.dist_proxy_cache_dir)
+        dist_proxy_config = {
+            "profile": str(args.dist_proxy_profile),
+            "data": data_cfg,
+            "teacher_cache": teacher_cache_cfg,
+            "teacher": {
+                "hf_id": str(args.model),
+                "dtype": str(args.dtype),
+                "device": str(args.device),
+            },
+        }
+        log.info(
+            f"RCO Gumbel: dist-proxy profile={args.dist_proxy_profile} "
+            f"interval={args.dist_proxy_interval} limit={args.dist_proxy_limit or 'all'}"
+        )
     checkpoint_callback = None
     if args.checkpoint_dir is not None:
         args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -194,6 +231,8 @@ def main() -> None:
                 "data_snapshot": snapshot,
                 "val_data_snapshot": val_snapshot,
                 "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
+                "dist_proxy_eval": dist_proxy_config,
+                "dist_proxy_interval": int(args.dist_proxy_interval),
                 **payload,
             }
             latest_path = args.checkpoint_dir / "latest_assignment.json"
@@ -210,6 +249,11 @@ def main() -> None:
         config=config,
         device=str(args.device),
         val_batches=val_batches,
+        tokenizer=tokenizer,
+        processor=None,
+        dist_proxy_config=dist_proxy_config,
+        dist_proxy_interval=int(args.dist_proxy_interval),
+        dist_proxy_output_dir=args.dist_proxy_output_dir,
         checkpoint_callback=checkpoint_callback,
     )
     output = {
@@ -223,6 +267,8 @@ def main() -> None:
         "val_data_snapshot": val_snapshot,
         "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
         "init_option_counts": init_payload.get("option_counts") if isinstance(init_payload, dict) else None,
+        "dist_proxy_eval": dist_proxy_config,
+        "dist_proxy_interval": int(args.dist_proxy_interval),
         **payload,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

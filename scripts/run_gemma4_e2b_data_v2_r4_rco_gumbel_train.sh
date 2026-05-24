@@ -44,6 +44,7 @@ OPTION_DB="${RCO_ROOT}/gemma4_e2b_r4_w2_k2_k3_w4_option_db.json"
 INIT_ASSIGNMENT_JSON="${ARTIFACT_DIR}/rco_search/init_dp_assignment.json"
 ASSIGNMENT_JSON="${ARTIFACT_DIR}/rco_search/assignment.json"
 CHECKPOINT_DIR="${ARTIFACT_DIR}/rco_search/checkpoints"
+DIST_PROXY_DIR="${ARTIFACT_DIR}/rco_search/dist_proxy"
 MATERIALIZED_CHECKPOINT="${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint/hybrid_checkpoint.gguf"
 MATERIALIZE_SUMMARY="${ARTIFACT_DIR}/rco_materialize/summary.json"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
@@ -98,6 +99,12 @@ echo "RCO train: optimize logits with projected Gumbel"
   --batches-per-step "${RCO_BATCHES_PER_STEP:-2}" \
   --val-interval "${RCO_VAL_INTERVAL:-50}" \
   --val-max-batches "${RCO_VAL_MAX_BATCHES:-32}" \
+  --dist-proxy-profile "${RCO_DIST_PROXY_PROFILE:-e2b_standard}" \
+  --dist-proxy-prompt-dir "${RCO_DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}" \
+  --dist-proxy-cache-dir "${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}" \
+  --dist-proxy-interval "${RCO_DIST_PROXY_INTERVAL:-100}" \
+  --dist-proxy-limit "${RCO_DIST_PROXY_LIMIT:-0}" \
+  --dist-proxy-output-dir "${DIST_PROXY_DIR}" \
   --save-interval "${RCO_SAVE_INTERVAL:-50}" \
   --log-interval "${RCO_LOG_INTERVAL:-10}" \
   --checkpoint-dir "${CHECKPOINT_DIR}" \

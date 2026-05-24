@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import json
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -212,6 +213,11 @@ def optimize_projected_gumbel_bank(
     config: RcoGumbelConfig,
     device: str,
     val_batches: list[dict[str, Any]] | None = None,
+    tokenizer: Any | None = None,
+    processor: Any | None = None,
+    dist_proxy_config: dict[str, Any] | None = None,
+    dist_proxy_interval: int = 0,
+    dist_proxy_output_dir: Path | None = None,
     checkpoint_callback: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     torch.manual_seed(int(config.seed))
@@ -311,6 +317,27 @@ def optimize_projected_gumbel_bank(
                     device=device,
                 )
             )
+        should_dist_proxy = (
+            dist_proxy_config is not None
+            and int(dist_proxy_interval) > 0
+            and should_validate
+            and (step == 0 or step == int(config.steps) - 1 or step % int(dist_proxy_interval) == 0)
+        )
+        if should_dist_proxy:
+            entry.update(
+                _dist_proxy_metrics(
+                    interp=interp,
+                    tokenizer=tokenizer,
+                    processor=processor,
+                    config=dist_proxy_config or {},
+                    device=device,
+                    seed=int(config.seed),
+                    step=step,
+                    output_dir=dist_proxy_output_dir,
+                    target_variable_bytes=int(config.target_variable_bytes),
+                    byte_granularity=int(config.round_granularity_bytes),
+                )
+            )
         if step == 0 or step == int(config.steps) - 1 or step % int(config.log_interval) == 0:
             elapsed = time.time() - start_time
             steps_done = step + 1
@@ -322,6 +349,13 @@ def optimize_projected_gumbel_bank(
                     f" val_round={entry['val_rounded_kl']:.6f}"
                     f" round={entry['rounded_counts']}"
                 )
+            dist_proxy_text = ""
+            if "dist_proxy_kl_mean" in entry:
+                dist_proxy_text = (
+                    f" dist_proxy={entry['dist_proxy_kl_mean']:.6f}"
+                    f"/{entry['dist_proxy_kl_p95']:.6f}"
+                    f" top1={entry['dist_proxy_top1_agree']:.6f}"
+                )
             log.info(
                 f"[RCO {step:04d}] KL={entry['loss']:.6f} "
                 f"Ebytes={entry['expected_variable_mib']:.1f}MiB "
@@ -329,7 +363,8 @@ def optimize_projected_gumbel_bank(
                 f"tau={tau:.4f} ent={entropy:.3f} "
                 f"decided={entry['n_decided']}/{interp.n_groups} "
                 f"argmax={entry['argmax_counts']} hard={entry['hard_sample_counts']} "
-                f"grad={grad_norm:.4f}{val_text} ETA={int(eta // 60)}m{int(eta % 60):02d}s"
+                f"grad={grad_norm:.4f}{val_text}{dist_proxy_text} "
+                f"ETA={int(eta // 60)}m{int(eta % 60):02d}s"
             )
         if checkpoint_callback is not None and int(config.save_interval) > 0 and (
             step == 0 or step == int(config.steps) - 1 or step % int(config.save_interval) == 0
@@ -428,6 +463,87 @@ def _validation_metrics(
         "val_rounded_kl": float(rounded_kl),
         "rounded_variable_mib": float(rounded_payload["variable_bytes"]) / 1048576.0,
         "rounded_counts": dict(sorted(Counter(rounded_payload["assignments"].values()).items())),
+    }
+
+
+def _dist_proxy_metrics(
+    *,
+    interp: PackedOptionInterpolatedModel,
+    tokenizer: Any | None,
+    processor: Any | None,
+    config: dict[str, Any],
+    device: str,
+    seed: int,
+    step: int,
+    output_dir: Path | None,
+    target_variable_bytes: int,
+    byte_granularity: int,
+) -> dict[str, Any]:
+    if tokenizer is None:
+        raise ValueError("RCO dist-proxy eval requires a tokenizer.")
+    from pipeline.evaluation.distribution_proxy import run_distribution_proxy_eval
+
+    rounded_payload = round_probabilities_with_budget(
+        option_db=interp.option_db,
+        probabilities=interp.prob_dict(),
+        option_names=interp.option_names,
+        target_variable_bytes=int(target_variable_bytes),
+        byte_granularity=int(byte_granularity),
+    )
+    rounded_probs = _assignment_one_hot(interp=interp, assignments=rounded_payload["assignments"])
+    interp.set_probs_override(rounded_probs)
+    try:
+        results = run_distribution_proxy_eval(
+            candidate_model=interp.model,
+            tokenizer=tokenizer,
+            processor=processor,
+            config=config,
+            device=device,
+            seed=seed,
+        )
+    finally:
+        interp.clear_probs_override()
+
+    if output_dir is not None:
+        step_dir = Path(output_dir) / f"step_{int(step):05d}"
+        step_dir.mkdir(parents=True, exist_ok=True)
+        (step_dir / "dist_proxy_results.json").write_text(
+            json.dumps(results["results"], indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (step_dir / "dist_proxy_by_slice.json").write_text(
+            json.dumps(results["results"]["by_slice"], indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (step_dir / "metrics.json").write_text(
+            json.dumps(results["metrics"], indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        with (step_dir / "per_prompt_summary.jsonl").open("w", encoding="utf-8") as handle:
+            for item in results["per_prompt"]:
+                handle.write(json.dumps(item, sort_keys=True) + "\n")
+
+    overall = results["results"]["overall"]
+    by_slice = results["results"]["by_slice"]
+    log.info(
+        f"RCO dist-proxy step={step}: kl={float(overall.get('kl_mean', 0.0)):.6f}"
+        f"/{float(overall.get('kl_p95', 0.0)):.6f} "
+        f"top1={float(overall.get('top1_agree', 0.0)):.6f} "
+        f"counts={rounded_payload['option_counts']}"
+    )
+    return {
+        "dist_proxy_step": int(step),
+        "dist_proxy_kl_mean": float(overall.get("kl_mean", 0.0)),
+        "dist_proxy_kl_p95": float(overall.get("kl_p95", 0.0)),
+        "dist_proxy_top1_agree": float(overall.get("top1_agree", 0.0)),
+        "dist_proxy_confident_flip_rate": float(overall.get("confident_flip_rate", 0.0)),
+        "dist_proxy_bf16_path_nll_gap": float(overall.get("bf16_path_nll_gap", 0.0)),
+        "dist_proxy_n_prompts": int(overall.get("n_prompts", 0)),
+        "dist_proxy_counts": dict(sorted(rounded_payload["option_counts"].items())),
+        "dist_proxy_by_slice_kl_mean": {
+            str(name): float(item.get("kl_mean", 0.0))
+            for name, item in sorted(by_slice.items())
+        },
     }
 
 
