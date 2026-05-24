@@ -14,6 +14,7 @@ export TORSIONQUANT_RUNS_ROOT="${TORSIONQUANT_RUNS_ROOT:-${DEFAULT_RUNS_ROOT}}"
 DATA_ROOT="${DATA_ROOT:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_data_v2_r4}"
 CONFIG_DIR="${CONFIG_DIR:-${DATA_ROOT}/tied_embed_aqlm_head_hessian_configs_r4}"
 DIST_PROXY_PROMPT_DIR="${DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}"
+OBJECTIVE_TEXT_FILE="${OBJECTIVE_TEXT_FILE:-${DATA_ROOT}/train/T_train1024_5120.jsonl}"
 mkdir -p "${CONFIG_DIR}"
 
 case "${CANDIDATE}" in
@@ -38,6 +39,10 @@ esac
 
 if [ ! -f "${DIST_PROXY_PROMPT_DIR}/standard.jsonl" ]; then
   echo "Missing dist proxy standard prompts: ${DIST_PROXY_PROMPT_DIR}/standard.jsonl" >&2
+  exit 1
+fi
+if [ ! -f "${OBJECTIVE_TEXT_FILE}" ]; then
+  echo "Missing objective text/input-id file: ${OBJECTIVE_TEXT_FILE}" >&2
   exit 1
 fi
 
@@ -99,7 +104,8 @@ ple_aqlm_coding:
     objective_metric_eig_floor: 0.0
     objective_metric_eig_ceil: 0.0
     objective_metric_identity_mix: 0.0
-    objective_weight_profile: e2b_smoke
+    objective_weight_text_file: ${OBJECTIVE_TEXT_FILE}
+    objective_weight_profile: r4_train
     objective_weight_max_records: 512
     objective_weight_max_batches: 8
     objective_weight_seq_len: 512
@@ -129,6 +135,7 @@ cat <<EOF
 Running tied embed/head AQLM head-Hessian candidate ${CANDIDATE}:
   K=${NUM_CODES} stages=${STAGES} group_size=8 rho=${RHO}
   metric=head-only XTX at lm_head input, input metric disabled
+  objective_text_file=${OBJECTIVE_TEXT_FILE}
   config=${CONFIG_PATH}
 EOF
 exec bash scripts/run_thestage_pipeline.sh "${CONFIG_PATH}" --force
