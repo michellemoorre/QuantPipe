@@ -44,6 +44,43 @@ def test_rco_option_db_materializes_selected_modules(tmp_path):
     assert summary["breakdown"]["dense_state_bytes"] > 0
 
 
+def test_rco_option_db_excludes_fixed_quantized_modules_from_bank(tmp_path):
+    w2 = tmp_path / "w2.pt"
+    w3 = tmp_path / "w3.pt"
+    template = tmp_path / "template.pt"
+    _write_fake_checkpoint(w2, n_bit=2, scale=0.25, include_embed=True)
+    _write_fake_checkpoint(w3, n_bit=3, scale=0.5, include_embed=True)
+    _write_fake_checkpoint(template, n_bit=3, scale=0.5, dense_value=3.0, include_embed=True)
+
+    manifest = build_option_db_manifest(
+        options={"w2": w2, "w3": w3},
+        template_option="w3",
+        template_checkpoint=template,
+        exclude_module_names={"model.language_model.embed_tokens"},
+    )
+
+    assert "model.language_model.embed_tokens" not in {module["name"] for module in manifest["modules"]}
+    assert manifest["excluded_quantized_modules"] == ["model.language_model.embed_tokens"]
+
+    assignment = {
+        "assignments": {
+            "model.layers.0.mlp.down_proj": "w2",
+            "model.layers.0.self_attn.q_proj": "w3",
+        }
+    }
+    output = tmp_path / "rco.pt"
+    summary = materialize_assignment(
+        option_db=manifest,
+        assignment_payload=assignment,
+        output_path=output,
+    )
+
+    payload = torch.load(output, map_location="cpu", weights_only=False)
+    assert "model.language_model.embed_tokens" in payload["quantized_modules"]
+    assert summary["fixed_quantized_module_count"] == 1
+    assert summary["option_counts"] == {"w2": 1, "w3": 1}
+
+
 def test_rco_assignment_dp_respects_actual_byte_budget():
     modules = [
         {"name": "a", "costs": {"cheap": 10, "good": 20}},
@@ -96,11 +133,14 @@ def _write_fake_checkpoint(
     n_bit: int,
     scale: float,
     dense_value: float = 1.0,
+    include_embed: bool = False,
 ) -> None:
     modules = {
         "model.layers.0.mlp.down_proj": _fake_module_payload(n_bit=n_bit, scale=scale),
         "model.layers.0.self_attn.q_proj": _fake_module_payload(n_bit=n_bit, scale=scale * 2.0),
     }
+    if include_embed:
+        modules["model.language_model.embed_tokens"] = _fake_module_payload(n_bit=n_bit, scale=scale * 3.0)
     payload = {
         "format": "torsionquant_hybrid_checkpoint_v1",
         "model_id": "fake",

@@ -27,6 +27,12 @@ def main() -> None:
         help="Checkpoint whose dense/PLE/fixed payload is preserved during materialization.",
     )
     parser.add_argument("--target-total-bytes", type=int)
+    parser.add_argument(
+        "--exclude-module",
+        action="append",
+        default=[],
+        help="Quantized module to keep fixed from the template checkpoint instead of exposing to RCO.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -36,6 +42,7 @@ def main() -> None:
         template_option=str(args.template_option),
         template_checkpoint=args.template_checkpoint,
         target_total_bytes=args.target_total_bytes,
+        exclude_module_names=set(str(name) for name in args.exclude_module),
         output_path=args.output,
     )
     print(json.dumps(manifest["summary"], indent=2, sort_keys=True))

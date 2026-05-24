@@ -50,6 +50,16 @@ MATERIALIZE_SUMMARY="${ARTIFACT_DIR}/rco_materialize/summary.json"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 
 echo "RCO train: build option DB"
+RCO_EXCLUDE_MODULE_ARGS=()
+RCO_EXCLUDE_MODULES="${RCO_EXCLUDE_MODULES:-model.language_model.embed_tokens}"
+if [ -n "${RCO_EXCLUDE_MODULES}" ]; then
+  IFS=',' read -r -a RCO_EXCLUDE_MODULE_LIST <<< "${RCO_EXCLUDE_MODULES}"
+  for module_name in "${RCO_EXCLUDE_MODULE_LIST[@]}"; do
+    if [ -n "${module_name}" ]; then
+      RCO_EXCLUDE_MODULE_ARGS+=(--exclude-module "${module_name}")
+    fi
+  done
+fi
 "${PYTHON_BIN}" scripts/build_gemma4_e2b_rco_option_db.py \
   --option "w2_gs16_sideq4=${W2_CHECKPOINT}" \
   --option "w3_gs32_sideq4=${K2_CHECKPOINT}" \
@@ -57,6 +67,7 @@ echo "RCO train: build option DB"
   --option "w4_gs16_sideq4=${W4_CHECKPOINT}" \
   --template-option "w3_gs16_sideq4" \
   --template-checkpoint "${TEMPLATE_CHECKPOINT}" \
+  "${RCO_EXCLUDE_MODULE_ARGS[@]}" \
   --output "${OPTION_DB}"
 
 TARGET_ARGS=()

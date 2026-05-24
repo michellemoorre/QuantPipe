@@ -38,6 +38,7 @@ def build_option_db_manifest(
     template_option: str,
     template_checkpoint: Path | None,
     target_total_bytes: int | None = None,
+    exclude_module_names: set[str] | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
     if template_option not in options:
@@ -53,10 +54,20 @@ def build_option_db_manifest(
     template_path = Path(template_checkpoint) if template_checkpoint is not None else Path(options[template_option])
     template_payload = _load_compact_hybrid(template_path)
     template_modules = _quantized_modules(option_payloads[template_option])
-    template_module_names = sorted(template_modules)
+    excluded_modules = set(str(name) for name in (exclude_module_names or set()))
+    template_module_names = sorted(
+        module_name
+        for module_name in template_modules
+        if module_name not in excluded_modules
+    )
 
     for option_name, payload in option_payloads.items():
-        module_names = sorted(_quantized_modules(payload))
+        all_module_names = set(_quantized_modules(payload))
+        module_names = sorted(
+            module_name
+            for module_name in all_module_names
+            if module_name not in excluded_modules
+        )
         if module_names != template_module_names:
             missing = sorted(set(template_module_names) - set(module_names))[:20]
             extra = sorted(set(module_names) - set(template_module_names))[:20]
@@ -95,7 +106,10 @@ def build_option_db_manifest(
 
     template_breakdown = checkpoint_breakdown(template_payload)
     template_total = payload_tensor_bytes(template_payload)
-    template_quantized = template_breakdown["quantized_module_bytes"]
+    template_quantized = sum(
+        quantized_module_costs(template_payload)[module_name]
+        for module_name in template_module_names
+    )
     fixed_bytes = template_total - template_quantized
     if target_total_bytes is None:
         target_total_bytes = template_total
@@ -109,6 +123,7 @@ def build_option_db_manifest(
         "fixed_payload_bytes": int(fixed_bytes),
         "template_payload_tensor_bytes": int(template_total),
         "template_breakdown": template_breakdown,
+        "excluded_quantized_modules": sorted(excluded_modules),
         "options": [
             {
                 "name": option_name,
@@ -146,6 +161,12 @@ def materialize_assignment(
         for entry in option_db["options"]
     }
     template_payload = _load_compact_hybrid(Path(str(option_db["template_checkpoint"])))
+    variable_module_names = {str(module["name"]) for module in option_db["modules"]}
+    fixed_quantized_modules = {
+        name: clone_payload(payload)
+        for name, payload in _quantized_modules(template_payload).items()
+        if str(name) not in variable_module_names
+    }
     option_payloads: dict[str, dict[str, Any]] = {}
 
     selected_modules: dict[str, Any] = {}
@@ -159,12 +180,16 @@ def materialize_assignment(
         selected_modules[module_name] = clone_payload(
             _quantized_modules(option_payloads[option_name])[module_name]
         )
+    output_quantized_modules = {
+        **fixed_quantized_modules,
+        **selected_modules,
+    }
 
     output_payload = {
         "format": HYBRID_CHECKPOINT_FORMAT,
         "model_id": template_payload.get("model_id"),
         "dense_state_dict": clone_payload(template_payload.get("dense_state_dict") or {}),
-        "quantized_modules": selected_modules,
+        "quantized_modules": output_quantized_modules,
         "ple_payloads": clone_payload(template_payload.get("ple_payloads") or {}),
         "metadata": clone_payload(template_payload.get("metadata") or {}),
         "excluded_dense_state_keys": list(template_payload.get("excluded_dense_state_keys") or []),
@@ -194,6 +219,8 @@ def materialize_assignment(
         ),
         "fixed_payload_bytes": int(option_db["fixed_payload_bytes"]),
         "selected_variable_bytes": int(payload_tensor_bytes(selected_modules)),
+        "fixed_quantized_module_bytes": int(payload_tensor_bytes(fixed_quantized_modules)),
+        "fixed_quantized_module_count": len(fixed_quantized_modules),
         "option_counts": dict(sorted(Counter(assignments.values()).items())),
         "assignments": assignments,
     }
