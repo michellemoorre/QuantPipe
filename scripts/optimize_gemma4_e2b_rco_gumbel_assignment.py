@@ -67,6 +67,9 @@ def main() -> None:
     parser.add_argument("--dist-proxy-profile", default=None)
     parser.add_argument("--dist-proxy-prompt-dir", type=Path)
     parser.add_argument("--dist-proxy-cache-dir", type=Path)
+    parser.add_argument("--dist-proxy-val-profile", default=None)
+    parser.add_argument("--dist-proxy-val-prompt-dir", type=Path)
+    parser.add_argument("--dist-proxy-val-cache-dir", type=Path)
     parser.add_argument("--dist-proxy-interval", type=int, default=0)
     parser.add_argument("--dist-proxy-limit", type=int, default=0)
     parser.add_argument("--dist-proxy-output-dir", type=Path)
@@ -109,28 +112,27 @@ def main() -> None:
     model.to(str(args.device))
     model.eval()
 
-    dist_proxy_config = None
-    if int(args.dist_proxy_interval) > 0 or str(args.train_objective) == "dist_proxy":
-        if args.dist_proxy_profile is None:
-            raise SystemExit(
-                "--dist-proxy-profile is required when --dist-proxy-interval > 0 "
-                "or --train-objective=dist_proxy"
-            )
+    def build_dist_proxy_config(
+        *,
+        profile: str,
+        prompt_dir: Path | None,
+        cache_dir: Path | None,
+    ) -> dict[str, object]:
         proxy_data_cfg: dict[str, object] = {
             "enable_thinking": False,
         }
-        if args.dist_proxy_prompt_dir is not None:
-            proxy_data_cfg["prompt_dir"] = str(args.dist_proxy_prompt_dir)
+        if prompt_dir is not None:
+            proxy_data_cfg["prompt_dir"] = str(prompt_dir)
         if int(args.dist_proxy_limit) > 0:
             proxy_data_cfg["limit"] = int(args.dist_proxy_limit)
         teacher_cache_cfg: dict[str, object] = {
             "enabled": True,
             "require_hit": True,
         }
-        if args.dist_proxy_cache_dir is not None:
-            teacher_cache_cfg["dir"] = str(args.dist_proxy_cache_dir)
-        dist_proxy_config = {
-            "profile": str(args.dist_proxy_profile),
+        if cache_dir is not None:
+            teacher_cache_cfg["dir"] = str(cache_dir)
+        return {
+            "profile": str(profile),
             "data": proxy_data_cfg,
             "teacher_cache": teacher_cache_cfg,
             "teacher": {
@@ -139,8 +141,31 @@ def main() -> None:
                 "device": str(args.device),
             },
         }
+
+    dist_proxy_config = None
+    dist_proxy_val_config = None
+    dist_proxy_eval_config = None
+    if int(args.dist_proxy_interval) > 0 or str(args.train_objective) == "dist_proxy":
+        if args.dist_proxy_profile is None:
+            raise SystemExit(
+                "--dist-proxy-profile is required when --dist-proxy-interval > 0 "
+                "or --train-objective=dist_proxy"
+            )
+        dist_proxy_config = build_dist_proxy_config(
+            profile=str(args.dist_proxy_profile),
+            prompt_dir=args.dist_proxy_prompt_dir,
+            cache_dir=args.dist_proxy_cache_dir,
+        )
+        if args.dist_proxy_val_profile is not None:
+            dist_proxy_val_config = build_dist_proxy_config(
+                profile=str(args.dist_proxy_val_profile),
+                prompt_dir=args.dist_proxy_val_prompt_dir or args.dist_proxy_prompt_dir,
+                cache_dir=args.dist_proxy_val_cache_dir or args.dist_proxy_cache_dir,
+            )
+        dist_proxy_eval_config = dist_proxy_val_config or dist_proxy_config
         log.info(
             f"RCO Gumbel: dist-proxy profile={args.dist_proxy_profile} "
+            f"val_profile={args.dist_proxy_val_profile or args.dist_proxy_profile} "
             f"interval={args.dist_proxy_interval} limit={args.dist_proxy_limit or 'all'}"
         )
 
@@ -151,19 +176,38 @@ def main() -> None:
     if str(args.train_objective) == "dist_proxy":
         if dist_proxy_config is None:
             raise AssertionError("dist_proxy_config should have been built for dist_proxy objective.")
-        train_batches, val_proxy_batches, snapshot = load_dist_proxy_teacher_path_examples(
-            config=dist_proxy_config,
-            tokenizer=tokenizer,
-            processor=None,
-            seed=int(args.seed),
-            train_prompts=int(args.dist_proxy_train_prompts),
-            val_prompts=int(args.dist_proxy_val_prompts),
-        )
+        if dist_proxy_val_config is not None:
+            train_batches, _unused_train_val, snapshot = load_dist_proxy_teacher_path_examples(
+                config=dist_proxy_config,
+                tokenizer=tokenizer,
+                processor=None,
+                seed=int(args.seed),
+                train_prompts=int(args.dist_proxy_train_prompts),
+                val_prompts=0,
+            )
+            _unused_val_train, val_proxy_batches, val_snapshot = load_dist_proxy_teacher_path_examples(
+                config=dist_proxy_val_config,
+                tokenizer=tokenizer,
+                processor=None,
+                seed=int(args.seed) + 1,
+                train_prompts=0,
+                val_prompts=int(args.dist_proxy_val_prompts),
+            )
+        else:
+            train_batches, val_proxy_batches, snapshot = load_dist_proxy_teacher_path_examples(
+                config=dist_proxy_config,
+                tokenizer=tokenizer,
+                processor=None,
+                seed=int(args.seed),
+                train_prompts=int(args.dist_proxy_train_prompts),
+                val_prompts=int(args.dist_proxy_val_prompts),
+            )
+            val_snapshot = snapshot
         val_batches = val_proxy_batches if val_proxy_batches else None
-        val_snapshot = snapshot
         log.info(
             f"RCO Gumbel: objective=dist_proxy train_prompts={len(train_batches)} "
-            f"val_prompts={len(val_proxy_batches)} cache={snapshot.get('teacher_cache_path')}"
+            f"val_prompts={len(val_proxy_batches)} train_cache={snapshot.get('teacher_cache_path')} "
+            f"val_cache={(val_snapshot or {}).get('teacher_cache_path')}"
         )
     else:
         if args.train_data is None:
@@ -272,7 +316,8 @@ def main() -> None:
                 "data_snapshot": snapshot,
                 "val_data_snapshot": val_snapshot,
                 "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
-                "dist_proxy_eval": dist_proxy_config,
+                "dist_proxy_train": dist_proxy_config,
+                "dist_proxy_eval": dist_proxy_eval_config,
                 "dist_proxy_interval": int(args.dist_proxy_interval),
                 **payload,
             }
@@ -292,7 +337,7 @@ def main() -> None:
         val_batches=val_batches,
         tokenizer=tokenizer,
         processor=None,
-        dist_proxy_config=dist_proxy_config,
+        dist_proxy_config=dist_proxy_eval_config,
         dist_proxy_interval=int(args.dist_proxy_interval),
         dist_proxy_output_dir=args.dist_proxy_output_dir,
         checkpoint_callback=checkpoint_callback,
@@ -309,7 +354,8 @@ def main() -> None:
         "val_data_snapshot": val_snapshot,
         "init_assignment": str(args.init_assignment) if args.init_assignment is not None else None,
         "init_option_counts": init_payload.get("option_counts") if isinstance(init_payload, dict) else None,
-        "dist_proxy_eval": dist_proxy_config,
+        "dist_proxy_train": dist_proxy_config,
+        "dist_proxy_eval": dist_proxy_eval_config,
         "dist_proxy_interval": int(args.dist_proxy_interval),
         **payload,
     }

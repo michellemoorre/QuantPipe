@@ -66,6 +66,20 @@ DIST_PROXY_PROFILES: dict[str, dict[str, Any]] = {
         "top_k": 64,
         "compute_lcp": True,
     },
+    "e2b_rco_train": {
+        "prompt_dir": DEFAULT_E2B_PROMPT_DIR,
+        "prompt_set": "rco_train",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": False,
+    },
+    "e2b_rco_heldout": {
+        "prompt_dir": DEFAULT_E2B_PROMPT_DIR,
+        "prompt_set": "rco_heldout",
+        "path_length": 64,
+        "top_k": 64,
+        "compute_lcp": False,
+    },
 }
 HEADLINE_PROXY_METRICS = (
     "kl_mean",

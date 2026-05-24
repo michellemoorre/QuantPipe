@@ -23,6 +23,26 @@ STANDARD_QUOTAS = {
     "multilingual": 96,
     "long_multiturn": 96,
 }
+RCO_TRAIN_QUOTAS = {
+    "ifeval_like": 240,
+    "tool_function": 192,
+    "general_web": 176,
+    "long_multiturn": 64,
+    "multilingual": 48,
+    "mcq_reasoning": 32,
+    "math_science": 16,
+    "code": 0,
+}
+RCO_HELDOUT_QUOTAS = {
+    "ifeval_like": 160,
+    "tool_function": 128,
+    "general_web": 112,
+    "long_multiturn": 40,
+    "multilingual": 32,
+    "mcq_reasoning": 24,
+    "math_science": 16,
+    "code": 0,
+}
 
 
 def main() -> int:
@@ -38,7 +58,8 @@ def main() -> int:
     tokenizer_id = args.tokenizer_id or args.model_id
     tokenizer, template_owner = _load_tokenizer(tokenizer_id, args.revision)
     rng = random.Random(args.seed)
-    pool = _build_prompt_pool(rng=rng)
+    profile_specs = _profile_specs()
+    pool = _build_prompt_pool(rng=rng, profile_specs=profile_specs)
     encoded = _with_token_ids(
         records=pool,
         tokenizer=tokenizer,
@@ -49,8 +70,9 @@ def main() -> int:
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    for profile, quotas in _profile_quotas().items():
-        records = _select_records(encoded, quotas=quotas)
+    for profile, spec in profile_specs.items():
+        quotas = dict(spec["quotas"])
+        records = _select_records(encoded, quotas=quotas, offsets=dict(spec.get("offsets") or {}))
         _write_jsonl(args.output_dir / f"{profile}.jsonl", records)
         _write_json(
             args.output_dir / f"{profile}.meta.json",
@@ -114,12 +136,43 @@ def _profile_quotas() -> dict[str, dict[str, int]]:
         "smoke": {key: value // 4 for key, value in STANDARD_QUOTAS.items()},
         "standard": dict(STANDARD_QUOTAS),
         "prod": {key: value * 2 for key, value in STANDARD_QUOTAS.items()},
+        "rco_train": dict(RCO_TRAIN_QUOTAS),
+        "rco_heldout": dict(RCO_HELDOUT_QUOTAS),
     }
 
 
-def _build_prompt_pool(*, rng: random.Random) -> list[dict[str, Any]]:
+def _profile_specs() -> dict[str, dict[str, dict[str, int]]]:
+    prod_quotas = {key: value * 2 for key, value in STANDARD_QUOTAS.items()}
+    rco_heldout_offsets = {
+        key: prod_quotas.get(key, 0) + RCO_TRAIN_QUOTAS.get(key, 0)
+        for key in set(prod_quotas) | set(RCO_TRAIN_QUOTAS)
+    }
+    return {
+        "smoke": {
+            "quotas": {key: value // 4 for key, value in STANDARD_QUOTAS.items()},
+            "offsets": {},
+        },
+        "standard": {"quotas": dict(STANDARD_QUOTAS), "offsets": {}},
+        "prod": {"quotas": dict(prod_quotas), "offsets": {}},
+        # RCO train/heldout are generated after prod so optimizing on them cannot
+        # directly memorize the existing standard/prod proxy prompt files.
+        "rco_train": {"quotas": dict(RCO_TRAIN_QUOTAS), "offsets": dict(prod_quotas)},
+        "rco_heldout": {"quotas": dict(RCO_HELDOUT_QUOTAS), "offsets": rco_heldout_offsets},
+    }
+
+
+def _build_prompt_pool(*, rng: random.Random, profile_specs: dict[str, dict[str, dict[str, int]]]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for slice_name, target in _profile_quotas()["prod"].items():
+    pool_quotas: dict[str, int] = {}
+    for spec in profile_specs.values():
+        quotas = spec["quotas"]
+        offsets = spec.get("offsets") or {}
+        for slice_name, quota in quotas.items():
+            pool_quotas[slice_name] = max(
+                int(pool_quotas.get(slice_name, 0)),
+                int(offsets.get(slice_name, 0)) + int(quota),
+            )
+    for slice_name, target in pool_quotas.items():
         generator = {
             "ifeval_like": _ifeval_like_prompts,
             "mcq_reasoning": _mcq_reasoning_prompts,
@@ -368,11 +421,22 @@ def _multimodal_text_messages(messages: list[dict[str, str]]) -> list[dict[str, 
     return converted
 
 
-def _select_records(records: list[dict[str, Any]], *, quotas: dict[str, int]) -> list[dict[str, Any]]:
+def _select_records(
+    records: list[dict[str, Any]],
+    *,
+    quotas: dict[str, int],
+    offsets: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    offsets = offsets or {}
     counts: Counter[str] = Counter()
+    seen: Counter[str] = Counter()
     selected = []
     for record in records:
         slice_name = str(record["slice"])
+        if seen[slice_name] < offsets.get(slice_name, 0):
+            seen[slice_name] += 1
+            continue
+        seen[slice_name] += 1
         if counts[slice_name] >= quotas.get(slice_name, 0):
             continue
         selected.append(record)

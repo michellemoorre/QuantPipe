@@ -48,6 +48,7 @@ DIST_PROXY_DIR="${ARTIFACT_DIR}/rco_search/dist_proxy"
 MATERIALIZED_CHECKPOINT="${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint/hybrid_checkpoint.gguf"
 MATERIALIZE_SUMMARY="${ARTIFACT_DIR}/rco_materialize/summary.json"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
+WARM_CACHE_CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}_warm_rco_proxy_cache.yaml"
 
 echo "RCO train: build option DB"
 RCO_EXCLUDE_MODULE_ARGS=()
@@ -115,6 +116,64 @@ echo "RCO train: build DP init assignment"
   --byte-granularity "${RCO_BYTE_GRANULARITY:-65536}" \
   --output "${INIT_ASSIGNMENT_JSON}"
 
+if [ "${RCO_WARM_DIST_PROXY_CACHE:-1}" = "1" ]; then
+cat > "${WARM_CACHE_CONFIG_PATH}" <<YAML
+run:
+  name: ${RUN_NAME}_warm_rco_proxy_cache
+  seed: 123
+
+pipeline:
+  - step: load
+    name: load_bf16
+    use: gemma4_e2b_bf16
+  - step: eval
+    name: eval_rco_train_proxy
+    use: dist_proxy_rco_train
+  - step: eval
+    name: eval_rco_heldout_proxy
+    use: dist_proxy_rco_heldout
+
+load:
+  gemma4_e2b_bf16:
+    kind: hf_causal_lm
+    hf_id: google/gemma-4-E2B-it
+    dtype: bfloat16
+    device: cuda
+    processor: auto
+
+eval:
+  dist_proxy_rco_train:
+    method: distribution_proxy
+    profile: ${RCO_DIST_PROXY_PROFILE:-e2b_rco_train}
+    data:
+      prompt_dir: ${RCO_DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}
+      enable_thinking: false
+    teacher_cache:
+      enabled: true
+      dir: ${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+  dist_proxy_rco_heldout:
+    method: distribution_proxy
+    profile: ${RCO_DIST_PROXY_VAL_PROFILE:-e2b_rco_heldout}
+    data:
+      prompt_dir: ${RCO_DIST_PROXY_VAL_PROMPT_DIR:-${RCO_DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}}
+      enable_thinking: false
+    teacher_cache:
+      enabled: true
+      dir: ${RCO_DIST_PROXY_VAL_TEACHER_CACHE_DIR:-${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}}
+    teacher:
+      hf_id: google/gemma-4-E2B-it
+      dtype: bfloat16
+      device: cuda
+YAML
+
+echo "RCO train: warm RCO proxy teacher caches"
+bash scripts/run_thestage_pipeline.sh "${WARM_CACHE_CONFIG_PATH}" --force
+fi
+
 echo "RCO train: optimize logits with projected Gumbel"
 "${PYTHON_BIN}" scripts/optimize_gemma4_e2b_rco_gumbel_assignment.py \
   --option-db "${OPTION_DB}" \
@@ -137,9 +196,12 @@ echo "RCO train: optimize logits with projected Gumbel"
   --batches-per-step "${RCO_BATCHES_PER_STEP:-2}" \
   --val-interval "${RCO_VAL_INTERVAL:-50}" \
   --val-max-batches "${RCO_VAL_MAX_BATCHES:-32}" \
-  --dist-proxy-profile "${RCO_DIST_PROXY_PROFILE:-e2b_standard}" \
+  --dist-proxy-profile "${RCO_DIST_PROXY_PROFILE:-e2b_rco_train}" \
   --dist-proxy-prompt-dir "${RCO_DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}" \
   --dist-proxy-cache-dir "${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}" \
+  --dist-proxy-val-profile "${RCO_DIST_PROXY_VAL_PROFILE:-e2b_rco_heldout}" \
+  --dist-proxy-val-prompt-dir "${RCO_DIST_PROXY_VAL_PROMPT_DIR:-${RCO_DIST_PROXY_PROMPT_DIR:-${DATA_ROOT}/dist_proxy}}" \
+  --dist-proxy-val-cache-dir "${RCO_DIST_PROXY_VAL_TEACHER_CACHE_DIR:-${RCO_DIST_PROXY_TEACHER_CACHE_DIR:-${DATA_ROOT}/dist_proxy/teacher_cache}}" \
   --dist-proxy-interval "${RCO_DIST_PROXY_INTERVAL:-100}" \
   --dist-proxy-limit "${RCO_DIST_PROXY_LIMIT:-0}" \
   --dist-proxy-train-prompts "${RCO_DIST_PROXY_TRAIN_PROMPTS:-64}" \
