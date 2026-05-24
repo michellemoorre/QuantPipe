@@ -62,6 +62,9 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     verbose = _config_bool(config, "verbose", True)
     materialize_for_eval = _config_bool(config, "materialize_for_eval", False)
     materialize_token_chunk = int(config.get("materialize_token_chunk", 4096))
+    embed_scale_override = config.get("embed_scale")
+    embed_scale = float(embed_scale_override) if embed_scale_override is not None else None
+    tie_lm_head_module = config.get("tie_lm_head_module")
     pv_tune = _config_bool(config, "pv_tune", False)
     pv_tune_steps = int(config.get("pv_tune_steps", 0))
     pv_tune_lr = float(config.get("pv_tune_lr", 1.0e-4))
@@ -133,42 +136,78 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
     if ple_dim % group_size != 0:
         raise ValueError(f"group_size={group_size} must divide ple_dim={ple_dim}")
     num_groups = int(ple_dim // group_size)
-    objective_weights, objective_weight_stats = _build_objective_weights(
-        model=model,
-        mode=objective_weighting,
-        file_path=objective_weight_file,
-        num_layers=num_layers,
-        ple_dim=ple_dim,
-        num_groups=num_groups,
-        clip=objective_weight_clip,
-        power=objective_weight_power,
-        tokenizer=context.state.get("tokenizer"),
-        processor=context.state.get("processor"),
-        device=device_name,
-        prompt_file=objective_weight_prompt_file,
-        text_file=objective_weight_text_file,
-        profile=objective_weight_profile,
-        text_key=objective_weight_text_key,
-        input_ids_key=objective_weight_input_ids_key,
-        max_records=objective_weight_max_records,
-        max_batches=objective_weight_max_batches,
-        seq_len=objective_weight_seq_len,
-        batch_size=objective_weight_batch_size,
-        text_add_special_tokens=objective_weight_text_add_special_tokens,
-        metric_shrinkage=objective_metric_shrinkage,
-        metric_eig_floor=objective_metric_eig_floor,
-        metric_eig_ceil=objective_metric_eig_ceil,
-        metric_identity_mix=objective_metric_identity_mix,
-        fisher_shards=objective_weight_shards,
-        fisher_trim_fraction=objective_weight_trim_fraction,
-        fisher_trace_normalize=objective_weight_trace_normalize,
-        fisher_shard_eig_floor=objective_weight_shard_eig_floor,
-        fisher_shard_eig_ceil=objective_weight_shard_eig_ceil,
-        fisher_samples=objective_weight_samples,
-        fisher_temperature=objective_weight_temperature,
-        fisher_seed=objective_weight_seed,
-        torch=torch,
-    )
+    if objective_weighting.strip().lower() in {
+        "tied_embed_mix",
+        "tied_embedding_mix",
+        "tied_embed_empirical_mix",
+        "tied_embedding_empirical_mix",
+    }:
+        objective_weights, objective_weight_stats = _build_tied_embedding_objective_weights(
+            model=model,
+            embedding=original_embedding,
+            lm_head_name=str(config.get("metric_lm_head_module", tie_lm_head_module or "lm_head")),
+            num_groups=num_groups,
+            group_size=group_size,
+            tokenizer=context.state.get("tokenizer"),
+            processor=context.state.get("processor"),
+            device=device_name,
+            prompt_file=objective_weight_prompt_file,
+            text_file=objective_weight_text_file,
+            profile=objective_weight_profile,
+            text_key=objective_weight_text_key,
+            input_ids_key=objective_weight_input_ids_key,
+            max_records=objective_weight_max_records,
+            max_batches=objective_weight_max_batches,
+            seq_len=objective_weight_seq_len,
+            batch_size=objective_weight_batch_size,
+            text_add_special_tokens=objective_weight_text_add_special_tokens,
+            input_weight=float(config.get("tied_input_metric_weight", 1.0)),
+            head_weight=float(config.get("tied_head_metric_weight", 1.0)),
+            clip=objective_weight_clip,
+            power=objective_weight_power,
+            metric_shrinkage=objective_metric_shrinkage,
+            metric_eig_floor=objective_metric_eig_floor,
+            metric_eig_ceil=objective_metric_eig_ceil,
+            metric_identity_mix=objective_metric_identity_mix,
+            torch=torch,
+        )
+    else:
+        objective_weights, objective_weight_stats = _build_objective_weights(
+            model=model,
+            mode=objective_weighting,
+            file_path=objective_weight_file,
+            num_layers=num_layers,
+            ple_dim=ple_dim,
+            num_groups=num_groups,
+            clip=objective_weight_clip,
+            power=objective_weight_power,
+            tokenizer=context.state.get("tokenizer"),
+            processor=context.state.get("processor"),
+            device=device_name,
+            prompt_file=objective_weight_prompt_file,
+            text_file=objective_weight_text_file,
+            profile=objective_weight_profile,
+            text_key=objective_weight_text_key,
+            input_ids_key=objective_weight_input_ids_key,
+            max_records=objective_weight_max_records,
+            max_batches=objective_weight_max_batches,
+            seq_len=objective_weight_seq_len,
+            batch_size=objective_weight_batch_size,
+            text_add_special_tokens=objective_weight_text_add_special_tokens,
+            metric_shrinkage=objective_metric_shrinkage,
+            metric_eig_floor=objective_metric_eig_floor,
+            metric_eig_ceil=objective_metric_eig_ceil,
+            metric_identity_mix=objective_metric_identity_mix,
+            fisher_shards=objective_weight_shards,
+            fisher_trim_fraction=objective_weight_trim_fraction,
+            fisher_trace_normalize=objective_weight_trace_normalize,
+            fisher_shard_eig_floor=objective_weight_shard_eig_floor,
+            fisher_shard_eig_ceil=objective_weight_shard_eig_ceil,
+            fisher_samples=objective_weight_samples,
+            fisher_temperature=objective_weight_temperature,
+            fisher_seed=objective_weight_seed,
+            torch=torch,
+        )
     row_weights, row_weight_stats, train_token_ids = _build_row_weights(
         mode=row_weighting,
         vocab_size=vocab_size,
@@ -222,6 +261,7 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         train_token_source=train_token_source,
         aqlm_refit_iters=aqlm_refit_iters,
         objective_weights=objective_weights,
+        embed_scale=embed_scale,
     )
     compressed = compressed.to(original_device)
     if not isinstance(compressed, CleanAQLMPLEEmbedding):
@@ -287,6 +327,18 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         compressed = compressed.to("cpu")
 
     setattr(owner, attr, eval_embedding)
+    if tie_lm_head_module is not None:
+        if not materialize_for_eval or not hasattr(eval_embedding, "weight"):
+            raise ValueError(
+                "ple_aqlm_coding tie_lm_head_module currently requires "
+                "materialize_for_eval=true so the tied head can share a dense weight."
+            )
+        _tie_lm_head_to_embedding(
+            model=model,
+            lm_head_name=str(tie_lm_head_module),
+            embedding=eval_embedding,
+            torch=torch,
+        )
     model.eval()
     gc.collect()
     if torch.cuda.is_available():
@@ -346,6 +398,8 @@ def ple_aqlm_coding_step(context: RunContext, config: dict[str, Any], artifacts:
         "objective_weight_seed": objective_weight_seed,
         "objective_weight_stats": objective_weight_stats,
         "materialize_for_eval": materialize_for_eval,
+        "embed_scale": float(compressed.embed_scale),
+        "tie_lm_head_module": str(tie_lm_head_module) if tie_lm_head_module is not None else None,
         "pv_tune": pv_tune,
         "pv_tune_steps": pv_tune_steps,
         "pv_tune_lr": pv_tune_lr,
@@ -875,6 +929,241 @@ def _resolve_module_attr(root: Any, qualified_name: str) -> tuple[Any, str]:
             raise ValueError(f"Could not find module path {module_path!r} for target {qualified_name!r}")
         return modules[module_path], attr
     return root, attr
+
+
+def _tie_lm_head_to_embedding(
+    *,
+    model: Any,
+    lm_head_name: str,
+    embedding: Any,
+    torch: Any,
+) -> None:
+    owner, attr = _resolve_module_attr(model, lm_head_name)
+    lm_head = getattr(owner, attr)
+    weight = getattr(embedding, "weight", None)
+    if not isinstance(weight, torch.nn.Parameter):
+        raise TypeError("tied AQLM embedding materialization must expose an nn.Parameter weight")
+    if not isinstance(lm_head, torch.nn.Linear):
+        raise TypeError(f"{lm_head_name} must be torch.nn.Linear for tied AQLM materialization")
+    if tuple(lm_head.weight.shape) != tuple(weight.shape):
+        raise ValueError(
+            f"{lm_head_name} shape mismatch for tied AQLM materialization: "
+            f"{tuple(lm_head.weight.shape)} vs {tuple(weight.shape)}"
+        )
+    lm_head.weight = weight
+
+
+def _build_tied_embedding_objective_weights(
+    *,
+    model: Any,
+    embedding: Any,
+    lm_head_name: str,
+    num_groups: int,
+    group_size: int,
+    tokenizer: Any,
+    processor: Any,
+    device: str,
+    prompt_file: Any,
+    text_file: Any,
+    profile: str,
+    text_key: str,
+    input_ids_key: str,
+    max_records: int,
+    max_batches: int,
+    seq_len: int,
+    batch_size: int,
+    text_add_special_tokens: bool,
+    input_weight: float,
+    head_weight: float,
+    clip: float,
+    power: float,
+    metric_shrinkage: float,
+    metric_eig_floor: float,
+    metric_eig_ceil: float,
+    metric_identity_mix: float,
+    torch: Any,
+) -> tuple[Any, dict[str, Any]]:
+    if tokenizer is None:
+        tokenizer = getattr(processor, "tokenizer", None) if processor is not None else None
+    if tokenizer is None:
+        raise RuntimeError("tied embedding objective weights require tokenizer or processor.tokenizer")
+    if float(input_weight) < 0 or float(head_weight) < 0:
+        raise ValueError("tied metric weights must be non-negative")
+    if float(input_weight) == 0.0 and float(head_weight) == 0.0:
+        raise ValueError("at least one tied metric weight must be positive")
+
+    from pipeline.steps.ple_sparse_coding import (
+        _iter_objective_token_batches,
+        _load_objective_token_ids,
+        _normalize_objective_metric_or_weights,
+        _objective_weight_stats,
+    )
+
+    lm_head = _resolve_named_module(model, lm_head_name)
+    token_ids, source_snapshot = _load_objective_token_ids(
+        tokenizer=tokenizer,
+        processor=processor,
+        prompt_file=prompt_file,
+        text_file=text_file,
+        profile=profile,
+        text_key=text_key,
+        input_ids_key=input_ids_key,
+        max_records=max_records,
+        text_add_special_tokens=text_add_special_tokens,
+        torch=torch,
+    )
+    batches = list(_iter_objective_token_batches(token_ids, seq_len=seq_len, batch_size=batch_size, torch=torch))
+    if int(max_batches) > 0:
+        batches = batches[: int(max_batches)]
+    if not batches:
+        raise RuntimeError("tied embedding objective built no token batches")
+
+    device_obj = torch.device(str(device))
+    subdim = int(group_size)
+    groups = int(num_groups)
+    expected_dim = groups * subdim
+    input_metric = torch.zeros(groups, subdim, subdim, dtype=torch.float64)
+    head_metric = torch.zeros(groups, subdim, subdim, dtype=torch.float64)
+    input_token_count = 0
+    head_token_count = 0
+    loss_sum = 0.0
+    loss_count = 0
+    capture: dict[str, Any] = {}
+
+    def _embedding_hook(_module: Any, _inputs: tuple[Any, ...], output: Any) -> Any:
+        if not isinstance(output, torch.Tensor):
+            return output
+        detached = output.detach().requires_grad_(True)
+        detached.retain_grad()
+        capture["embedding_output"] = detached
+        return detached
+
+    def _head_pre_hook(_module: Any, inputs: tuple[Any, ...]) -> None:
+        nonlocal head_token_count
+        if not inputs or not isinstance(inputs[0], torch.Tensor):
+            return
+        x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+        if int(x.shape[-1]) != expected_dim:
+            raise RuntimeError(
+                f"lm_head input dimension {int(x.shape[-1])} does not match tied embedding dim {expected_dim}"
+            )
+        blocks = x.reshape(-1, groups, subdim)
+        head_metric.add_(torch.einsum("ngd,nge->gde", blocks, blocks).double().cpu())
+        head_token_count += int(blocks.shape[0])
+
+    embed_handle = embedding.register_forward_hook(_embedding_hook)
+    head_handle = lm_head.register_forward_pre_hook(_head_pre_hook)
+    old_use_cache = getattr(model.config, "use_cache", None) if hasattr(model, "config") else None
+    was_training = bool(model.training)
+    old_requires_grad = [param.requires_grad for param in model.parameters()]
+    try:
+        if hasattr(model, "config"):
+            model.config.use_cache = False
+        model.eval()
+        for param in model.parameters():
+            param.requires_grad_(False)
+        for batch_idx, input_ids in enumerate(batches, start=1):
+            capture.clear()
+            input_ids = input_ids.to(device_obj)
+            model.zero_grad(set_to_none=True)
+            outputs = model(input_ids=input_ids, labels=input_ids)
+            loss = getattr(outputs, "loss", None)
+            if loss is None:
+                logits = outputs.logits[:, :-1, :].contiguous()
+                labels = input_ids[:, 1:].contiguous()
+                loss = torch.nn.functional.cross_entropy(
+                    logits.view(-1, logits.shape[-1]).float(),
+                    labels.reshape(-1),
+                )
+            loss.backward()
+            out = capture.get("embedding_output")
+            grad = getattr(out, "grad", None)
+            if not isinstance(grad, torch.Tensor):
+                raise RuntimeError("input embedding output gradient was not captured for tied objective")
+            grad_flat = grad.detach().reshape(-1, grad.shape[-1]).to(torch.float32)
+            if int(grad_flat.shape[-1]) != expected_dim:
+                raise RuntimeError(
+                    f"embedding gradient dimension {int(grad_flat.shape[-1])} "
+                    f"does not match tied embedding dim {expected_dim}"
+                )
+            grad_blocks = grad_flat.reshape(-1, groups, subdim)
+            input_metric.add_(torch.einsum("ngd,nge->gde", grad_blocks, grad_blocks).double().cpu())
+            input_token_count += int(grad_blocks.shape[0])
+            loss_sum += float(loss.detach().float().item())
+            loss_count += 1
+            if batch_idx == 1 or batch_idx == len(batches) or batch_idx % 4 == 0:
+                log.info(
+                    "tied embedding metric collect: "
+                    f"batch={batch_idx}/{len(batches)} loss={float(loss.detach().float().item()):.5f}"
+                )
+            del outputs, loss, input_ids, grad_flat, grad_blocks
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        embed_handle.remove()
+        head_handle.remove()
+        for param, requires_grad in zip(model.parameters(), old_requires_grad, strict=False):
+            param.requires_grad_(requires_grad)
+        if hasattr(model, "config"):
+            model.config.use_cache = old_use_cache
+        if was_training:
+            model.train()
+
+    input_raw = (input_metric / max(input_token_count, 1)).float()
+    head_raw = (head_metric / max(head_token_count, 1)).float()
+    input_norm = _trace_normalize_metric(input_raw, torch=torch)
+    head_norm = _trace_normalize_metric(head_raw, torch=torch)
+    mixed = (
+        float(input_weight) * input_norm
+        + float(head_weight) * head_norm
+    ) / (float(input_weight) + float(head_weight))
+    mixed = _normalize_objective_metric_or_weights(
+        mixed.view(1, groups, subdim, subdim),
+        clip=clip,
+        power=power,
+        metric_shrinkage=metric_shrinkage,
+        metric_eig_floor=metric_eig_floor,
+        metric_eig_ceil=metric_eig_ceil,
+        metric_identity_mix=metric_identity_mix,
+        torch=torch,
+    )
+    stats = _objective_weight_stats(
+        mixed,
+        torch=torch,
+        extra={
+            "source": source_snapshot.get("source"),
+            "prompt_file": source_snapshot.get("prompt_file"),
+            "text_file": source_snapshot.get("text_file"),
+            "profile": source_snapshot.get("profile"),
+            "records": int(source_snapshot.get("records", 0)),
+            "source_tokens": int(source_snapshot.get("tokens", 0)),
+            "batches": int(len(batches)),
+            "seq_len": int(seq_len),
+            "batch_size": int(batch_size),
+            "input_weight": float(input_weight),
+            "head_weight": float(head_weight),
+            "input_tokens": int(input_token_count),
+            "head_tokens": int(head_token_count),
+            "mean_loss": float(loss_sum / max(loss_count, 1)),
+            "input_raw_trace_mean": float(input_raw.diagonal(dim1=-2, dim2=-1).sum(-1).mean().item()),
+            "head_raw_trace_mean": float(head_raw.diagonal(dim1=-2, dim2=-1).sum(-1).mean().item()),
+        },
+    )
+    return mixed.contiguous(), stats
+
+
+def _resolve_named_module(root: Any, qualified_name: str) -> Any:
+    owner, attr = _resolve_module_attr(root, qualified_name)
+    return getattr(owner, attr)
+
+
+def _trace_normalize_metric(metric: Any, *, torch: Any) -> Any:
+    metric = 0.5 * (metric.float() + metric.float().transpose(-1, -2))
+    dim = int(metric.shape[-1])
+    trace = metric.diagonal(dim1=-2, dim2=-1).sum(dim=-1, keepdim=True).unsqueeze(-1)
+    eye = torch.eye(dim, dtype=metric.dtype, device=metric.device).view(1, dim, dim)
+    safe = metric * (float(dim) / trace.clamp_min(1.0e-30))
+    return torch.where(torch.isfinite(safe), safe, eye.expand_as(metric)).contiguous()
 
 
 def _build_row_weights(

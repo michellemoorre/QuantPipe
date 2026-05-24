@@ -537,6 +537,7 @@ def build_clean_aqlm_ple_from_weight(
     train_token_source: str = "random",
     aqlm_refit_iters: int = 0,
     objective_weights: torch.Tensor | None = None,
+    embed_scale: float | None = None,
 ) -> CleanAQLMPLEEmbedding:
     if ple_dim % group_size != 0:
         raise ValueError(f"group_size={group_size} must divide ple_dim={ple_dim}")
@@ -716,7 +717,7 @@ def build_clean_aqlm_ple_from_weight(
         codes=codes,
         codebooks=codebooks,
         ple_dim=ple_dim,
-        embed_scale=math.sqrt(ple_dim),
+        embed_scale=math.sqrt(ple_dim) if embed_scale is None else float(embed_scale),
         compute_dtype=output_dtype,
         index_storage_bits=index_storage_bits,
         fit_stats={
