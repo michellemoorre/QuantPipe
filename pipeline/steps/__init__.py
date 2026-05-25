@@ -17,6 +17,7 @@ from pipeline.steps.obr import obr_step
 from pipeline.steps.optimize import optimize_step
 from pipeline.steps.packed_scale_training import packed_scale_training_step
 from pipeline.steps.ple_aqlm_coding import ple_aqlm_coding_step
+from pipeline.steps.ple_aqlm_pv_tune import ple_aqlm_pv_tune_step
 from pipeline.steps.ple_sparse_coding import ple_sparse_coding_step
 from pipeline.steps.sparsify import sparsify_step
 from pipeline.steps.transform import transform_step
@@ -54,6 +55,7 @@ STEP_REGISTRY: dict[str, StepFn] = {
     "optimize": optimize_step,
     "packed_scale_training": packed_scale_training_step,
     "ple_aqlm_coding": ple_aqlm_coding_step,
+    "ple_aqlm_pv_tune": ple_aqlm_pv_tune_step,
     "ple_sparse_coding": ple_sparse_coding_step,
     "obr": obr_step,
     "eoq_bench": eoq_bench_step,
