@@ -562,6 +562,14 @@ materialize:
   save_model_state:
     save_model_state: true
     save_packed_checkpoint: true
+    exclude_tied_lm_head: true
+    exclude_dense_state_keys:
+      - lm_head.weight
+    exclude_dense_state_prefixes:
+      - model.audio_tower.
+      - model.vision_tower.
+      - model.embed_audio.
+      - model.embed_vision.
 
 eval:
 {eval_config_block()}""",

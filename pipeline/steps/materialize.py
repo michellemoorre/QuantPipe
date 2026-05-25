@@ -16,6 +16,14 @@ from pipeline.quantization.materialize import materialize_quantized_model
 from pipeline.transforms.rotations import materialize_rotate_runtime
 
 
+_DEFAULT_HYBRID_TEXT_CORE_EXCLUDE_PREFIXES = (
+    "model.audio_tower.",
+    "model.vision_tower.",
+    "model.embed_audio.",
+    "model.embed_vision.",
+)
+
+
 def materialize_step(context: RunContext, config: dict[str, object], artifacts: StepArtifacts) -> None:
     model = context.state.get("model")
     if model is None:
@@ -367,16 +375,29 @@ def _save_hybrid_checkpoint_package(
     }
     exclude_state_keys.update(runtime_excluded_dense_keys)
     exclude_state_keys.update(str(key) for key in config.get("exclude_dense_state_keys") or [])
-    exclude_state_prefixes = tuple(str(prefix) for prefix in config.get("exclude_dense_state_prefixes") or [])
+    exclude_default_text_core_state = bool(config.get("exclude_default_text_core_state", True))
+    if bool(config.get("include_multimodal_state", False)):
+        exclude_default_text_core_state = False
+    explicit_exclude_state_prefixes = tuple(
+        str(prefix) for prefix in config.get("exclude_dense_state_prefixes") or []
+    )
+    exclude_state_prefixes = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    _DEFAULT_HYBRID_TEXT_CORE_EXCLUDE_PREFIXES
+                    if exclude_default_text_core_state
+                    else ()
+                ),
+                *explicit_exclude_state_prefixes,
+            )
+        )
+    )
     if exclude_state_prefixes:
         for key in model.state_dict().keys():
             if key.startswith(exclude_state_prefixes):
                 exclude_state_keys.add(key)
-    if (
-        exclude_tied_lm_head
-        and "model.language_model.embed_tokens" in quantized_modules
-        and _lm_head_is_tied_to_input_embeddings(model)
-    ):
+    if exclude_tied_lm_head and _lm_head_is_tied_to_input_embeddings(model):
         exclude_state_keys.add("lm_head.weight")
     state_dict_keys = tuple(model.state_dict().keys())
     for target in ple_targets:
@@ -396,6 +417,7 @@ def _save_hybrid_checkpoint_package(
             "source_run": context.run_name,
             "packed_quant_checkpoint_path": str(packed_path) if packed_path else None,
             "exclude_tied_lm_head": exclude_tied_lm_head,
+            "exclude_default_text_core_state": exclude_default_text_core_state,
             "exclude_dense_state_prefixes": list(exclude_state_prefixes),
         },
     )
@@ -425,7 +447,7 @@ def _save_hybrid_checkpoint_package(
         "quantized_module_count": len(quantized_modules),
         "ple_payload_count": len(ple_payloads),
         "dense_state_tensors": len(payload["dense_state_dict"]),
-            "excluded_dense_state_keys": sorted(exclude_state_keys),
+        "excluded_dense_state_keys": sorted(exclude_state_keys),
     }
 
 

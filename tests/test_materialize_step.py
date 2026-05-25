@@ -73,6 +73,24 @@ class TinySpinLM(torch.nn.Module):
         self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
 
 
+class TinyHybridTextCoreLM(torch.nn.Module):
+    def __init__(self, vocab_size: int = 7, hidden_size: int = 4) -> None:
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.language_model = torch.nn.Module()
+        self.model.language_model.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+        self.model.language_model.keep = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.model.audio_tower = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.model.vision_tower = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.model.embed_audio = torch.nn.Embedding(3, hidden_size)
+        self.model.embed_vision = torch.nn.Embedding(5, hidden_size)
+        self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+        self.lm_head.weight = self.model.language_model.embed_tokens.weight
+
+    def get_input_embeddings(self) -> torch.nn.Module:
+        return self.model.language_model.embed_tokens
+
+
 class HalfWeightParametrization(torch.nn.Module):
     def forward(self, weight: torch.Tensor) -> torch.Tensor:
         return weight * 0.5
@@ -244,6 +262,71 @@ def test_materialize_step_can_save_materialized_model_state_without_qlip(tmp_pat
     saved_state = torch.load(model_state_path, map_location="cpu", weights_only=True)
     assert set(saved_state) == {"weight"}
     assert artifacts.metrics["materialized_artifacts"] == 1.0
+
+
+def test_materialize_hybrid_checkpoint_defaults_to_text_core_payload(tmp_path: Path) -> None:
+    artifacts = _artifacts(tmp_path)
+    model = TinyHybridTextCoreLM()
+    packed_path = tmp_path / "packed_quant.pt"
+    torch.save(
+        {
+            "modules": {
+                "model.language_model.embed_tokens": {
+                    "format": "torsionquant_groupwise_weight_v1",
+                    "shape": tuple(model.model.language_model.embed_tokens.weight.shape),
+                    "n_bit": 4,
+                    "block_size": 4,
+                    "symmetric": False,
+                    "scale_quantization": False,
+                    "codes": torch.zeros(7, 1, 4, dtype=torch.uint8),
+                    "group_scales": torch.ones(7, 1, dtype=torch.float32),
+                    "group_mins": torch.zeros(7, 1, dtype=torch.float32),
+                },
+            },
+        },
+        packed_path,
+    )
+    context = RunContext(
+        run_name="materialize-text-core-test",
+        seed=1,
+        root_dir=tmp_path / "run",
+        state={
+            "model": model,
+            "model_id": "tiny-text-core",
+            "objects": {},
+            "runtime": {
+                "quantization": {
+                    "backend": "torch",
+                    "method": "gptq",
+                    "materialized": True,
+                    "packed_quant_checkpoint_path": str(packed_path),
+                }
+            },
+        },
+    )
+
+    materialize_step(
+        context,
+        {"save_packed_checkpoint": True, "packed_checkpoint_format": "pt"},
+        artifacts,
+    )
+
+    payload = torch.load(
+        artifacts.step_dir / "hybrid_checkpoint" / "hybrid_checkpoint.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    dense_keys = set(payload["dense_state_dict"])
+    assert "lm_head.weight" not in dense_keys
+    assert "model.language_model.embed_tokens.weight" not in dense_keys
+    assert "model.language_model.keep.weight" in dense_keys
+    assert not any(key.startswith("model.audio_tower.") for key in dense_keys)
+    assert not any(key.startswith("model.vision_tower.") for key in dense_keys)
+    assert not any(key.startswith("model.embed_audio.") for key in dense_keys)
+    assert not any(key.startswith("model.embed_vision.") for key in dense_keys)
+    assert "lm_head.weight" in payload["excluded_dense_state_keys"]
+    assert "model.audio_tower.weight" in payload["excluded_dense_state_keys"]
+    assert payload["metadata"]["exclude_default_text_core_state"] is True
 
 
 def test_materialize_step_applies_adapter_state_before_saving(tmp_path: Path) -> None:
