@@ -57,7 +57,10 @@ WARM_CACHE_CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}_warm_rco_proxy_cache.yaml"
 
 echo "RCO train: build option DB"
 RCO_EXCLUDE_MODULE_ARGS=()
-RCO_EXCLUDE_MODULES="${RCO_EXCLUDE_MODULES:-model.language_model.embed_tokens}"
+# Keep tied input/lm-head and PLE fixed from the template checkpoint.  They are
+# quantized in the anchors/release payload, but should not be duplicated across
+# RCO option deltas.
+RCO_EXCLUDE_MODULES="${RCO_EXCLUDE_MODULES:-model.language_model.embed_tokens,model.language_model.embed_tokens_per_layer}"
 if [ -n "${RCO_EXCLUDE_MODULES}" ]; then
   IFS=',' read -r -a RCO_EXCLUDE_MODULE_LIST <<< "${RCO_EXCLUDE_MODULES}"
   for module_name in "${RCO_EXCLUDE_MODULE_LIST[@]}"; do

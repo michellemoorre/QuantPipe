@@ -46,14 +46,21 @@ class PackedWeightInterpolation(nn.Module):
         self,
         *,
         deltas: list[torch.Tensor],
+        delta_option_indices: list[int],
         alpha: torch.Tensor,
         group_index: int,
         shared_state: dict[str, Any],
     ) -> None:
         super().__init__()
+        if len(deltas) != len(delta_option_indices):
+            raise ValueError(
+                f"deltas and delta_option_indices length mismatch: "
+                f"{len(deltas)} != {len(delta_option_indices)}"
+            )
         for index, delta in enumerate(deltas):
             self.register_buffer(f"delta_{index}", delta)
         self.n_deltas = len(deltas)
+        self.delta_option_indices = [int(index) for index in delta_option_indices]
         self.alpha = alpha
         self.group_index = int(group_index)
         self.shared_state = shared_state
@@ -65,9 +72,9 @@ class PackedWeightInterpolation(nn.Module):
         else:
             probs = torch.softmax(self.alpha[self.group_index].to(weight.device), dim=0)
         result = weight
-        for index in range(self.n_deltas):
+        for index, option_index in enumerate(self.delta_option_indices):
             delta = getattr(self, f"delta_{index}").to(device=weight.device, dtype=weight.dtype)
-            result = result + probs[index] * delta
+            result = result + probs[option_index] * delta
         return result
 
 
@@ -132,19 +139,20 @@ class PackedOptionInterpolatedModel:
             )
             weight.data.copy_(ref_weight)
             deltas: list[torch.Tensor] = []
-            for option_name in self.option_names:
+            delta_option_indices: list[int] = []
+            for option_index, option_name in enumerate(self.option_names):
                 if option_name == self.reference_option:
-                    delta = torch.zeros_like(ref_weight, dtype=torch.bfloat16)
-                else:
-                    option_weight = dequantize_packed_weight(
-                        quantized_by_option[option_name][module_name],
-                        dtype=torch.float32,
-                        device=weight.device,
-                    )
-                    delta = (option_weight - ref_weight.float()).to(dtype=torch.bfloat16)
-                deltas.append(delta)
+                    continue
+                option_weight = dequantize_packed_weight(
+                    quantized_by_option[option_name][module_name],
+                    dtype=torch.float32,
+                    device=weight.device,
+                )
+                deltas.append((option_weight - ref_weight.float()).to(dtype=torch.bfloat16))
+                delta_option_indices.append(option_index)
             parametrization = PackedWeightInterpolation(
                 deltas=deltas,
+                delta_option_indices=delta_option_indices,
                 alpha=self.alpha,
                 group_index=group_index,
                 shared_state=self.shared_state,

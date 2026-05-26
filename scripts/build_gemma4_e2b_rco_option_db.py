@@ -11,6 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pipeline.rco.option_db import build_option_db_manifest
 
 
+FORBIDDEN_VARIABLE_PREFIXES = (
+    "model.audio_tower.",
+    "model.vision_tower.",
+    "model.embed_audio.",
+    "model.embed_vision.",
+)
+FORBIDDEN_VARIABLE_MODULES = {
+    "model.language_model.embed_tokens_per_layer",
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build a Gemma E2B RCO packed-option manifest.")
     parser.add_argument(
@@ -45,6 +56,7 @@ def main() -> None:
         exclude_module_names=set(str(name) for name in args.exclude_module),
         output_path=args.output,
     )
+    _validate_gemma4_e2b_rco_manifest(manifest)
     print(json.dumps(manifest["summary"], indent=2, sort_keys=True))
     print(f"wrote: {args.output}")
 
@@ -63,6 +75,26 @@ def _parse_options(values: list[str]) -> dict[str, Path]:
             raise SystemExit(f"duplicate option name: {name}")
         parsed[name] = path
     return parsed
+
+
+def _validate_gemma4_e2b_rco_manifest(manifest: dict[str, object]) -> None:
+    modules = manifest.get("modules") or []
+    bad: list[str] = []
+    for module in modules:
+        if not isinstance(module, dict):
+            continue
+        name = str(module.get("name") or "")
+        if name in FORBIDDEN_VARIABLE_MODULES or any(
+            name.startswith(prefix) for prefix in FORBIDDEN_VARIABLE_PREFIXES
+        ):
+            bad.append(name)
+    if bad:
+        formatted = ", ".join(sorted(bad)[:20])
+        raise SystemExit(
+            "RCO option DB tried to expose protected Gemma4 E2B modules as "
+            f"variable choices: {formatted}. Keep audio/vision out of the "
+            "text checkpoint and keep PLE fixed in the template payload."
+        )
 
 
 if __name__ == "__main__":
