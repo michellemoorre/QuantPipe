@@ -28,10 +28,15 @@ mkdir -p \
   "${ARTIFACT_DIR}/rco_materialize/hybrid_checkpoint" \
   "${CONFIG_DIR}"
 
-W2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w2gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w2_samepipe"
-K2_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k2_sideq4_gs32"
-K3_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k3_sideq4_gs16"
-W4_RUN="gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w4gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w4_samepipe"
+W2_OPTION_NAME="${W2_OPTION_NAME:-w2_gs16_sideq4}"
+K2_OPTION_NAME="${K2_OPTION_NAME:-w3_gs32_sideq4}"
+K3_OPTION_NAME="${K3_OPTION_NAME:-w3_gs16_sideq4}"
+W4_OPTION_NAME="${W4_OPTION_NAME:-w4_gs16_sideq4}"
+
+W2_RUN="${W2_RUN:-gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w2gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w2_samepipe}"
+K2_RUN="${K2_RUN:-gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs32_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k2_sideq4_gs32}"
+K3_RUN="${K3_RUN:-gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w3gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_k3_sideq4_gs16}"
+W4_RUN="${W4_RUN:-gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_gptq_qep_a05_w4gs16_kparamsq4_mseclip_checkpoint_full_eval_data_r4_rco_w4_samepipe}"
 TEMPLATE_RUN="${TEMPLATE_RUN:-gemma4_e2b_it_k3_release_text_core_dist_proxy_data_r4}"
 
 W2_CHECKPOINT="${W2_CHECKPOINT:-${RUNS_ROOT}/${W2_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
@@ -40,7 +45,7 @@ K3_CHECKPOINT="${K3_CHECKPOINT:-${RUNS_ROOT}/${K3_RUN}/steps/save_checkpoint/hyb
 W4_CHECKPOINT="${W4_CHECKPOINT:-${RUNS_ROOT}/${W4_RUN}/steps/save_checkpoint/hybrid_checkpoint/hybrid_checkpoint.gguf}"
 TEMPLATE_CHECKPOINT="${TEMPLATE_CHECKPOINT:-${RUNS_ROOT}/${TEMPLATE_RUN}/steps/save_release_text_core/hybrid_checkpoint/hybrid_checkpoint.gguf}"
 
-OPTION_DB="${RCO_ROOT}/gemma4_e2b_r4_w2_k2_k3_w4_option_db.json"
+OPTION_DB="${RCO_OPTION_DB:-${RCO_ROOT}/gemma4_e2b_r4_w2_k2_k3_w4_option_db.json}"
 INIT_ASSIGNMENT_JSON="${ARTIFACT_DIR}/rco_search/init_dp_assignment.json"
 ASSIGNMENT_JSON="${ARTIFACT_DIR}/rco_search/assignment.json"
 CHECKPOINT_DIR="${ARTIFACT_DIR}/rco_search/checkpoints"
@@ -62,11 +67,11 @@ if [ -n "${RCO_EXCLUDE_MODULES}" ]; then
   done
 fi
 "${PYTHON_BIN}" scripts/build_gemma4_e2b_rco_option_db.py \
-  --option "w2_gs16_sideq4=${W2_CHECKPOINT}" \
-  --option "w3_gs32_sideq4=${K2_CHECKPOINT}" \
-  --option "w3_gs16_sideq4=${K3_CHECKPOINT}" \
-  --option "w4_gs16_sideq4=${W4_CHECKPOINT}" \
-  --template-option "w3_gs16_sideq4" \
+  --option "${W2_OPTION_NAME}=${W2_CHECKPOINT}" \
+  --option "${K2_OPTION_NAME}=${K2_CHECKPOINT}" \
+  --option "${K3_OPTION_NAME}=${K3_CHECKPOINT}" \
+  --option "${W4_OPTION_NAME}=${W4_CHECKPOINT}" \
+  --template-option "${RCO_TEMPLATE_OPTION:-${K3_OPTION_NAME}}" \
   --template-checkpoint "${TEMPLATE_CHECKPOINT}" \
   "${RCO_EXCLUDE_MODULE_ARGS[@]}" \
   --output "${OPTION_DB}"
@@ -109,10 +114,10 @@ echo "RCO train: build DP init assignment"
 "${PYTHON_BIN}" scripts/search_gemma4_e2b_rco_assignment.py \
   --option-db "${OPTION_DB}" \
   "${TARGET_ARGS[@]}" \
-  --option-loss "w2_gs16_sideq4=${RCO_W2_LOSS:-1.6398}" \
-  --option-loss "w3_gs32_sideq4=${RCO_K2_LOSS:-0.3972}" \
-  --option-loss "w3_gs16_sideq4=${RCO_K3_LOSS:-0.3286}" \
-  --option-loss "w4_gs16_sideq4=${RCO_W4_LOSS:-0.1774}" \
+  --option-loss "${W2_OPTION_NAME}=${RCO_W2_LOSS:-1.6398}" \
+  --option-loss "${K2_OPTION_NAME}=${RCO_K2_LOSS:-0.3972}" \
+  --option-loss "${K3_OPTION_NAME}=${RCO_K3_LOSS:-0.3286}" \
+  --option-loss "${W4_OPTION_NAME}=${RCO_W4_LOSS:-0.1774}" \
   --byte-granularity "${RCO_BYTE_GRANULARITY:-65536}" \
   --output "${INIT_ASSIGNMENT_JSON}"
 
@@ -178,7 +183,7 @@ echo "RCO train: optimize logits with projected Gumbel"
 "${PYTHON_BIN}" scripts/optimize_gemma4_e2b_rco_gumbel_assignment.py \
   --option-db "${OPTION_DB}" \
   "${TARGET_ARGS[@]}" \
-  --reference-option "${RCO_REFERENCE_OPTION:-w4_gs16_sideq4}" \
+  --reference-option "${RCO_REFERENCE_OPTION:-${W4_OPTION_NAME}}" \
   --init-assignment "${INIT_ASSIGNMENT_JSON}" \
   --init-strength "${RCO_INIT_STRENGTH:-2.5}" \
   --train-objective "${RCO_TRAIN_OBJECTIVE:-plain_kl}" \
