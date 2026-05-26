@@ -340,14 +340,14 @@ def lm_eval_full() -> str:
   lm_eval_mmlu_pro:
     method: lm_eval
     tasks:
-      - leaderboard_mmlu_pro
+      - mmlu_pro
     batch_size: auto
-    max_batch_size: 8
+    max_batch_size: 4
     max_length: 8192
     add_bos_token: true
     apply_chat_template: true
     fewshot_as_multiturn: true
-    enable_thinking: false
+    enable_thinking: true
 """
 
 

@@ -31,7 +31,7 @@ export UV_CACHE_DIR="${UV_CACHE_DIR:-${MISC_ROOT}/cache/uv}"
 PYTHON="${WORKSPACE_VENV}/bin/python"
 CONFIG_DIR="${CONFIG_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_ultimate_v0/eval_configs/checkpoint_lm_eval}"
 SUMMARY_DIR="${SUMMARY_DIR:-${TORSIONQUANT_RUNS_ROOT}/calibration-data/gemma4_e2b_ultimate_v0/checkpoint_lm_eval}"
-TEMPLATE_CONFIG="${TEMPLATE_CONFIG:-configs/gemma4_e2b/it_bf16_ifeval_mmlu_pro_lm_eval_full_fixed.yaml}"
+TEMPLATE_CONFIG="${TEMPLATE_CONFIG:-configs/gemma4_e2b/it_bf16_ifeval_mmlu_pro_thinking_lm_eval_full.yaml}"
 CONFIG_PATH="${CONFIG_DIR}/${RUN_NAME}.yaml"
 MANIFEST="${CONFIG_DIR}/${RUN_NAME}.manifest.json"
 
@@ -79,7 +79,7 @@ cfg = {
     "eval": template["eval"],
     "metadata": {
         "checkpoint_source": checkpoint_path,
-        "benchmark_protocol": "ifeval_mmlu_pro_lm_eval_full_fixed",
+        "benchmark_protocol": "ifeval_mmlu_pro_thinking_lm_eval_full",
     },
 }
 config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
