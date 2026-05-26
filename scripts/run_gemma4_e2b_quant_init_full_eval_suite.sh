@@ -30,16 +30,21 @@ GPTQ_OBR_SWEEPS_VALUE="${GPTQ_OBR_SWEEPS:-1}"
 GPTQ_OBR_SELECTION_VALUE="${GPTQ_OBR_SELECTION:-hessian_error}"
 GPTQ_OBR_SIGN_VALUE="${GPTQ_OBR_SIGN:-auto}"
 INCLUDE_LM_EVAL_VALUE="${INCLUDE_LM_EVAL:-true}"
+MODEL_ID_VALUE="${MODEL_ID:-google/gemma-4-E2B-it}"
+RUN_MODEL_TAG_VALUE="${RUN_MODEL_TAG:-gemma4_e2b_it}"
+LOAD_KEY_VALUE="${LOAD_KEY:-${RUN_MODEL_TAG_VALUE}_bf16}"
 CALIB_VIEW_FILE_VALUE="${CALIB_VIEW_FILE:-/workspace/logs/calibration-data/gemma4_ultimate_v0/views/U_random256_5120.jsonl}"
 CALIB_N_SAMPLES_VALUE="${CALIB_N_SAMPLES:-256}"
 EVAL_PROFILE_VALUE="${EVAL_PROFILE:-light}"
 DIST_PROXY_PROMPT_DIR_VALUE="${DIST_PROXY_PROMPT_DIR:-}"
 PLE_OBJECTIVE_PROFILE_VALUE="${PLE_OBJECTIVE_PROFILE:-light}"
+PLE_OBJECTIVE_PROMPT_FILE_VALUE="${PLE_OBJECTIVE_PROMPT_FILE:-}"
+PLE_OBJECTIVE_TEXT_FILE_VALUE="${PLE_OBJECTIVE_TEXT_FILE:-}"
 RUN_NAME_SUFFIX_VALUE="${RUN_NAME_SUFFIX:-}"
 WEIGHT_SCHEDULE_JSON_VALUE="${WEIGHT_SCHEDULE_JSON:-}"
 WEIGHT_SCHEDULE_TAG_VALUE="${WEIGHT_SCHEDULE_TAG:-}"
 
-"${PYTHON_BIN}" - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" "$RUN_NAME_SUFFIX_VALUE" "$GPTQ_K_PARAM_SIDE_BITS_VALUE" "$GPTQ_K_SUPERBLOCK_SIZE_VALUE" "$WEIGHT_SCHEDULE_JSON_VALUE" "$WEIGHT_SCHEDULE_TAG_VALUE" <<'PY'
+"${PYTHON_BIN}" - "$OUT_DIR" "$VARIANTS_VALUE" "$INCLUDE_PLE_ONLY_VALUE" "$INCLUDE_UNSLOTH_TINY_VALUE" "$UNSLOTH_VARIANTS_VALUE" "$SAVE_PAYLOAD_VALUE" "$W_BITS_VALUE" "$INCLUDE_LM_EVAL_VALUE" "$W_GROUPSIZE_VALUE" "$GPTQ_K_PARAM_QUANT_VALUE" "$GPTQ_MSE_VALUE" "$GPTQ_OBR_QUANT_CORRECTION_VALUE" "$GPTQ_OBR_ALPHA_VALUE" "$GPTQ_OBR_BETA_VALUE" "$GPTQ_OBR_SWEEPS_VALUE" "$GPTQ_OBR_SELECTION_VALUE" "$GPTQ_OBR_SIGN_VALUE" "$CALIB_VIEW_FILE_VALUE" "$CALIB_N_SAMPLES_VALUE" "$EVAL_PROFILE_VALUE" "$DIST_PROXY_PROMPT_DIR_VALUE" "$PLE_OBJECTIVE_PROFILE_VALUE" "$RUN_NAME_SUFFIX_VALUE" "$GPTQ_K_PARAM_SIDE_BITS_VALUE" "$GPTQ_K_SUPERBLOCK_SIZE_VALUE" "$WEIGHT_SCHEDULE_JSON_VALUE" "$WEIGHT_SCHEDULE_TAG_VALUE" "$MODEL_ID_VALUE" "$RUN_MODEL_TAG_VALUE" "$LOAD_KEY_VALUE" "$PLE_OBJECTIVE_PROMPT_FILE_VALUE" "$PLE_OBJECTIVE_TEXT_FILE_VALUE" <<'PY'
 from __future__ import annotations
 
 import json
@@ -73,6 +78,17 @@ gptq_k_param_side_bits = int(sys.argv[24])
 gptq_k_superblock_size = int(sys.argv[25])
 weight_schedule_json = sys.argv[26].strip()
 weight_schedule_tag = sys.argv[27].strip()
+model_id = sys.argv[28].strip()
+run_model_tag = sys.argv[29].strip()
+load_key = sys.argv[30].strip()
+ple_objective_prompt_file = sys.argv[31].strip()
+ple_objective_text_file = sys.argv[32].strip()
+if not model_id:
+    raise SystemExit("MODEL_ID must not be empty")
+if not run_model_tag:
+    raise SystemExit("RUN_MODEL_TAG must not be empty")
+if not load_key:
+    raise SystemExit("LOAD_KEY must not be empty")
 if w_bits < 2 or w_bits > 8:
     raise SystemExit(f"W_BITS must be in [2, 8], got {w_bits}")
 if w_groupsize <= 0:
@@ -312,7 +328,7 @@ def dist_proxy_eval() -> str:
     method: distribution_proxy
     profile: {eval_profile}
 {data_block}{teacher_cache_block}    teacher:
-      hf_id: google/gemma-4-E2B-it
+      hf_id: {model_id}
       dtype: bfloat16
       device: cuda
 """
@@ -395,6 +411,16 @@ def obr_quant_correction_block() -> str:
 
 
 def ple_aqlm_block() -> str:
+    prompt_file_line = (
+        f"    objective_weight_prompt_file: {ple_objective_prompt_file}\n"
+        if ple_objective_prompt_file
+        else ""
+    )
+    text_file_line = (
+        f"    objective_weight_text_file: {ple_objective_text_file}\n"
+        if ple_objective_text_file
+        else ""
+    )
     return f"""ple_aqlm_coding:
   ple_aqlm_robust_rho025_g8_k128_m1:
     target: model.language_model.embed_tokens_per_layer
@@ -416,6 +442,7 @@ def ple_aqlm_block() -> str:
     row_weight_clip: 30
     row_weight_smoothing: 0.0
     objective_weighting: robust_empirical_fisher_group
+{prompt_file_line}{text_file_line}    objective_weight_profile: {ple_objective_profile}
     objective_weight_clip: 30
     objective_weight_power: 1.0
     objective_metric_shrinkage: 0.25
@@ -427,7 +454,6 @@ def ple_aqlm_block() -> str:
     objective_weight_trace_normalize: true
     objective_weight_shard_eig_floor: 0.05
     objective_weight_shard_eig_ceil: 10
-    objective_weight_profile: {ple_objective_profile}
     objective_weight_max_records: {calib_n_samples}
     objective_weight_max_batches: 8
     objective_weight_seq_len: 512
@@ -464,7 +490,7 @@ manifest: list[dict[str, str | None]] = []
 for variant in variants:
     item = variant_configs[variant]
     tag = item["tag"]
-    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_{tag}_{w_tag}_checkpoint_full_eval{run_name_suffix}"
+    run_name = f"{run_model_tag}_bf16_ple_aqlm_robust_rho025_{tag}_{w_tag}_checkpoint_full_eval{run_name_suffix}"
     quant_step = f"{tag}_{w_tag}"
     checkpoint_path = f"${{TORSIONQUANT_RUNS_ROOT:-/workspace/logs}}/{run_name}/steps/save_checkpoint/model_state_dict.pt"
     path = out_dir / f"{run_name}.yaml"
@@ -477,7 +503,7 @@ for variant in variants:
 pipeline:
   - step: load
     name: load_model
-    use: gemma4_e2b_it_bf16
+    use: {load_key}
   - step: ple_aqlm_coding
     name: ple_aqlm_robust_rho025_g8_k128_m1
     use: ple_aqlm_robust_rho025_g8_k128_m1
@@ -490,9 +516,9 @@ pipeline:
 {eval_pipeline_steps()}
 
 load:
-  gemma4_e2b_it_bf16:
+  {load_key}:
     kind: hf_causal_lm
-    hf_id: google/gemma-4-E2B-it
+    hf_id: {model_id}
     dtype: bfloat16
     device: cuda
     processor: auto
@@ -580,7 +606,7 @@ eval:
     )
 
 if include_ple_only:
-    run_name = f"gemma4_e2b_it_bf16_ple_aqlm_robust_rho025_ple_only_full_eval{run_name_suffix}"
+    run_name = f"{run_model_tag}_bf16_ple_aqlm_robust_rho025_ple_only_full_eval{run_name_suffix}"
     path = out_dir / f"{run_name}.yaml"
     write_config(
         path,
@@ -591,16 +617,16 @@ if include_ple_only:
 pipeline:
   - step: load
     name: load_model
-    use: gemma4_e2b_it_bf16
+    use: {load_key}
   - step: ple_aqlm_coding
     name: ple_aqlm_robust_rho025_g8_k128_m1
     use: ple_aqlm_robust_rho025_g8_k128_m1
 {eval_pipeline_steps()}
 
 load:
-  gemma4_e2b_it_bf16:
+  {load_key}:
     kind: hf_causal_lm
-    hf_id: google/gemma-4-E2B-it
+    hf_id: {model_id}
     dtype: bfloat16
     device: cuda
     processor: auto
@@ -617,7 +643,7 @@ if include_unsloth_tiny:
     for variant in unsloth_variants:
         item = unsloth_configs[variant]
         tag = item["tag"]
-        run_name = f"gemma4_e2b_it_{tag}_full_eval{run_name_suffix}"
+        run_name = f"{run_model_tag}_{tag}_full_eval{run_name_suffix}"
         load_name = item["load_name"]
         path = out_dir / f"{run_name}.yaml"
         write_config(
@@ -635,7 +661,7 @@ pipeline:
 load:
   {load_name}:
     kind: hf_causal_lm
-    hf_id: google/gemma-4-E2B-it
+    hf_id: {model_id}
     dtype: bfloat16
     device: cuda
     processor: auto
