@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VARIANT="${1:?Usage: bash scripts/run_gemma4_e2b_data_v2_r4_rco_ordinary_gs_bank.sh <w2_gs32|w3_gs32|w3_gs64|w4_gs64>}"
+VARIANT="${1:?Usage: bash scripts/run_gemma4_e2b_data_v2_r4_rco_ordinary_gs_bank.sh <w2_gs32|w3_gs32|w3_gs64|w3_gs128|w4_gs64|w4_gs128>}"
 
 DATA_ROOT="${DATA_ROOT:-/workspace/logs/calibration-data/gemma4_e2b_data_v2_r4}"
 DEFAULT_RUNS_ROOT="/workspace/logs"
@@ -27,9 +27,17 @@ case "${VARIANT}" in
     W_BITS_VALUE=3
     W_GROUPSIZE_VALUE=64
     ;;
+  w3_gs128)
+    W_BITS_VALUE=3
+    W_GROUPSIZE_VALUE=128
+    ;;
   w4_gs64)
     W_BITS_VALUE=4
     W_GROUPSIZE_VALUE=64
+    ;;
+  w4_gs128)
+    W_BITS_VALUE=4
+    W_GROUPSIZE_VALUE=128
     ;;
   *)
     echo "Unknown ordinary RCO bank variant: ${VARIANT}" >&2
