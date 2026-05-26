@@ -41,8 +41,12 @@ if [ ! -f "${CONFIG_PATH}" ]; then
   exit 1
 fi
 
-if ! grep -q "leaderboard_mmlu_pro" "${CONFIG_PATH}"; then
-  echo "Generated config does not include full leaderboard_mmlu_pro: ${CONFIG_PATH}" >&2
+if ! grep -q "mmlu_pro" "${CONFIG_PATH}"; then
+  echo "Generated config does not include generative mmlu_pro: ${CONFIG_PATH}" >&2
+  exit 1
+fi
+if grep -q "leaderboard_mmlu_pro" "${CONFIG_PATH}"; then
+  echo "Generated config unexpectedly uses legacy leaderboard_mmlu_pro: ${CONFIG_PATH}" >&2
   exit 1
 fi
 if ! grep -q "ifeval" "${CONFIG_PATH}"; then
